@@ -91,4 +91,22 @@ write(copies()[-1], "not gzip")
 before = open(os.path.join(data, "ir.db"), "rb").read()
 assert run("restore").returncode != 0, "a broken backup is refused"
 assert open(os.path.join(data, "ir.db"), "rb").read() == before, "and replaces nothing"
+assert not os.path.exists(os.path.join(data, "ir.db.restoring")), "failed restore leaves no temp db"
+
+# Stray files in the remote prefix must be ignored by default restore.
+os.remove(copies()[-1])
+write(os.path.join(bucket, "db", "zzz-notes.txt"), "not a backup")
+assert run("restore").returncode == 0, "stray remote files are filtered out"
+
+# Restore must refuse while ir.db is open by a running server.
+running = subprocess.Popen([server, "127.0.0.1:0", data], stderr=subprocess.DEVNULL)
+try:
+    import time
+    time.sleep(0.2)
+    r = run("restore")
+    assert r.returncode != 0, "restore must refuse while actuon-ir has ir.db open"
+finally:
+    running.terminate()
+    running.wait()
+
 print("backup OK")

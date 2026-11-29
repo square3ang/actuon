@@ -34,12 +34,14 @@ const LOGIN_ATTEMPTS: u32 = 10;
 const REGISTER_WINDOW_SECS: u64 = 24 * 3600;
 const REGISTER_ATTEMPTS: u32 = 10;
 const MAX_OWNER_CLAIMS: i64 = 50_000;
-/// Checks plus hashes stay below DB_CONNECTIONS, so reads still get through.
+/// Verification and password hashing run outside the DB pool; table rankings stay well below DB_CONNECTIONS.
 const MAX_CHECKS: usize = 2;
 const MAX_HASHES: usize = 4;
 /// Needs no sign-in and scans every score on a table's charts, so few may run at once.
 const MAX_TABLE_RANKINGS: usize = 2;
 const MAX_UPLOADS: usize = 8;
+/// Bounds buffered non-upload bodies so concurrent 1 MiB requests cannot OOM the service.
+const MAX_BODIES: usize = 64;
 /// A 32 MiB upload at 2 Mbit/s still makes it.
 const BODY_TIMEOUT: Duration = Duration::from_secs(150);
 /// A real chart takes far less: about 500 bytes a note.
@@ -75,6 +77,7 @@ struct Ctx {
     hashes: AtomicUsize,
     table_rankings: AtomicUsize,
     uploads: Arc<Semaphore>,
+    bodies: Arc<Semaphore>,
     rooms: Mutex<rooms::Rooms>,
     online: Mutex<HashMap<i64, usize>>,
 }
@@ -134,7 +137,7 @@ impl Drop for Lease {
     }
 }
 
-const DB_CONNECTIONS: usize = 8;
+const DB_CONNECTIONS: usize = 12;
 const MAX_PLAYERS_ONLINE: usize = 1024;
 /// A dropped connection stays open here until the proxy gives up on it, so a reconnect overlaps it.
 const MAX_CONNECTIONS_PER_PLAYER: usize = 4;
@@ -239,36 +242,41 @@ fn new_token() -> Result<String, ApiError> {
 /// The body comes whole, read up to its route's limit.
 type Req = Request<Bytes>;
 
-fn body_limit(method: &Method, path: &str) -> usize {
-    if method == Method::POST && path.starts_with("/scores/") {
+fn has_bearer<B>(req: &Request<B>) -> bool {
+    header_of(req, "Authorization")
+        .is_some_and(|v| v.strip_prefix("Bearer ").is_some_and(|t| !t.is_empty()))
+}
+
+fn body_limit(method: &Method, path: &str, authed: bool) -> usize {
+    if authed
+        && method == Method::POST
+        && path.strip_prefix("/scores/").is_some_and(valid_sha)
+    {
         MAX_CHART + MAX_REPLAY
     } else {
         MAX_JSON
     }
 }
 
-/// A score upload stays in memory until its check ends, so only a few are taken at once, as the old eight workers did.
-fn upload_slot(
-    uploads: &Arc<Semaphore>,
-    limit: usize,
-) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
-    if limit <= MAX_JSON {
-        return Ok(None);
-    }
-    uploads
-        .clone()
+/// Score uploads share a tight 32 MiB pool; all other buffered bodies share a bounded 1 MiB pool.
+fn body_slot(ctx: &Ctx, limit: usize) -> Result<OwnedSemaphorePermit, ApiError> {
+    let sem = if limit > MAX_JSON {
+        &ctx.uploads
+    } else {
+        &ctx.bodies
+    };
+    sem.clone()
         .try_acquire_owned()
-        .map(Some)
         .map_err(|_| ApiError::new(503, "server is busy"))
 }
 
-/// The permit, if any, must live as long as the body.
+/// The permit must live as long as the body.
 async fn read_body(
     req: Request<Incoming>,
-    uploads: &Arc<Semaphore>,
-) -> Result<(Req, Option<OwnedSemaphorePermit>), ApiError> {
-    let limit = body_limit(req.method(), req.uri().path());
-    let permit = upload_slot(uploads, limit)?;
+    ctx: &Ctx,
+) -> Result<(Req, OwnedSemaphorePermit), ApiError> {
+    let limit = body_limit(req.method(), req.uri().path(), has_bearer(&req));
+    let permit = body_slot(ctx, limit)?;
     let (head, body) = req.into_parts();
     let body = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect())
         .await
@@ -303,7 +311,11 @@ fn auth<B>(req: &Request<B>, db: &Connection) -> Result<i64, ApiError> {
 /// Only nginx reaches this port and it sets X-Real-IP (docs/ir.md). An IPv6 client owns a whole /64,
 /// and a free tunnel hands out a /48, so `v6_segments` 3 groups those.
 fn client_key(real_ip: Option<&str>, peer: Option<IpAddr>, v6_segments: usize) -> String {
-    match real_ip.and_then(|ip| ip.trim().parse().ok()).or(peer) {
+    match real_ip
+        .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
+        .or(peer)
+        .map(|ip| ip.to_canonical())
+    {
         Some(IpAddr::V6(ip)) => format!("{:x?}", &ip.segments()[..v6_segments]),
         Some(ip) => ip.to_string(),
         None => "unknown".to_string(),
@@ -365,7 +377,16 @@ fn valid_name(n: &str) -> bool {
         && n.chars().all(|c| letter(c) || "_-./ ".contains(c))
 }
 
-fn register(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
+async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(job).await.map_err(|e| {
+        eprintln!("worker failed: {e}");
+        ApiError::new(500, "internal error")
+    })?
+}
+
+async fn register(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
     let c: Credentials =
         serde_json::from_slice(req.body()).map_err(|_| ApiError::new(400, "bad json"))?;
     if !valid_name(&c.name) || c.password.len() < 8 || c.password.len() > 1024 {
@@ -374,34 +395,46 @@ fn register(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
             "name must be 1-32 letters, digits or _ - . /, and password at least 8",
         ));
     }
-    throttle(
-        db,
-        &format!("register:{}", client_of(req, 4)),
-        REGISTER_WINDOW_SECS,
-        REGISTER_ATTEMPTS,
-    )?;
-    throttle(
-        db,
-        &format!("register48:{}", client_of(req, 3)),
-        REGISTER_WINDOW_SECS,
-        REGISTER_ATTEMPTS * 4,
-    )?;
-    let _slot = Slot::take(&ctx.hashes, MAX_HASHES)?;
-    let mut salt_bytes = [0u8; 16];
-    getrandom::getrandom(&mut salt_bytes).map_err(|_| ApiError::new(500, "internal error"))?;
-    let salt =
-        SaltString::encode_b64(&salt_bytes).map_err(|_| ApiError::new(500, "internal error"))?;
-    let pass = Argon2::default()
-        .hash_password(c.password.as_bytes(), &salt)
-        .map_err(|_| ApiError::new(500, "internal error"))?
-        .to_string();
-    let token = new_token()?;
-    db.execute(
-        "INSERT INTO user(name,pass,token) VALUES(?1,?2,?3)",
-        params![c.name, pass, token_hash(&token)],
-    )
-    .map_err(name_conflict)?;
-    Ok(json!({"token": token}))
+    let (ip64, ip48) = (client_of(&req, 4), client_of(&req, 3));
+    pool.run(move |db| {
+        throttle(
+            db,
+            &format!("register:{ip64}"),
+            REGISTER_WINDOW_SECS,
+            REGISTER_ATTEMPTS,
+        )?;
+        throttle(
+            db,
+            &format!("register48:{ip48}"),
+            REGISTER_WINDOW_SECS,
+            REGISTER_ATTEMPTS * 4,
+        )
+    })
+    .await??;
+    let password = c.password;
+    let pass = blocking(move || {
+        let _slot = Slot::take(&ctx.hashes, MAX_HASHES)?;
+        let mut salt_bytes = [0u8; 16];
+        getrandom::getrandom(&mut salt_bytes).map_err(|_| ApiError::new(500, "internal error"))?;
+        let salt = SaltString::encode_b64(&salt_bytes)
+            .map_err(|_| ApiError::new(500, "internal error"))?;
+        Ok(Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|_| ApiError::new(500, "internal error"))?
+            .to_string())
+    })
+    .await?;
+    let name = c.name;
+    pool.run(move |db| {
+        let token = new_token()?;
+        db.execute(
+            "INSERT INTO user(name,pass,token) VALUES(?1,?2,?3)",
+            params![name, pass, token_hash(&token)],
+        )
+        .map_err(name_conflict)?;
+        Ok(json!({"token": token}))
+    })
+    .await?
 }
 
 fn name_conflict(e: rusqlite::Error) -> ApiError {
@@ -456,46 +489,70 @@ fn throttle(db: &Connection, key: &str, window_secs: u64, limit: u32) -> Result<
     Ok(())
 }
 
-/// Login rotates the token, so a leaked one dies at the next login.
-fn login(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
-    let c: Credentials =
-        serde_json::from_slice(req.body()).map_err(|_| ApiError::new(400, "bad json"))?;
-    // Hashed because the name is still unchecked and can be 1 MiB long.
+fn login_throttle(db: &Connection, ip64: &str, ip48: &str, name: &str) -> Result<(), ApiError> {
+    if ip48 != ip64 {
+        throttle(
+            db,
+            &format!("login48:{ip48}"),
+            LOGIN_WINDOW_SECS,
+            LOGIN_ATTEMPTS * 6,
+        )?;
+    }
+    // Per-IP first: a banned address is stopped before inserting fresh per-name keys.
     throttle(
         db,
-        &format!("login:{}:{}", client_of(req, 4), token_hash(&c.name)),
-        LOGIN_WINDOW_SECS,
-        LOGIN_ATTEMPTS,
-    )?;
-    // Cycling through public names would otherwise keep every hash place busy from one address.
-    throttle(
-        db,
-        &format!("login:{}", client_of(req, 4)),
+        &format!("login:{ip64}"),
         LOGIN_WINDOW_SECS,
         LOGIN_ATTEMPTS * 3,
     )?;
-    let row = db
-        .query_row("SELECT id, pass FROM user WHERE name=?1", [&c.name], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
-        .optional()?;
-    let denied = || ApiError::new(401, "wrong name or password");
-    let (id, pass) = row.ok_or_else(denied)?;
-    let parsed = PasswordHash::new(&pass).map_err(|_| ApiError::new(500, "internal error"))?;
-    let _slot = Slot::take(&ctx.hashes, MAX_HASHES)?;
-    Argon2::default()
-        .verify_password(c.password.as_bytes(), &parsed)
-        .map_err(|_| denied())?;
-    let token = new_token()?;
-    db.execute(
-        "UPDATE user SET token=?1 WHERE id=?2",
-        params![token_hash(&token), id],
-    )?;
-    Ok(json!({"token": token}))
+    // Hashed because the name is still unchecked and can be 1 MiB long.
+    throttle(
+        db,
+        &format!("login:{ip64}:{}", token_hash(name)),
+        LOGIN_WINDOW_SECS,
+        LOGIN_ATTEMPTS,
+    )
 }
 
-fn format_of(url: &str) -> Result<u8, ApiError> {
-    query_of(url)
+/// Login rotates the token, so a leaked one dies at the next login.
+async fn login(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
+    let c: Credentials =
+        serde_json::from_slice(req.body()).map_err(|_| ApiError::new(400, "bad json"))?;
+    let (ip64, ip48) = (client_of(&req, 4), client_of(&req, 3));
+    let name = c.name;
+    let (id, pass) = pool
+        .run(move |db| {
+            login_throttle(db, &ip64, &ip48, &name)?;
+            let row = db
+                .query_row("SELECT id, pass FROM user WHERE name=?1", [&name], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?;
+            row.ok_or_else(|| ApiError::new(401, "wrong name or password"))
+        })
+        .await??;
+    let password = c.password;
+    blocking(move || {
+        let parsed = PasswordHash::new(&pass).map_err(|_| ApiError::new(500, "internal error"))?;
+        let _slot = Slot::take(&ctx.hashes, MAX_HASHES)?;
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .map_err(|_| ApiError::new(401, "wrong name or password"))
+    })
+    .await?;
+    pool.run(move |db| {
+        let token = new_token()?;
+        db.execute(
+            "UPDATE user SET token=?1 WHERE id=?2",
+            params![token_hash(&token), id],
+        )?;
+        Ok(json!({"token": token}))
+    })
+    .await?
+}
+
+fn format_of(query: &HashMap<String, String>) -> Result<u8, ApiError> {
+    query
         .get("format")
         .and_then(|f| f.parse().ok())
         .filter(|f| (1..=3).contains(f))
@@ -563,43 +620,56 @@ fn verify_isolated(
         .map_err(|_| ApiError::new(422, rejected))
 }
 
-fn submit(req: &Req, db: &Connection, ctx: &Ctx, sha: &str) -> ApiResult {
-    let user = auth(req, db)?;
+async fn submit(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>, sha: String) -> ApiResult {
+    let (head, upload) = req.into_parts();
+    let head = Request::from_parts(head, ());
+    let query = query_of(url_of(&head));
+    let user = pool.run(move |db| auth(&head, db)).await??;
     // Per score, not per chart: a wrong format then costs only the one who sent it.
-    let format = format_of(url_of(req))?;
-    let upload = req.body();
+    let format = format_of(&query)?;
     // The chart comes with every score and is dropped after the check, so the server holds no charts.
-    let chart_len = query_of(url_of(req))
+    let chart_len = query
         .get("chart")
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| *n <= MAX_CHART && *n <= upload.len())
         .ok_or(ApiError::new(400, "chart length must come with the upload"))?;
-    if core::chart_sha256(&upload[..chart_len]) != sha {
-        return Err(ApiError::new(400, "chart does not match its hash"));
-    }
-    let (info, v) = {
-        let _slot = CheckSlot::take(ctx, user)?;
-        verify_isolated(format, chart_len, upload)?
-    };
+    let room = query.get("room").cloned();
+    let (ctx_check, sha_check) = (ctx.clone(), sha.clone());
+    let (info, v) = blocking(move || {
+        if hex(&Sha256::digest(&upload[..chart_len])) != sha_check {
+            return Err(ApiError::new(400, "chart does not match its hash"));
+        }
+        let _slot = CheckSlot::take(&ctx_check, user)?;
+        verify_isolated(format, chart_len, &upload)
+    })
+    .await?;
     if !v.ok {
         return Err(ApiError::new(422, "replay could not be verified"));
     }
-    db.execute(
-        "INSERT INTO chart(sha256,title,artist) VALUES(?1,?2,?3)
-         ON CONFLICT(sha256) DO UPDATE SET title=excluded.title, artist=excluded.artist",
-        params![sha, info.title, info.artist],
-    )?;
-    let (prev_rank, _, _) = standing(db, sha, Some(user))?;
-    db.execute(
-        "INSERT INTO score(user,sha256,clear,ex,max_combo,miss,notes,gauge_type,date) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-         ON CONFLICT(user,sha256) DO UPDATE SET clear=MAX(score.clear,excluded.clear), ex=MAX(score.ex,excluded.ex),
-           max_combo=MAX(score.max_combo,excluded.max_combo), miss=MIN(score.miss,excluded.miss),
-           date=CASE WHEN excluded.ex>score.ex THEN excluded.date ELSE score.date END",
-        params![user, sha, v.clear, v.ex_score, v.max_combo, v.miss, v.total_notes, v.gauge_type, now()],
-    )?;
+    let sha_db = sha.clone();
+    let prev_rank = pool
+        .run(move |db| {
+            let tx = db.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO chart(sha256,title,artist) VALUES(?1,?2,?3)
+                 ON CONFLICT(sha256) DO UPDATE SET title=excluded.title, artist=excluded.artist",
+                params![sha_db, info.title, info.artist],
+            )?;
+            let (prev_rank, _, _) = standing(&tx, &sha_db, Some(user))?;
+            tx.execute(
+                "INSERT INTO score(user,sha256,clear,ex,max_combo,miss,notes,gauge_type,date) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(user,sha256) DO UPDATE SET clear=MAX(score.clear,excluded.clear), ex=MAX(score.ex,excluded.ex),
+                   max_combo=MAX(score.max_combo,excluded.max_combo), miss=MIN(score.miss,excluded.miss),
+                   date=CASE WHEN excluded.ex>score.ex THEN excluded.date ELSE score.date END",
+                params![user, sha_db, v.clear, v.ex_score, v.max_combo, v.miss, v.total_notes, v.gauge_type, now()],
+            )?;
+            tx.commit()?;
+            Ok::<_, ApiError>(prev_rank)
+        })
+        .await??;
     // After the save: the room must not show a final score the database does not hold.
-    if let Some(code) = query_of(url_of(req)).get("room") {
-        lock_rooms(ctx).record_final(code, user, sha, v.seed, v.ex_score as u32);
+    if let Some(code) = room {
+        lock_rooms(&ctx).record_final(&code, user, &sha, v.seed, v.ex_score);
     }
     Ok(
         json!({"clear": v.clear, "ex": v.ex_score, "max_combo": v.max_combo, "miss": v.miss, "notes": v.total_notes, "prev_rank": prev_rank}),
@@ -737,7 +807,7 @@ fn add_claims(req: &Req, db: &Connection) -> ApiResult {
                 s.ex,
                 s.max_combo,
                 s.miss,
-                s.date.min(now())
+                s.date.clamp(0, now())
             ])?;
         }
     }
@@ -838,12 +908,6 @@ fn route(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
     };
     match (req.method(), parts.as_slice()) {
         (&Method::GET, ["health"]) => Ok(json!({"ok": true})),
-        (&Method::POST, ["register"]) => register(req, db, ctx),
-        (&Method::POST, ["login"]) => login(req, db, ctx),
-        (&Method::POST, ["scores", sha]) => {
-            sha_ok(sha)?;
-            submit(req, db, ctx, sha)
-        }
         (&Method::GET, ["scores", sha]) => {
             sha_ok(sha)?;
             ranking(req, db, sha, url)
@@ -861,6 +925,22 @@ fn route(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
         (&Method::DELETE, ["rivals", name]) => remove_rival(req, db, &percent_decode(name)?),
         (&Method::POST, ["table-ranking"]) => table_ranking(req, db, ctx),
         _ => Err(ApiError::new(404, "not found")),
+    }
+}
+
+async fn dispatch(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
+    let parts: Vec<&str> = req.uri().path().trim_matches('/').split('/').collect();
+    match (req.method(), parts.as_slice()) {
+        (&Method::POST, ["register"]) => register(req, ctx, pool).await,
+        (&Method::POST, ["login"]) => login(req, ctx, pool).await,
+        (&Method::POST, ["scores", sha]) => {
+            if !valid_sha(sha) {
+                return Err(ApiError::new(400, "bad hash"));
+            }
+            let sha = (*sha).to_string();
+            submit(req, ctx, pool, sha).await
+        }
+        _ => pool.run(move |db| route(&req, db, &ctx)).await?,
     }
 }
 
@@ -940,9 +1020,10 @@ async fn open_play(mut req: Request<Incoming>, ctx: Arc<Ctx>, pool: Arc<Pool>) -
     };
     let session = play::Session::new(user, name);
     tokio::spawn(async move {
-        match upgrade.await {
-            Ok(stream) => play::serve(TokioIo::new(stream), &ctx.rooms, session).await,
-            Err(e) => eprintln!("websocket upgrade: {e}"),
+        match tokio::time::timeout(Duration::from_secs(10), upgrade).await {
+            Ok(Ok(stream)) => play::serve(TokioIo::new(stream), &ctx.rooms, session).await,
+            Ok(Err(e)) => eprintln!("websocket upgrade: {e}"),
+            Err(_) => eprintln!("websocket upgrade: timed out"),
         }
         close_play(&ctx, user);
     });
@@ -964,14 +1045,8 @@ async fn handle(mut req: Request<Incoming>, peer: IpAddr, ctx: Arc<Ctx>, pool: A
         return open_play(req, ctx, pool).await;
     }
     req.extensions_mut().insert(peer);
-    let result = match read_body(req, &ctx.uploads).await {
-        Ok((req, permit)) => pool
-            .run(move |db| {
-                let _permit = permit;
-                route(&req, db, &ctx)
-            })
-            .await
-            .and_then(|r| r),
+    let result = match read_body(req, &ctx).await {
+        Ok((req, _permit)) => dispatch(req, ctx, pool).await,
         Err(e) => Err(e),
     };
     reply(result)
@@ -1042,9 +1117,7 @@ fn verify_main(args: &[String]) -> i32 {
     }
     confine_child();
     let (chart, replay) = upload.split_at(chart_len);
-    match core::check_chart(chart, format)
-        .and_then(|info| Ok((info, core::verify(chart, replay, format)?)))
-    {
+    match core::verify(chart, replay, format) {
         Ok(checked) => {
             println!("{}", serde_json::to_string(&checked).unwrap_or_default());
             0
@@ -1133,6 +1206,7 @@ fn main() {
         hashes: AtomicUsize::new(0),
         table_rankings: AtomicUsize::new(0),
         uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
+        bodies: Arc::new(Semaphore::new(MAX_BODIES)),
         rooms: Mutex::new(rooms::Rooms::default()),
         online: Mutex::new(HashMap::new()),
     });
@@ -1170,27 +1244,30 @@ mod tests {
 
     #[test]
     fn core_rejects_files_without_notes() {
-        assert!(core::check_chart(b"not a chart", 1).is_err());
-        let named = core::check_chart(
-            b"#TITLE A\n#ARTIST B\n#BPM 120\n#WAV01 a.wav\n#00111:01\n",
-            1,
-        );
-        assert_eq!(named.unwrap().title, "A");
+        assert!(core::verify(b"not a chart", &replay_with_press(b"not a chart", 0), 1).is_err());
+        let named = b"#TITLE A\n#ARTIST B\n#BPM 120\n#WAV01 a.wav\n#00111:01\n";
+        let (info, _) = core::verify(named, &replay_with_press(named, 2_000_000), 1).unwrap();
+        assert_eq!(info.title, "A");
+        assert_eq!(info.artist, "B");
         let long = format!(
             "#TITLE {}\n#BPM 120\n#WAV01 a.wav\n#00111:01\n",
             "a".repeat(999)
         );
-        assert_eq!(
-            core::check_chart(long.as_bytes(), 1).unwrap().title.len(),
-            255
-        );
+        let (info, _) = core::verify(
+            long.as_bytes(),
+            &replay_with_press(long.as_bytes(), 2_000_000),
+            1,
+        )
+        .unwrap();
+        assert_eq!(info.title.len(), 255);
         // Five measures at 0.001 BPM: a check of it would take minutes.
-        assert!(core::check_chart(b"#BPM 0.001\n#WAV01 a.wav\n#00511:01\n", 1).is_err());
+        let slow = b"#BPM 0.001\n#WAV01 a.wav\n#00511:01\n";
+        assert!(core::verify(slow, &replay_with_press(slow, 0), 1).is_err());
     }
 
     fn replay_with_press(chart: &[u8], time_us: u64) -> Vec<u8> {
         let mut out = b"ACTR\x02".to_vec();
-        out.extend_from_slice(core::chart_sha256(chart).as_bytes());
+        out.extend_from_slice(hex(&Sha256::digest(chart)).as_bytes());
         // gauge NORMAL, then random, gauge shift, 2P side, algorithm, seed, #RANDOM count, event count
         out.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 1]);
         let mut zigzag = time_us << 1;
@@ -1270,6 +1347,7 @@ mod tests {
             hashes: AtomicUsize::new(0),
             table_rankings: AtomicUsize::new(0),
             uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
+            bodies: Arc::new(Semaphore::new(MAX_BODIES)),
             rooms: Mutex::default(),
             online: Mutex::new(HashMap::new()),
         }
@@ -1305,23 +1383,24 @@ mod tests {
     }
 
     #[test]
-    fn large_bodies_are_capped_and_small_ones_are_not() {
+    fn large_bodies_and_small_bodies_have_separate_caps() {
         let ctx = test_ctx();
         let held: Vec<_> = (0..MAX_UPLOADS)
-            .map(|_| upload_slot(&ctx.uploads, MAX_CHART + MAX_REPLAY).unwrap())
+            .map(|_| body_slot(&ctx, MAX_CHART + MAX_REPLAY).unwrap())
             .collect();
         assert_eq!(
-            upload_slot(&ctx.uploads, MAX_CHART + MAX_REPLAY)
-                .err()
-                .unwrap()
-                .0,
+            body_slot(&ctx, MAX_CHART + MAX_REPLAY).err().unwrap().0,
             503
         );
-        assert!(upload_slot(&ctx.uploads, MAX_JSON).unwrap().is_none());
+        // Non-upload bodies use their own bounded pool.
+        let small: Vec<_> = (0..MAX_BODIES)
+            .map(|_| body_slot(&ctx, MAX_JSON).unwrap())
+            .collect();
+        assert_eq!(body_slot(&ctx, MAX_JSON).err().unwrap().0, 503);
         drop(held);
-        assert!(upload_slot(&ctx.uploads, MAX_CHART + MAX_REPLAY)
-            .unwrap()
-            .is_some());
+        drop(small);
+        assert!(body_slot(&ctx, MAX_CHART + MAX_REPLAY).is_ok());
+        assert!(body_slot(&ctx, MAX_JSON).is_ok());
     }
 
     #[test]
@@ -1381,6 +1460,15 @@ mod tests {
             client_key(Some("2001:db8:1:2::a"), proxy, 3),
             client_key(Some("2001:db8:1:3::a"), proxy, 3),
             "a /48 is one network"
+        );
+        assert_eq!(
+            client_key(Some("::ffff:198.51.100.1"), proxy, 4),
+            "198.51.100.1"
+        );
+        assert_ne!(
+            client_key(Some("::ffff:198.51.100.1"), proxy, 4),
+            client_key(Some("::ffff:198.51.100.2"), proxy, 4),
+            "IPv4-mapped IPv6 addresses must not collapse into one bucket"
         );
     }
 
@@ -1481,12 +1569,75 @@ mod tests {
 
     #[test]
     fn only_score_uploads_take_a_large_body() {
+        let valid = format!("/scores/{}", "a".repeat(64));
+        assert_eq!(body_limit(&Method::POST, &valid, true), MAX_CHART + MAX_REPLAY);
         assert_eq!(
-            body_limit(&Method::POST, &format!("/scores/{}", "a".repeat(64))),
-            MAX_CHART + MAX_REPLAY
+            body_limit(&Method::POST, &valid, false),
+            MAX_JSON,
+            "unauthenticated upload must not claim a 32 MiB slot"
         );
-        assert_eq!(body_limit(&Method::POST, "/login"), MAX_JSON);
-        assert_eq!(body_limit(&Method::GET, "/scores/x"), MAX_JSON);
+        assert_eq!(body_limit(&Method::POST, "/scores/x", true), MAX_JSON);
+        assert_eq!(body_limit(&Method::POST, "/login", true), MAX_JSON);
+        assert_eq!(body_limit(&Method::GET, &valid, true), MAX_JSON);
+    }
+
+    #[test]
+    fn login_throttle_bounds_attempt_rows_and_ipv6_48() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        // Random-name flood from one IPv4 stops inserting per-name rows after LOGIN_ATTEMPTS * 3.
+        for i in 0..(LOGIN_ATTEMPTS * 3) {
+            assert!(login_throttle(&db, "198.51.100.9", "198.51.100.9", &format!("u{i}")).is_ok());
+        }
+        let rows_at_cap: i64 = db
+            .query_row("SELECT COUNT(*) FROM attempt", [], |r| r.get(0))
+            .unwrap();
+        for i in 0..20 {
+            assert_eq!(
+                login_throttle(&db, "198.51.100.9", "198.51.100.9", &format!("flood{i}"))
+                    .unwrap_err()
+                    .0,
+                429
+            );
+        }
+        let rows_after: i64 = db
+            .query_row("SELECT COUNT(*) FROM attempt", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows_after, rows_at_cap, "banned IP must not bloat attempt table");
+
+        // Rotating /64s within one IPv6 /48 hits the /48 cap.
+        let ip48 = client_key(Some("2001:db8:abcd:0::1"), None, 3);
+        for i in 0..(LOGIN_ATTEMPTS * 6) {
+            let ip64 = client_key(Some(&format!("2001:db8:abcd:{i:x}::1")), None, 4);
+            assert!(login_throttle(&db, &ip64, &ip48, "target").is_ok());
+        }
+        let ip64 = client_key(Some("2001:db8:abcd:ffff::1"), None, 4);
+        assert_eq!(login_throttle(&db, &ip64, &ip48, "target").unwrap_err().0, 429);
+    }
+
+    #[test]
+    fn negative_claim_date_is_clamped_to_zero() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO user(id,name,pass,token) VALUES(1,'p','',?1)",
+            [token_hash("tok")],
+        )
+        .unwrap();
+        let sha = "b".repeat(64);
+        let body = format!(
+            r#"{{"scores":[{{"sha256":"{sha}","clear":4,"ex":100,"max_combo":10,"miss":0,"date":{}}}]}}"#,
+            i64::MIN
+        );
+        let req = Request::builder()
+            .header("Authorization", "Bearer tok")
+            .body(Bytes::from(body))
+            .unwrap();
+        add_claims(&req, &db).unwrap();
+        let stored: i64 = db
+            .query_row("SELECT date FROM claim WHERE user=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub const MAX_PLAYERS: usize = 8;
 pub const START_DELAY: Duration = Duration::from_secs(8);
 /// Clients report several times a second, so this much silence means gone.
 const PLAYER_TIMEOUT: Duration = Duration::from_secs(30);
+const PRUNE_GAP: Duration = Duration::from_secs(1);
 const CODE_LEN: usize = 6;
 /// No 0, O, 1 or I: a code is read out loud.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -51,8 +52,8 @@ impl Player {
     fn apply(&mut self, r: &Report, current: u32, now: Instant) {
         self.seen = now;
         self.has_chart = r.has_chart;
-        // A report sent before a new round started must not fill it with the last song's score.
-        if r.round == current {
+        // A report sent before a new round started or after a verified final score must not overwrite it.
+        if r.round == current && self.final_ex.is_none() {
             self.ex = r.ex.min(1 << 24);
             self.judged = r.judged.min(1 << 24);
             self.gauge = if r.gauge.is_finite() {
@@ -74,11 +75,13 @@ pub struct Room {
     pub seed: u64,
     pub starts_at: Option<Instant>,
     pub players: Vec<Player>,
+    pub final_scores: HashMap<i64, u32>,
 }
 
 #[derive(Default)]
 pub struct Rooms {
     rooms: HashMap<String, Room>,
+    last_prune: Option<Instant>,
 }
 
 /// Clamped: the numbers end up on other players' screens.
@@ -117,6 +120,7 @@ fn player(user: i64, name: &str, now: Instant) -> Player {
 
 impl Rooms {
     fn prune(&mut self, now: Instant) {
+        self.last_prune = Some(now);
         self.rooms.retain(|_, room| {
             room.players
                 .retain(|p| now.duration_since(p.seen) < PLAYER_TIMEOUT);
@@ -131,6 +135,15 @@ impl Rooms {
         });
     }
 
+    fn prune_if_due(&mut self, now: Instant) {
+        if self
+            .last_prune
+            .is_none_or(|at| now.saturating_duration_since(at) >= PRUNE_GAP)
+        {
+            self.prune(now);
+        }
+    }
+
     pub fn create(
         &mut self,
         code: String,
@@ -140,9 +153,13 @@ impl Rooms {
         title: &str,
         now: Instant,
     ) -> Result<(), RoomError> {
-        self.prune(now);
         // One room at a time: leaving the old one keeps a player from filling the table.
         self.leave(user);
+        if self.rooms.len() >= MAX_ROOMS || self.rooms.contains_key(&code) {
+            self.prune(now);
+        } else {
+            self.prune_if_due(now);
+        }
         if self.rooms.len() >= MAX_ROOMS || self.rooms.contains_key(&code) {
             return Err(RoomError::TooMany);
         }
@@ -157,6 +174,7 @@ impl Rooms {
                 seed: 0,
                 starts_at: None,
                 players: vec![player(user, name, now)],
+                final_scores: HashMap::new(),
             },
         );
         Ok(())
@@ -170,9 +188,6 @@ impl Rooms {
         now: Instant,
     ) -> Result<(), RoomError> {
         self.prune(now);
-        if !self.rooms.contains_key(code) {
-            return Err(RoomError::NotFound);
-        }
         let room = self.rooms.get(code).ok_or(RoomError::NotFound)?;
         if !room.players.iter().any(|p| p.user == user) {
             if room.players.len() >= MAX_PLAYERS {
@@ -180,7 +195,13 @@ impl Rooms {
             }
             self.leave(user);
             let room = self.rooms.get_mut(code).ok_or(RoomError::NotFound)?;
-            room.players.push(player(user, name, now));
+            let mut joined = player(user, name, now);
+            if let Some(&ex) = room.final_scores.get(&user) {
+                joined.final_ex = Some(ex);
+                joined.ex = ex;
+                joined.done = true;
+            }
+            room.players.push(joined);
         }
         Ok(())
     }
@@ -246,9 +267,11 @@ impl Rooms {
         room.round_sha256 = room.sha256.clone();
         room.seed = seed;
         room.starts_at = Some(now + START_DELAY);
+        room.final_scores.clear();
         for p in &mut room.players {
             p.ex = 0;
             p.judged = 0;
+            p.gauge = 0.0;
             p.done = false;
             p.final_ex = None;
         }
@@ -262,7 +285,7 @@ impl Rooms {
         r: &Report,
         now: Instant,
     ) -> Result<Value, RoomError> {
-        self.prune(now);
+        self.prune_if_due(now);
         let room = self.rooms.get_mut(code).ok_or(RoomError::NotFound)?;
         let current = room.round;
         let p = room
@@ -287,14 +310,13 @@ impl Rooms {
         if room.round == 0 || room.round_sha256 != sha256 || room.seed != seed {
             return;
         }
-        if let Some(p) = room
-            .players
-            .iter_mut()
-            .find(|p| p.user == user && p.final_ex.is_none())
-        {
-            p.final_ex = Some(ex);
-            p.ex = ex;
-            p.done = true;
+        if let Some(p) = room.players.iter_mut().find(|p| p.user == user) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = room.final_scores.entry(user) {
+                slot.insert(ex);
+                p.final_ex = Some(ex);
+                p.ex = ex;
+                p.done = true;
+            }
         }
     }
 }
@@ -443,5 +465,73 @@ mod tests {
         );
         rooms.leave(1);
         assert!(!rooms.rooms.contains_key("BBBBBB"));
+    }
+
+    #[test]
+    fn leave_and_rejoin_keeps_final_score_and_start_resets_gauge() {
+        let now = Instant::now();
+        let mut rooms = Rooms::default();
+        room_with_two(&mut rooms, now);
+        rooms.start("AAAAAA", 1, 7, now).unwrap();
+        rooms.report("AAAAAA", 2, &report(50), now).unwrap();
+        rooms.record_final("AAAAAA", 2, SHA, 7, 100);
+        // Late live report after final_ex must not overwrite ex or done.
+        let after = rooms
+            .report("AAAAAA", 2, &report(999), now)
+            .ok()
+            .unwrap();
+        assert_eq!(after["players"][1]["final_ex"], 100);
+        assert_eq!(after["players"][1]["ex"], 100);
+        assert_eq!(after["players"][1]["done"], true);
+        // Leave and rejoin must preserve final_ex and ignore a retry replay.
+        rooms.leave(2);
+        rooms.join("AAAAAA", 2, "two", now).unwrap();
+        rooms.record_final("AAAAAA", 2, SHA, 7, 999);
+        let rejoined = rooms.view_of("AAAAAA", 1, now).unwrap();
+        assert_eq!(rejoined["players"][1]["final_ex"], 100);
+        assert_eq!(rejoined["players"][1]["ex"], 100);
+        assert_eq!(rejoined["players"][1]["done"], true);
+        // Next round clears final_scores and resets gauge.
+        let later = now + START_DELAY;
+        rooms.start("AAAAAA", 1, 8, later).unwrap();
+        let next = rooms.view_of("AAAAAA", 1, later).unwrap();
+        assert_eq!(next["players"][1]["gauge"], 0.0);
+        assert!(next["players"][1]["final_ex"].is_null());
+        rooms.record_final("AAAAAA", 2, SHA, 8, 200);
+        assert_eq!(
+            rooms.view_of("AAAAAA", 1, later).unwrap()["players"][1]["final_ex"],
+            200
+        );
+    }
+
+    #[test]
+    fn report_prunes_at_most_once_per_second_and_create_force_prunes_when_full() {
+        let now = Instant::now();
+        let mut rooms = Rooms::default();
+        room_with_two(&mut rooms, now);
+        // Prime last_prune just before player 2 times out.
+        let just_before = now + PLAYER_TIMEOUT - Duration::from_millis(200);
+        rooms.report("AAAAAA", 1, &report(0), just_before).unwrap();
+        // 300 ms later, player 2 is past PLAYER_TIMEOUT, but PRUNE_GAP has not elapsed.
+        let within_gap = just_before + Duration::from_millis(300);
+        let v = rooms.report("AAAAAA", 1, &report(0), within_gap).unwrap();
+        assert_eq!(v["players"].as_array().unwrap().len(), 2);
+        // Once PRUNE_GAP elapses, player 2 is pruned.
+        let after_gap = just_before + PRUNE_GAP;
+        let v = rooms.report("AAAAAA", 1, &report(0), after_gap).unwrap();
+        assert_eq!(v["players"].as_array().unwrap().len(), 1);
+
+        // Filling MAX_ROOMS with stale rooms still lets create() force-prune within PRUNE_GAP.
+        let mut full = Rooms::default();
+        for i in 0..MAX_ROOMS {
+            let code = format!("R{i:05}");
+            full.create(code, (i + 1) as i64, "p", SHA, "t", now)
+                .unwrap();
+        }
+        let stale = now + PLAYER_TIMEOUT + Duration::from_millis(100);
+        full.last_prune = Some(stale);
+        assert!(full
+            .create("NEW001".into(), 99_999, "new", SHA, "t", stale)
+            .is_ok());
     }
 }

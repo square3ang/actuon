@@ -68,5 +68,7 @@ h1.title { margin: 0; font: 800 var(--head-32)/1.2 var(--suite); overflow: hidde
 .readouts { display: flex; flex-wrap: wrap; gap: var(--space-6); }
 .readout { flex: 1 1 200px; display: flex; flex-direction: column; font: 800 var(--num-48)/1.1 var(--suite); text-align: right; }
 .readout > span:first-child { font: 500 var(--text-14) var(--suite); color: var(--cyan); text-align: left; padding: var(--space-4) 0; }
+.pager { display: flex; justify-content: space-between; gap: var(--space-10); padding: var(--space-10) var(--space-6) 0; }
+.pager a { color: var(--sky); text-decoration: none; border-radius: var(--radius-6); padding: var(--space-4) var(--space-10); }
 @media (max-width: 40rem) { .wide { display: none; } th, td { padding: 0 var(--space-6); } .rank { width: 44px; } .lamp-col { width: 104px; } .ex { width: 76px; } }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }

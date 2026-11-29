@@ -24,7 +24,8 @@ const CLEAR_NAMES: [&str; 11] = [
 ];
 /// EASY in beatoraja's clear numbering, which the server uses.
 const FIRST_CLEAR: usize = 4;
-const WORKERS: usize = 4;
+const WORKERS: usize = 16;
+const PAGE_SIZE: u32 = 100;
 
 #[derive(Deserialize)]
 struct Recent {
@@ -132,7 +133,7 @@ fn lookup(refused: bool) -> String {
         ""
     };
     format!(
-        r#"<form action="/" method="get" class="lookup"><label for="chart">CHART SHA-256</label><input id="chart" name="chart" required maxlength="64" autocomplete="off" spellcheck="false"><button>Open</button>{alert}</form>"#
+        r#"<form action="/" method="get" class="lookup"><label for="chart">CHART SHA-256</label><input id="chart" name="chart" required maxlength="128" autocomplete="off" spellcheck="false"><button>Open</button>{alert}</form>"#
     )
 }
 
@@ -174,7 +175,7 @@ fn readout(label: &str, n: u32) -> String {
     )
 }
 
-fn ranking_rows(scores: Vec<RankedScore>) -> String {
+fn ranking_rows(scores: Vec<RankedScore>, offset: u32) -> String {
     let rows: String = scores
         .iter()
         .enumerate()
@@ -182,7 +183,7 @@ fn ranking_rows(scores: Vec<RankedScore>) -> String {
             let claim = if s.verified { "" } else { r#"<span class="claim">UNVERIFIED</span>"# };
             format!(
                 r#"<tr><td class="num">{}</td><td class="clip">{}{claim}</td><td>{}</td><td class="num">{}</td><td class="num wide">{}</td><td class="num wide">{}</td><td class="num wide dim">{}</td></tr>"#,
-                i + 1, esc(&s.name), lamp(s.clear), digits(s.ex, 5), s.miss, s.max_combo, utc_date(s.date)
+                offset as usize + i + 1, esc(&s.name), lamp(s.clear), digits(s.ex, 5), s.miss, s.max_combo, utc_date(s.date)
             )
         })
         .collect();
@@ -191,7 +192,7 @@ fn ranking_rows(scores: Vec<RankedScore>) -> String {
     )
 }
 
-fn chart(sha: &str, ranking: Option<Ranking>) -> String {
+fn chart(sha: &str, offset: u32, ranking: Option<Ranking>) -> String {
     let (title, artist) = ranking.as_ref().map_or_else(
         || (esc(sha), String::new()),
         |r| (chart_name(&r.title, sha), esc(&r.artist)),
@@ -199,13 +200,36 @@ fn chart(sha: &str, ranking: Option<Ranking>) -> String {
     let body = match ranking {
         None => notice("Could not reach the IR server"),
         Some(r) => {
+            let shown = r.scores.len() as u32;
             let list = if r.scores.is_empty() {
                 notice("No scores on this chart.")
             } else {
-                ranking_rows(r.scores)
+                ranking_rows(r.scores, offset)
+            };
+            let prev = (offset > 0).then(|| {
+                let back = offset.saturating_sub(PAGE_SIZE);
+                let href = if back == 0 {
+                    format!("/charts/{}", esc(sha))
+                } else {
+                    format!("/charts/{}?offset={back}", esc(sha))
+                };
+                format!(r#"<a href="{href}">Prev</a>"#)
+            });
+            let next = (offset.saturating_add(shown) < r.total && shown > 0).then(|| {
+                let forward = offset.saturating_add(PAGE_SIZE);
+                format!(r#"<a href="/charts/{}?offset={forward}">Next</a>"#, esc(sha))
+            });
+            let pager = if prev.is_some() || next.is_some() {
+                format!(
+                    r#"<nav class="pager">{}{}</nav>"#,
+                    prev.unwrap_or_default(),
+                    next.unwrap_or_default()
+                )
+            } else {
+                String::new()
             };
             format!(
-                r#"<div class="readouts">{}{}</div><section class="panel"><h1>RANKING</h1>{list}</section>"#,
+                r#"<div class="readouts">{}{}</div><section class="panel"><h1>RANKING</h1>{list}{pager}</section>"#,
                 readout("PLAYERS", r.total),
                 readout("CLEARS", r.clears[FIRST_CLEAR..].iter().sum())
             )
@@ -254,6 +278,32 @@ fn asset(bytes: &[u8], content_type: &str) -> Response<std::io::Cursor<Vec<u8>>>
         .with_header(Header::from_bytes("Cache-Control", "public, max-age=300").unwrap())
 }
 
+fn decode_query_value(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'%' {
+            if let Some(byte) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+            out.push(b'%');
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_ascii_lowercase()
+}
+
 fn respond(url: &str, ir: &ureq::Agent, ir_url: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     match path {
@@ -266,7 +316,7 @@ fn respond(url: &str, ir: &ureq::Agent, ir_url: &str) -> Response<std::io::Curso
             let asked = query
                 .split('&')
                 .find_map(|p| p.strip_prefix("chart="))
-                .map(str::to_ascii_lowercase);
+                .map(decode_query_value);
             if let Some(sha) = asked.as_deref().filter(|s| is_sha256(s)) {
                 return html(303, String::new()).with_header(
                     Header::from_bytes("Location", format!("/charts/{sha}")).unwrap(),
@@ -283,14 +333,50 @@ fn respond(url: &str, ir: &ureq::Agent, ir_url: &str) -> Response<std::io::Curso
         }
         _ => match path.strip_prefix("/charts/").filter(|s| is_sha256(s)) {
             Some(sha) => {
-                let ranking = fetch(ir, &format!("{ir_url}/scores/{sha}"))
+                let offset: u32 = query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix("offset="))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let scores_url = if offset == 0 {
+                    format!("{ir_url}/scores/{sha}?limit={PAGE_SIZE}")
+                } else {
+                    format!("{ir_url}/scores/{sha}?limit={PAGE_SIZE}&offset={offset}")
+                };
+                let ranking = fetch(ir, &scores_url)
                     .inspect_err(|e| eprintln!("ranking: {e}"))
                     .ok();
                 let status = if ranking.is_some() { 200 } else { 502 };
-                html(status, document("Chart ranking", chart(sha, ranking)))
+                html(
+                    status,
+                    document("Chart ranking", chart(sha, offset, ranking)),
+                )
             }
             None => html(404, document("Not found", not_found())),
         },
+    }
+}
+
+fn serve_request(
+    method: &Method,
+    url: &str,
+    ir: &ureq::Agent,
+    ir_url: &str,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    match method {
+        Method::Get => respond(url, ir, ir_url),
+        Method::Head => {
+            let r = respond(url, ir, ir_url);
+            let status = r.status_code();
+            let headers = r.headers().to_vec();
+            let mut out = Response::from_data(Vec::new()).with_status_code(status);
+            for h in headers {
+                out.add_header(h);
+            }
+            out
+        }
+        _ => html(405, document("Not found", not_found()))
+            .with_header(Header::from_bytes("Allow", "GET, HEAD").unwrap()),
     }
 }
 
@@ -304,11 +390,7 @@ fn worker(server: Arc<Server>, ir: ureq::Agent, ir_url: String) {
                 std::process::exit(1);
             }
         };
-        let response = if *req.method() == Method::Get {
-            respond(req.url(), &ir, &ir_url)
-        } else {
-            html(405, document("Not found", not_found()))
-        };
+        let response = serve_request(req.method(), req.url(), &ir, &ir_url);
         if let Err(e) = req.respond(response) {
             eprintln!("respond: {e}");
         }
@@ -384,7 +466,7 @@ mod tests {
             date: 0,
             verified: false,
         }];
-        let page = document("t", ranking_rows(scores));
+        let page = document("t", ranking_rows(scores, 0));
         assert!(!page.contains("<script>"));
         assert!(
             page.contains("UNVERIFIED") && page.contains("MAX"),
@@ -394,7 +476,7 @@ mod tests {
         let r: Ranking = serde_json_from(
             r#"{"title":"<b>t</b>","artist":"a\"<i>","clears":[0,0,0,0,0,0,0,0,0,0,0],"total":0,"scores":[]}"#,
         );
-        let head = chart(&"a0".repeat(32), Some(r));
+        let head = chart(&"a0".repeat(32), 0, Some(r));
         assert!(!head.contains("<b>") && !head.contains("<i>"));
         assert!(head.contains(r#"<p class="artist">a&quot;&lt;i&gt;</p>"#));
         let recent = recent_rows(vec![RecentScore {
@@ -426,5 +508,62 @@ mod tests {
             "http://127.0.0.1:1",
         );
         assert_eq!(found.status_code().0, 303);
+        let padded = respond(
+            &format!("/?chart=+%20{}%20+", "A0".repeat(32)),
+            &dead,
+            "http://127.0.0.1:1",
+        );
+        assert_eq!(padded.status_code().0, 303);
+        let head = serve_request(&Method::Head, "/style.css", &dead, "http://127.0.0.1:1");
+        assert_eq!(head.status_code().0, 200);
+        assert_eq!(head.data_length(), Some(0));
+        let denied = serve_request(&Method::Post, "/", &dead, "http://127.0.0.1:1");
+        assert_eq!(denied.status_code().0, 405);
+        assert!(denied
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("Allow") && h.value.as_str() == "GET, HEAD"));
+    }
+
+    #[test]
+    fn ranking_pages_render_prev_and_next_links() {
+        let sha = "a0".repeat(32);
+        let one = || RankedScore {
+            name: "p".into(),
+            ex: 100,
+            clear: 5,
+            miss: 0,
+            max_combo: 10,
+            date: 0,
+            verified: true,
+        };
+        let page1 = chart(
+            &sha,
+            0,
+            Some(Ranking {
+                title: "t".into(),
+                artist: String::new(),
+                scores: vec![one()],
+                total: 150,
+                clears: [0; 11],
+            }),
+        );
+        assert!(page1.contains(&format!("/charts/{sha}?offset=100")));
+        assert!(!page1.contains(">Prev<"));
+
+        let page2 = chart(
+            &sha,
+            100,
+            Some(Ranking {
+                title: "t".into(),
+                artist: String::new(),
+                scores: vec![one()],
+                total: 150,
+                clears: [0; 11],
+            }),
+        );
+        assert!(page2.contains(">101</td>"));
+        assert!(page2.contains(&format!(r#"href="/charts/{sha}">Prev</a>"#)));
+        assert!(page2.contains(&format!("/charts/{sha}?offset=200")));
     }
 }

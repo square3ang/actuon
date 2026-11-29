@@ -11,6 +11,8 @@ use tokio_tungstenite::WebSocketStream;
 
 /// A player's own limit, so one connection cannot make the server work flat out.
 const MIN_GAP: Duration = Duration::from_millis(40);
+/// Clients report every 100 ms; silence this long drops half-open or parked sockets.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Far above any command: a title is the longest field.
 const MAX_MESSAGE: usize = 4096;
 const MAX_TITLE: usize = 256;
@@ -139,7 +141,16 @@ impl Session {
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     rooms: &Mutex<Rooms>,
+    session: Session,
+) {
+    serve_with_timeout(stream, rooms, session, IDLE_TIMEOUT).await;
+}
+
+async fn serve_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    rooms: &Mutex<Rooms>,
     mut session: Session,
+    idle_timeout: Duration,
 ) {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
@@ -147,14 +158,18 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await;
     let mut last = Instant::now();
     loop {
-        let text = match ws.next().await {
-            Some(Ok(Message::Text(text))) => text,
-            // tungstenite answers a ping itself, on the next read or send.
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+        let msg = match tokio::time::timeout(idle_timeout, ws.next()).await {
+            Ok(Some(Ok(msg))) => msg,
             _ => break,
         };
         tokio::time::sleep(MIN_GAP.saturating_sub(last.elapsed())).await;
         last = Instant::now();
+        let text = match msg {
+            Message::Text(text) => text,
+            // tungstenite answers a ping itself, on the next read or send.
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => break,
+        };
         let answer = session.handle(rooms, text.as_str(), last);
         if ws.send(Message::text(answer.to_string())).await.is_err() {
             break;
@@ -235,5 +250,76 @@ mod tests {
             1,
             "a player who left is gone"
         );
+    }
+
+    #[test]
+    fn idle_socket_times_out_and_pings_are_throttled() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            // Silent client must be dropped once idle_timeout expires.
+            let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let rooms = Mutex::new(Rooms::default());
+            let started = Instant::now();
+            serve_with_timeout(
+                server,
+                &rooms,
+                Session::new(1, "idle".into()),
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "idle socket should close promptly"
+            );
+
+            // Repeated pings are throttled by MIN_GAP before a following command replies.
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let rooms = std::sync::Arc::new(Mutex::new(Rooms::default()));
+            let rooms_bg = rooms.clone();
+            let task = tokio::spawn(async move {
+                serve_with_timeout(
+                    server,
+                    &rooms_bg,
+                    Session::new(2, "pinger".into()),
+                    Duration::from_secs(2),
+                )
+                .await;
+            });
+            let mut ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let ping_start = Instant::now();
+            for _ in 0..3 {
+                ws.send(Message::Ping(vec![1].into())).await.unwrap();
+            }
+            ws.send(Message::text(
+                "{\"type\":\"create\",\"sha256\":\"\",\"title\":\"\"}",
+            ))
+            .await
+            .unwrap();
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Pong(_) => continue,
+                    Message::Text(t) => {
+                        assert!(t.contains("\"type\":\"room\""), "got {t}");
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            assert!(
+                ping_start.elapsed() >= MIN_GAP * 3,
+                "pings must not bypass MIN_GAP ({:?})",
+                ping_start.elapsed()
+            );
+            drop(ws);
+            let _ = task.await;
+        });
     }
 }

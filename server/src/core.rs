@@ -1,5 +1,3 @@
-use std::os::raw::c_char;
-
 #[repr(C)]
 struct VerifyInput {
     chart: *const u8,
@@ -24,35 +22,6 @@ pub struct Verified {
     pub seed: u64,
 }
 
-extern "C" {
-    fn actuon_verify(input: *const VerifyInput, out: *mut Verified) -> i32;
-    fn actuon_check_chart(data: *const u8, len: usize, format: u8, info: *mut RawChartInfo) -> i32;
-    fn actuon_chart_hash(
-        data: *const u8,
-        len: usize,
-        sha256_hex: *mut c_char,
-        md5_hex: *mut c_char,
-    );
-}
-
-pub fn verify(chart: &[u8], replay: &[u8], format: u8) -> Result<Verified, i32> {
-    let input = VerifyInput {
-        chart: chart.as_ptr(),
-        chart_len: chart.len(),
-        replay: replay.as_ptr(),
-        replay_len: replay.len(),
-        format,
-    };
-    let mut out = Verified::default();
-    // SAFETY: the pointers outlive the call and the callee only reads through them.
-    let rc = unsafe { actuon_verify(&input, &mut out) };
-    if rc == 0 {
-        Ok(out)
-    } else {
-        Err(rc)
-    }
-}
-
 #[repr(C)]
 struct RawChartInfo {
     title: [u8; 256],
@@ -65,40 +34,44 @@ pub struct ChartInfo {
     pub artist: String,
 }
 
+extern "C" {
+    fn actuon_verify(
+        input: *const VerifyInput,
+        out: *mut Verified,
+        info: *mut RawChartInfo,
+    ) -> i32;
+}
+
 /// Up to the NUL. A cut can land inside a character, and a chart can hold anything, so this is lossy.
 fn c_text(field: &[u8]) -> String {
     let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
     String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
-pub fn check_chart(chart: &[u8], format: u8) -> Result<ChartInfo, i32> {
+pub fn verify(chart: &[u8], replay: &[u8], format: u8) -> Result<(ChartInfo, Verified), i32> {
+    let input = VerifyInput {
+        chart: chart.as_ptr(),
+        chart_len: chart.len(),
+        replay: replay.as_ptr(),
+        replay_len: replay.len(),
+        format,
+    };
+    let mut out = Verified::default();
     let mut raw = RawChartInfo {
         title: [0; 256],
         artist: [0; 256],
     };
-    // SAFETY: the pointers outlive the call, and the callee only writes inside `raw`.
-    let rc = unsafe { actuon_check_chart(chart.as_ptr(), chart.len(), format, &mut raw) };
+    // SAFETY: the pointers outlive the call; the callee only reads `input` and writes `out` and `raw`.
+    let rc = unsafe { actuon_verify(&input, &mut out, &mut raw) };
     if rc == 0 {
-        Ok(ChartInfo {
-            title: c_text(&raw.title),
-            artist: c_text(&raw.artist),
-        })
+        Ok((
+            ChartInfo {
+                title: c_text(&raw.title),
+                artist: c_text(&raw.artist),
+            },
+            out,
+        ))
     } else {
         Err(rc)
     }
-}
-
-pub fn chart_sha256(data: &[u8]) -> String {
-    let mut sha = [0u8; 64];
-    let mut md5 = [0u8; 32];
-    // SAFETY: both buffers have the sizes the C API documents.
-    unsafe {
-        actuon_chart_hash(
-            data.as_ptr(),
-            data.len(),
-            sha.as_mut_ptr().cast(),
-            md5.as_mut_ptr().cast(),
-        )
-    };
-    String::from_utf8_lossy(&sha).into_owned()
 }

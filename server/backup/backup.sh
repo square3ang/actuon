@@ -31,12 +31,42 @@ once() {
 }
 
 # The server must be stopped: it would keep writing to the database this replaces.
+db_in_use() {
+	[ -e "$1" ] || return 1
+	if command -v fuser >/dev/null 2>&1; then
+		fuser "$1" >/dev/null 2>&1
+		return $?
+	fi
+	if command -v lsof >/dev/null 2>&1; then
+		lsof "$1" >/dev/null 2>&1
+		return $?
+	fi
+	for fd in /proc/[0-9]*/fd/*; do
+		[ "$fd" -ef "$1" ] && return 0
+	done
+	return 1
+}
+
 restore() {
-	name=${1:-$(rclone lsf "$remote/db" | sort | tail -n 1)}
+	if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet actuon-ir 2>/dev/null; then
+		echo "actuon-ir is running; stop it before restoring" >&2
+		exit 1
+	fi
+	if db_in_use "$data/ir.db"; then
+		echo "$data/ir.db is open by another process; stop the server before restoring" >&2
+		exit 1
+	fi
+	if [ -n "${1:-}" ]; then
+		name=$1
+	else
+		list=$(rclone lsf --include 'ir-*.db.gz' "$remote/db")
+		name=$(printf '%s\n' "$list" | sort | tail -n 1)
+	fi
 	[ -n "$name" ] || { echo "no backup in $remote/db" >&2; exit 1; }
 	rclone copyto "$remote/db/$name" "$work/ir.db.gz"
 	gzip -d "$work/ir.db.gz"
 	check_db "$work/ir.db"
+	trap 'rm -rf "$work" "$data/ir.db.restoring"' EXIT
 	# Copied first, so a full disk stops this before anything moves.
 	cp "$work/ir.db" "$data/ir.db.restoring"
 	# Moved, not read: the database being replaced may be the corrupt one. The pid keeps two restores apart.
