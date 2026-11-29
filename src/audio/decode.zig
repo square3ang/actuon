@@ -72,8 +72,10 @@ fn decodeRaw(gpa: std.mem.Allocator, bytes: []const u8, name: []const u8, cancel
     return error.UndecodableAudio;
 }
 
+const max_channels = 16;
+
 fn readAll(gpa: std.mem.Allocator, cancel: ?*const std.atomic.Value(bool), dec: anytype, channels: u32, rate: u32, comptime read: anytype) !?Raw {
-    if (channels == 0 or rate == 0) return null;
+    if (channels == 0 or channels > max_channels or rate == 0) return null;
     const chunk = 4096;
     var out: std.ArrayList(f32) = .empty;
     errdefer out.deinit(gpa);
@@ -165,7 +167,7 @@ fn oggSpan(gpa: std.mem.Allocator, bytes: []const u8, from_us: i64, len_us: i64)
     const v = c.stb_vorbis_open_memory(bytes.ptr, @intCast(bytes.len), &err, null) orelse return error.UndecodableAudio;
     defer c.stb_vorbis_close(v);
     const info = c.stb_vorbis_get_info(v);
-    if (info.channels <= 0 or info.sample_rate == 0) return error.UndecodableAudio;
+    if (info.channels <= 0 or info.channels > max_channels or info.sample_rate == 0) return error.UndecodableAudio;
     const ch: usize = @intCast(info.channels);
     const total: usize = c.stb_vorbis_stream_length_in_samples(v);
     const from = @min(framesAt(from_us, info.sample_rate), total);
@@ -269,4 +271,20 @@ test "wav decode through resampler keeps duration" {
     std.mem.writeInt(u32, buf[24..28], 1, .little);
     std.mem.writeInt(u32, buf[28..32], 2, .little);
     try std.testing.expectError(error.UndecodableAudio, decode(std.testing.allocator, &buf, "x.wav", 48000, null));
+}
+
+test "a WAV header claiming thousands of channels is refused before allocating" {
+    var wav: [44]u8 = @splat(0);
+    @memcpy(wav[0..4], "RIFF");
+    std.mem.writeInt(u32, wav[4..8], 36, .little);
+    @memcpy(wav[8..16], "WAVEfmt ");
+    std.mem.writeInt(u32, wav[16..20], 16, .little);
+    std.mem.writeInt(u16, wav[20..22], 1, .little);
+    std.mem.writeInt(u16, wav[22..24], 65535, .little);
+    std.mem.writeInt(u32, wav[24..28], 48000, .little);
+    std.mem.writeInt(u32, wav[28..32], 48000 * 65535, .little);
+    std.mem.writeInt(u16, wav[32..34], 65535, .little);
+    std.mem.writeInt(u16, wav[34..36], 8, .little);
+    @memcpy(wav[36..40], "data");
+    try std.testing.expectError(error.UndecodableAudio, decode(std.testing.allocator, &wav, "x.wav", 48000, null));
 }

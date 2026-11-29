@@ -246,6 +246,12 @@ fn clampOptions(cfg: *Config) void {
     cfg.judge_algorithm = @min(cfg.judge_algorithm, top(core.options.Algorithm));
     cfg.ln_mode = @min(cfg.ln_mode, top(core.options.LnMode));
     cfg.hs_fix = @min(cfg.hs_fix, 4);
+    cfg.width = @max(cfg.width, 320);
+    cfg.height = @max(cfg.height, 240);
+    cfg.audio_rate = if (cfg.audio_rate == 0) 48000 else std.math.clamp(cfg.audio_rate, 8000, 384000);
+    cfg.audio_frames = if (cfg.audio_frames == 0) 128 else std.math.clamp(cfg.audio_frames, 16, 4096);
+    cfg.green_ms = if (cfg.green_ms == 0) 600 else std.math.clamp(cfg.green_ms, 1, 10_000);
+    for ([_]*f32{ &cfg.volume, &cfg.key_volume, &cfg.bg_volume, &cfg.bgm_volume, &cfg.sfx_volume }) |v| v.* = std.math.clamp(v.*, 0, 2);
 }
 
 test "an older gauge setting moves to the gauge and its auto shift" {
@@ -488,4 +494,21 @@ test "lift and the lane cover leave part of the lane open" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.1), cfg.openLane(), 0.001);
     cfg.setHidden(-1);
     try std.testing.expectEqual(@as(f32, 0), cfg.hidden);
+}
+
+test "audio, timing and volume settings stay within safe bounds" {
+    var cfg: Config = .{ .width = 0, .height = 10, .audio_rate = 0, .audio_frames = 0, .green_ms = 0, .bgm_volume = 10, .volume = -1 };
+    clampOptions(&cfg);
+    try std.testing.expectEqual(@as(u32, 320), cfg.width);
+    try std.testing.expectEqual(@as(u32, 240), cfg.height);
+    try std.testing.expectEqual(@as(u32, 48000), cfg.audio_rate);
+    try std.testing.expectEqual(@as(u32, 128), cfg.audio_frames);
+    try std.testing.expectEqual(@as(u32, 600), cfg.green_ms);
+    try std.testing.expectEqual(@as(f32, 2), cfg.bgm_volume);
+    try std.testing.expectEqual(@as(f32, 0), cfg.volume);
+    cfg.audio_rate = 100;
+    cfg.audio_frames = 99999;
+    clampOptions(&cfg);
+    try std.testing.expectEqual(@as(u32, 8000), cfg.audio_rate);
+    try std.testing.expectEqual(@as(u32, 4096), cfg.audio_frames);
 }

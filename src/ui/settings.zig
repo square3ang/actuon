@@ -847,15 +847,15 @@ fn drawValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, on: bool) vo
     switch (it) {
         .volume => if (drawSlider(g, right, y, h, cfg.volume, on)) |v| {
             cfg.volume = v;
-            a.engine.gain = v;
+            a.engine.gain.store(v, .monotonic);
         },
         .key_volume => if (drawSlider(g, right, y, h, cfg.key_volume, on)) |v| {
             cfg.key_volume = v;
-            a.engine.key_gain = v;
+            a.engine.key_gain.store(v, .monotonic);
         },
         .bg_volume => if (drawSlider(g, right, y, h, cfg.bg_volume, on)) |v| {
             cfg.bg_volume = v;
-            a.engine.bg_gain = v;
+            a.engine.bg_gain.store(v, .monotonic);
         },
         .bgm_volume => if (drawSlider(g, right, y, h, cfg.bgm_volume, on)) |v| {
             cfg.bgm_volume = v;
@@ -1103,15 +1103,15 @@ fn adjust(a: *App, it: Item, dir: i32) void {
         .audio_device => cycleDevice(a, dir),
         .volume => {
             cfg.volume = std.math.clamp(cfg.volume + 0.05 * @as(f32, @floatFromInt(dir)), 0, 1);
-            a.engine.gain = cfg.volume;
+            a.engine.gain.store(cfg.volume, .monotonic);
         },
         .key_volume => {
             cfg.key_volume = std.math.clamp(cfg.key_volume + 0.05 * @as(f32, @floatFromInt(dir)), 0, 1);
-            a.engine.key_gain = cfg.key_volume;
+            a.engine.key_gain.store(cfg.key_volume, .monotonic);
         },
         .bg_volume => {
             cfg.bg_volume = std.math.clamp(cfg.bg_volume + 0.05 * @as(f32, @floatFromInt(dir)), 0, 1);
-            a.engine.bg_gain = cfg.bg_volume;
+            a.engine.bg_gain.store(cfg.bg_volume, .monotonic);
         },
         .bgm_volume => {
             cfg.bgm_volume = std.math.clamp(cfg.bgm_volume + 0.05 * @as(f32, @floatFromInt(dir)), 0, 1);
@@ -1743,7 +1743,7 @@ test "left and right step a value, and arrow rows ignore enter" {
     openItem(a, .volume);
     key(a, c.SDL_SCANCODE_RIGHT);
     try std.testing.expectApproxEqAbs(@as(f32, 0.55), a.cfg.volume, 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.55), a.engine.gain, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.55), a.engine.gain.load(.monotonic), 0.001);
     key(a, c.SDL_SCANCODE_LEFT);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), a.cfg.volume, 0.001);
     openItem(a, .judge_offset);

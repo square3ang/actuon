@@ -142,18 +142,33 @@ pub const Room = struct {
     fn open(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8) !*Room {
         const r = try gpa.create(Room);
         errdefer gpa.destroy(r);
+        const own_base = try gpa.dupe(u8, base);
+        errdefer gpa.free(own_base);
+        const own_token = try gpa.dupe(u8, token);
+        errdefer gpa.free(own_token);
+        const lock = c.SDL_CreateMutex() orelse return error.NoMutex;
         r.* = .{
             .gpa = gpa,
             .io = io,
-            .base = try gpa.dupe(u8, base),
-            .token = try gpa.dupe(u8, token),
+            .base = own_base,
+            .token = own_token,
             .join_code = @splat(' '),
             .create_sha = null,
             .create_title = &.{},
             .creating = false,
-            .lock = c.SDL_CreateMutex() orelse return error.NoMutex,
+            .lock = lock,
         };
         return r;
+    }
+
+    fn destroy(r: *Room) void {
+        const gpa = r.gpa;
+        gpa.free(r.base);
+        gpa.free(r.token);
+        gpa.free(r.create_title);
+        gpa.free(r.want_title);
+        c.SDL_DestroyMutex(r.lock);
+        gpa.destroy(r);
     }
 
     fn run(r: *Room) !void {
@@ -163,6 +178,7 @@ pub const Room = struct {
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, sha: []const u8, title: []const u8) !*Room {
         const r = try open(gpa, io, base, token);
+        errdefer r.destroy();
         r.creating = true;
         if (sha.len == 64) r.create_sha = sha[0..64].*;
         r.create_title = try gpa.dupe(u8, title);
@@ -173,6 +189,7 @@ pub const Room = struct {
     pub fn join(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, code: []const u8) !*Room {
         if (!validCode(code)) return error.BadCode;
         const r = try open(gpa, io, base, token);
+        errdefer r.destroy();
         _ = copyInto(&r.join_code, code);
         for (&r.join_code) |*ch| ch.* = std.ascii.toUpper(ch.*);
         try r.run();
@@ -286,13 +303,7 @@ pub const Room = struct {
         r.loop();
         // The game still holds the room until it lets go, even after the server has dropped it.
         while (!r.quit.load(.acquire)) c.SDL_Delay(report_ms);
-        const gpa = r.gpa;
-        gpa.free(r.base);
-        gpa.free(r.token);
-        gpa.free(r.create_title);
-        gpa.free(r.want_title);
-        c.SDL_DestroyMutex(r.lock);
-        gpa.destroy(r);
+        r.destroy();
         return 0;
     }
 

@@ -357,12 +357,23 @@ const Windows = struct {
             var off: usize = 0;
             while (true) {
                 const next = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                const action = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
                 const len = std.mem.readInt(u32, bytes[off + 8 ..][0..4], .little);
                 // Records start on a DWORD, so the name is u16 aligned.
                 const name16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, bytes[off + 12 ..][0..len]));
                 const name = try std.unicode.wtf16LeToWtf8Alloc(a, name16);
-                const dir = if (std.fs.path.dirname(name)) |sub| try std.fs.path.join(a, &.{ r.real, sub }) else r.real;
-                if (w.reals.get(dir)) |path| try markDirty(a, dirty, path, false);
+                // FILE_ACTION_REMOVED (2) / RENAMED_OLD_NAME (4) may retire a watched subfolder before a same-named one appears.
+                if (action == 2 or action == 4) {
+                    const full = try std.fs.path.join(a, &.{ r.real, name });
+                    if (w.reals.get(full)) |path| try markDirty(a, dirty, path, true);
+                }
+                var dir: ?[]const u8 = if (std.fs.path.dirname(name)) |sub| try std.fs.path.join(a, &.{ r.real, sub }) else r.real;
+                while (dir) |d| : (dir = std.fs.path.dirname(d)) {
+                    if (w.reals.get(d)) |path| {
+                        try markDirty(a, dirty, path, false);
+                        break;
+                    }
+                }
                 if (next == 0) break;
                 off += next;
             }

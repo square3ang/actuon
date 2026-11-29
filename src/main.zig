@@ -195,7 +195,10 @@ test {
     _ = @import("audio/clip.zig");
     _ = @import("input/input.zig");
     _ = @import("db/db.zig");
+    _ = @import("db/watch.zig");
     _ = @import("net/update.zig");
+    _ = @import("net/release_sig.zig");
+    _ = @import("net/room.zig");
     _ = @import("ui/play.zig");
     _ = @import("ui/pause.zig");
     _ = @import("ui/skinconf.zig");

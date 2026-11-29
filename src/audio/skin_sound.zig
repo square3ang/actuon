@@ -73,7 +73,20 @@ pub const Entry = struct {
     }
 };
 
+/// Main thread only: bits of ui_voices slots currently held by looped skin sounds.
+var active_loops: u16 = 0;
+
 pub fn nextSlot(slot: *u8) u8 {
+    const span = engine_mod.ui_slots - engine_mod.first_oneshot_slot;
+    var cur = slot.*;
+    for (0..span) |_| {
+        const next = if (cur + 1 < engine_mod.ui_slots) cur + 1 else engine_mod.first_oneshot_slot;
+        if (active_loops & (@as(u16, 1) << @intCast(cur)) == 0) {
+            slot.* = next;
+            return cur;
+        }
+        cur = next;
+    }
     const now = slot.*;
     slot.* = if (now + 1 < engine_mod.ui_slots) now + 1 else engine_mod.first_oneshot_slot;
     return now;
@@ -142,6 +155,13 @@ pub const Player = struct {
         }
     }
 
+    fn releaseLoop(p: *Player, e: *Entry) void {
+        const s = e.loop_slot orelse return;
+        e.loop_slot = null;
+        for (p.entries[0..p.len]) |other| if (other.loop_slot == s) return;
+        active_loops &= ~(@as(u16, 1) << @intCast(s));
+    }
+
     pub fn request(p: *Player, path: []const u8, op: Op, gain: f32) void {
         const e = p.entry(path) orelse return;
         switch (op) {
@@ -150,7 +170,7 @@ pub const Player = struct {
             .stop => {
                 e.pending = null;
                 if (e.loop_slot) |s| p.engine.uiGain(s, 0);
-                e.loop_slot = null;
+                p.releaseLoop(e);
             },
         }
     }
@@ -162,9 +182,12 @@ pub const Player = struct {
             if (!e.ready.load(.acquire)) continue;
             e.pending = null;
             if (e.data.len == 0) continue;
-            const s = nextSlot(p.slot);
+            const s = if (want.loop and e.loop_slot != null) e.loop_slot.? else nextSlot(p.slot);
             p.engine.uiPlay(s, e.data, want.loop, want.gain);
-            if (want.loop) e.loop_slot = s;
+            if (want.loop) {
+                e.loop_slot = s;
+                active_loops |= @as(u16, 1) << @intCast(s);
+            }
         }
     }
 
@@ -176,6 +199,7 @@ pub const Player = struct {
         for (p.threads) |t| if (t) |th| c.SDL_WaitThread(th, null);
         if (p.queued) |s| c.SDL_DestroySemaphore(s);
         for (p.entries[0..p.len]) |e| {
+            p.releaseLoop(e);
             p.gpa.free(e.data);
             p.gpa.free(e.path);
             p.gpa.destroy(e);
@@ -237,4 +261,28 @@ test "after workers fail to start, new sounds skip the queue without starting th
     try std.testing.expect(a.ready.load(.acquire) and b.ready.load(.acquire));
     try std.testing.expect(p.queued == null);
     for (p.threads) |t| try std.testing.expect(t == null);
+}
+
+test "a looped skin sound reuses its slot and one-shot sounds skip it until stopped" {
+    const eng = try engine_mod.Engine.create(std.testing.allocator);
+    defer eng.destroy();
+    var slot: u8 = engine_mod.first_oneshot_slot;
+    var p: Player = .{ .gpa = std.testing.allocator, .io = std.testing.io, .engine = eng, .slot = &slot, .no_workers = true };
+    defer p.deinit();
+    const e = p.entry("loop.ogg").?;
+    e.data = try std.testing.allocator.alloc(f32, 4);
+    p.request("loop.ogg", .loop, 1);
+    p.tick();
+    const first = e.loop_slot.?;
+    p.request("loop.ogg", .loop, 0.5);
+    p.tick();
+    try std.testing.expectEqual(first, e.loop_slot.?);
+    for (0..engine_mod.ui_slots * 2) |_| try std.testing.expect(nextSlot(&slot) != first);
+    p.request("loop.ogg", .stop, 0);
+    try std.testing.expectEqual(@as(?u8, null), e.loop_slot);
+    var reused = false;
+    for (0..engine_mod.ui_slots) |_| if (nextSlot(&slot) == first) {
+        reused = true;
+    };
+    try std.testing.expect(reused);
 }

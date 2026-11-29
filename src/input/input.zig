@@ -258,11 +258,15 @@ const evdev = if (builtin.os.tag == .linux) struct {
     var fds: [32]linux.pollfd = undefined;
     var event_nums: [fds.len]u8 = undefined;
     var held: [fds.len]std.StaticBitSet(set1_to_sdl.len) = @splat(.empty);
-    /// The sampler reads this while the evdev thread adds devices.
+    /// The sampler reads `fds` while the evdev thread opens and closes devices.
     var n: std.atomic.Value(usize) = .init(0);
+    var fds_lock: std.atomic.Value(bool) = .init(false);
 
     fn sample(bits: *KeyBits) void {
+        while (fds_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer fds_lock.store(false, .release);
         for (fds[0..n.load(.acquire)]) |f| {
+            if (f.fd < 0) continue;
             var one: KeyBits = @splat(0);
             if (linux.errno(linux.ioctl(f.fd, EVIOCGKEY, @intFromPtr(&one))) != .SUCCESS) continue;
             for (bits, one) |*b, o| b.* |= o;
@@ -326,8 +330,10 @@ const evdev = if (builtin.os.tag == .linux) struct {
             var clock: i32 = @backingInt(linux.clockid_t.MONOTONIC);
             _ = linux.ioctl(fd, EVIOCSCLOCKID, @intFromPtr(&clock));
             event_nums[slot] = @intCast(i);
+            while (fds_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
             fds[slot] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
             if (slot == n.load(.monotonic)) n.store(slot + 1, .release);
+            fds_lock.store(false, .release);
         }
     }
 
@@ -364,8 +370,11 @@ const evdev = if (builtin.os.tag == .linux) struct {
             for (fds[0..count], 0..) |*f, slot| {
                 // An unplugged device reports HUP forever: without dropping it this loop would spin.
                 if (f.revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) {
-                    _ = linux.close(f.fd);
+                    const old = f.fd;
+                    while (fds_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
                     f.fd = -1;
+                    fds_lock.store(false, .release);
+                    _ = linux.close(old);
                     releaseHeld(slot, @intCast(@max(@as(i128, monoNs()) + delta, 0)));
                     continue;
                 }

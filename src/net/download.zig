@@ -72,7 +72,7 @@ fn extractWithin(a: std.mem.Allocator, io: std.Io, archive_path: []const u8, des
             continue;
         }
         if (std.fs.path.dirname(out_path)) |d| try fs.mkdirs(io, d);
-        const file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
+        const file = try fs.create(io, out_path);
         defer file.close(io);
         var out_buf: [1 << 16]u8 = undefined;
         var w = file.writer(io, &out_buf);

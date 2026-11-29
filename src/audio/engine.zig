@@ -19,6 +19,14 @@ pub const menu_slots = 3;
 pub const decide_slot = menu_slots;
 pub const first_oneshot_slot = decide_slot + 1;
 
+/// Monotonic count of UI frames mixed by the audio thread, used by Preview to retire buffers only after real fades.
+pub var ui_frames: std.atomic.Value(u64) = .init(0);
+
+pub fn usToFrames(us: i64, rate: u32) i64 {
+    const f = @divFloor(@as(i128, us) * rate, 1_000_000);
+    return @intCast(std.math.clamp(f, std.math.minInt(i64), std.math.maxInt(i64)));
+}
+
 pub const Sched = struct { frame: i64, wav: i32, start: u32 = 0, len: u32 = 0, key: bool = false };
 
 const Voice = struct {
@@ -64,10 +72,12 @@ pub const Engine = struct {
     cmd_tail: std.atomic.Value(u32) = .init(0),
     /// The sim and UI threads both send commands, and the ring takes one producer at a time.
     cmd_lock: std.atomic.Value(bool) = .init(false),
-    gain: f32 = 1,
+    in_mix: std.atomic.Value(bool) = .init(false),
+    paused_ack: std.atomic.Value(bool) = .init(false),
+    gain: std.atomic.Value(f32) = .init(1),
     /// Read when a voice starts, so a change is heard from the next sound.
-    key_gain: f32 = 1,
-    bg_gain: f32 = 1,
+    key_gain: std.atomic.Value(f32) = .init(1),
+    bg_gain: std.atomic.Value(f32) = .init(1),
     /// Tick clock (song µs - monotonic µs), fixed once settled; the writer thread is the only writer.
     clock_offset_us: std.atomic.Value(i64) = .init(0),
     clock_valid: std.atomic.Value(bool) = .init(false),
@@ -290,9 +300,16 @@ pub const Engine = struct {
     /// Runs on the host API's audio thread, which already outranks the game's own.
     fn paCallback(_: ?*const anyopaque, out: ?*anyopaque, count: c_ulong, _: [*c]const c.PaStreamCallbackTimeInfo, _: c.PaStreamCallbackFlags, ud: ?*anyopaque) callconv(.c) c_int {
         const e: *Engine = @ptrCast(@alignCast(ud));
-        const frames: u32 = @intCast(count);
-        e.mix(@ptrCast(@alignCast(out.?)), frames);
-        if (!e.paused) e.updateClock(e.out_latency_s, frames);
+        const dst: [*]f32 = @ptrCast(@alignCast(out.?));
+        var off: usize = 0;
+        var left: usize = @intCast(count);
+        while (left > 0) {
+            const frames: u32 = @intCast(@min(left, feed_max));
+            e.mix(dst + off * 2, frames);
+            if (!e.paused) e.updateClock(e.out_latency_s, frames);
+            off += frames;
+            left -= frames;
+        }
         return c.paContinue;
     }
 
@@ -346,11 +363,20 @@ pub const Engine = struct {
 
     /// Pauses first: it must not race the writer thread.
     pub fn load(e: *Engine, samples: []const decode.Sample, schedule: []const Sched, start_frame: i64) void {
-        e.push(.{ .set_paused = true });
-        // The writer thread only reads these while unpaused; give it a chance to observe the pause.
-        var waited: u32 = 0;
-        while (e.cmd_tail.load(.acquire) != e.cmd_head.load(.acquire) and waited < 200) : (waited += 1) c.SDL_Delay(1);
-        c.SDL_Delay(2 + @as(u32, 2048) * 1000 / e.rate);
+        const active = e.feed_thread != null or e.stream != null;
+        if (active) {
+            var waited: u32 = 0;
+            while (!e.tryPush(.{ .set_paused = true }) and waited < 200) : (waited += 1) c.SDL_Delay(1);
+            const settled = while (waited < 200) : (waited += 1) {
+                if (e.cmd_tail.load(.acquire) == e.cmd_head.load(.acquire) and e.paused_ack.load(.acquire) and !e.in_mix.load(.acquire)) break true;
+                c.SDL_Delay(1);
+            } else false;
+            // A stalled audio thread would otherwise read freed samples or schedule after load returns.
+            if (!settled) e.close();
+        } else {
+            e.paused = true;
+            e.paused_ack.store(true, .release);
+        }
         e.samples = samples;
         e.schedule = schedule;
         e.sched_pos = 0;
@@ -369,13 +395,18 @@ pub const Engine = struct {
         e.push(.{ .set_paused = p });
     }
 
-    fn push(e: *Engine, cmd: Cmd) void {
+    fn tryPush(e: *Engine, cmd: Cmd) bool {
         while (e.cmd_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer e.cmd_lock.store(false, .release);
         const h = e.cmd_head.load(.monotonic);
-        if (h -% e.cmd_tail.load(.acquire) >= e.cmd_buf.len) return;
+        if (h -% e.cmd_tail.load(.acquire) >= e.cmd_buf.len) return false;
         e.cmd_buf[h % e.cmd_buf.len] = cmd;
         e.cmd_head.store(h +% 1, .release);
+        return true;
+    }
+
+    fn push(e: *Engine, cmd: Cmd) void {
+        _ = e.tryPush(cmd);
     }
 
     pub fn play(e: *Engine, wav: i32, start_frame: u32, len: u32) void {
@@ -401,6 +432,7 @@ pub const Engine = struct {
 
     fn mixUi(e: *Engine, out: [*]f32, frames: usize) void {
         const step = 1 / @as(f32, @floatFromInt(e.rate));
+        const master = e.gain.load(.monotonic);
         for (&e.ui_voices) |*v| {
             for (0..frames) |i| {
                 if (v.data.len == 0) break;
@@ -416,11 +448,12 @@ pub const Engine = struct {
                     v.data = &.{};
                     break;
                 }
-                out[i * 2] += v.data[v.pos] * v.gain * e.gain;
-                out[i * 2 + 1] += v.data[v.pos + 1] * v.gain * e.gain;
+                out[i * 2] += v.data[v.pos] * v.gain * master;
+                out[i * 2 + 1] += v.data[v.pos + 1] * v.gain * master;
                 v.pos += 2;
             }
         }
+        _ = ui_frames.fetchAdd(frames, .release);
     }
 
     fn startVoice(e: *Engine, wav: i32, start_frame: u32, len: u32, delay: u32, gain: f32) void {
@@ -449,7 +482,7 @@ pub const Engine = struct {
         const h = e.cmd_head.load(.acquire);
         while (t != h) : (t +%= 1) {
             switch (e.cmd_buf[t % e.cmd_buf.len]) {
-                .play => |p| if (!e.paused) e.startVoice(p.wav, p.start, p.len, 0, e.key_gain),
+                .play => |p| if (!e.paused) e.startVoice(p.wav, p.start, p.len, 0, e.key_gain.load(.monotonic)),
                 .stop_wav => |w| for (&e.voices) |*v| {
                     if (v.wav == w) v.data = &.{};
                 },
@@ -468,7 +501,10 @@ pub const Engine = struct {
                     e.sched_pos = lo;
                     e.clock_valid.store(false, .release);
                 },
-                .set_paused => |p| e.paused = p,
+                .set_paused => |p| {
+                    e.paused = p;
+                    e.paused_ack.store(p, .release);
+                },
                 .ui_play => |p| e.ui_voices[p.slot] = .{ .data = p.data, .loop = p.loop, .gain = if (p.loop) 0 else p.gain, .target = p.gain },
                 .ui_gain => |p| e.ui_voices[p.slot].target = p.gain,
             }
@@ -477,6 +513,8 @@ pub const Engine = struct {
     }
 
     fn mix(e: *Engine, out: [*]f32, frames: usize) void {
+        e.in_mix.store(true, .release);
+        defer e.in_mix.store(false, .release);
         @memset(out[0 .. frames * 2], 0);
         e.processCmds();
         e.mixUi(out, frames);
@@ -491,7 +529,7 @@ pub const Engine = struct {
         const heard = frames - hold;
         if (heard > 0) {
             // steerAudio keeps slew at 0 while holding, so a short tail never stretches.
-            const n: usize = @intCast(@as(i64, @intCast(heard)) + e.slew);
+            const n: usize = @intCast(std.math.clamp(@as(i64, @intCast(heard)) + e.slew, 0, song_max));
             e.mixSong(n);
             e.addSong(out + hold * 2, heard, n);
         }
@@ -505,10 +543,13 @@ pub const Engine = struct {
         @memset(e.song_buf[0 .. frames * 2], 0);
         const f0 = e.frame.load(.monotonic);
         const f1 = f0 + @as(i64, @intCast(frames));
+        const key_gain = e.key_gain.load(.monotonic);
+        const bg_gain = e.bg_gain.load(.monotonic);
+        const master = e.gain.load(.monotonic);
         while (e.sched_pos < e.schedule.len and e.schedule[e.sched_pos].frame < f1) : (e.sched_pos += 1) {
             const s = e.schedule[e.sched_pos];
             const delay: u32 = if (s.frame > f0) @intCast(s.frame - f0) else 0;
-            e.startVoice(s.wav, s.start, s.len, delay, if (s.key) e.key_gain else e.bg_gain);
+            e.startVoice(s.wav, s.start, s.len, delay, if (s.key) key_gain else bg_gain);
         }
         for (&e.voices) |*v| {
             if (v.data.len == 0) continue;
@@ -518,7 +559,7 @@ pub const Engine = struct {
             const n = @min(frames - skip, avail);
             const src = v.data[v.pos..][0 .. n * 2];
             const dst = e.song_buf[skip * 2 ..][0 .. n * 2];
-            const g = v.gain * e.gain;
+            const g = v.gain * master;
             for (dst, src) |*d, s| d.* += s * g;
             v.pos += n * 2;
             if (v.pos >= v.data.len) v.data = &.{};
@@ -528,8 +569,9 @@ pub const Engine = struct {
 
     /// Stretches `n` frames to `frames` with ends aligned, so buffers join without resampler state.
     fn addSong(e: *const Engine, out: [*]f32, frames: usize, n: usize) void {
-        if (n == frames) {
-            for (out[0 .. frames * 2], e.song_buf[0 .. frames * 2]) |*d, s| d.* += s;
+        if (n == frames or frames < 2 or n < 2) {
+            const m = @min(frames, n);
+            for (out[0 .. m * 2], e.song_buf[0 .. m * 2]) |*d, s| d.* += s;
             return;
         }
         const step = @as(f64, @floatFromInt(n - 1)) / @as(f64, @floatFromInt(frames - 1));
@@ -546,7 +588,7 @@ pub const Engine = struct {
     fn updateClock(e: *Engine, dac_delay_s: f64, frames: u32) void {
         const now_us: i64 = @intCast(c.SDL_GetTicksNS() / 1000);
         const f = e.frame.load(.monotonic);
-        const song_us = @divTrunc(f * 1_000_000, e.rate);
+        const song_us: i64 = @intCast(std.math.clamp(@divTrunc(@as(i128, f) * 1_000_000, e.rate), std.math.minInt(i64), std.math.maxInt(i64)));
         const raw = song_us - @as(i64, @intFromFloat(dac_delay_s * 1e6)) - now_us;
         if (!e.clock_valid.load(.monotonic)) {
             e.clock_offset_us.store(raw, .release);
@@ -598,7 +640,7 @@ pub const Engine = struct {
     }
 
     pub fn usToFrame(e: *const Engine, us: i64) i64 {
-        return @divFloor(us * e.rate, 1_000_000);
+        return usToFrames(us, e.rate);
     }
 };
 
@@ -637,8 +679,8 @@ test "key sounds and background sounds take their own gain" {
     const sched = [_]Sched{ .{ .frame = 0, .wav = 0 }, .{ .frame = 1, .wav = 1, .key = true } };
     e.samples = &samples;
     e.schedule = &sched;
-    e.key_gain = 0.5;
-    e.bg_gain = 0.25;
+    e.key_gain.store(0.5, .monotonic);
+    e.bg_gain.store(0.25, .monotonic);
     var out: [4]f32 = undefined;
     e.mix(&out, 2);
     try std.testing.expectEqual(@as(f32, 0.25), out[0]);
@@ -768,4 +810,26 @@ test "menu layer plays while paused and leaves the song clock alone" {
     e.uiPlay(1, &data, true, 1);
     e.mix(&out, 1);
     try std.testing.expect(e.ui_voices[0].gain > 0 and e.ui_voices[1].gain > 0);
+}
+
+test "oversized callbacks chunk safely, single-frame slew does not trap, and huge timestamps saturate" {
+    const e = try Engine.create(std.testing.allocator);
+    defer e.destroy();
+    const out = try std.testing.allocator.alloc(f32, (feed_max + 256) * 2);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqual(@as(c_int, c.paContinue), Engine.paCallback(null, out.ptr, feed_max + 256, null, 0, e));
+    try std.testing.expectEqual(@as(i64, feed_max + 256), e.frame.load(.acquire));
+
+    e.song_buf[0] = 0.5;
+    e.song_buf[1] = 0.5;
+    var tiny = [_]f32{ 0, 0 };
+    e.addSong(&tiny, 1, 0);
+    try std.testing.expectEqual(@as(f32, 0), tiny[0]);
+    e.addSong(&tiny, 1, 2);
+    try std.testing.expectEqual(@as(f32, 0.5), tiny[0]);
+
+    try std.testing.expectEqual(@as(i64, @intCast(@divFloor(@as(i128, std.math.maxInt(i64)) * 48000, 1_000_000))), e.usToFrame(std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(i64, @intCast(@divFloor(@as(i128, std.math.minInt(i64)) * 48000, 1_000_000))), e.usToFrame(std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), usToFrames(std.math.maxInt(i64), 2_000_000));
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), usToFrames(std.math.minInt(i64), 2_000_000));
 }

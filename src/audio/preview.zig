@@ -3,9 +3,10 @@ const c = @import("c");
 const fs = @import("../platform/fs.zig");
 const decode = @import("decode.zig");
 const clip = @import("clip.zig");
+const engine_mod = @import("engine.zig");
 
-/// Longer than the engine's one second fade, the last it reads of anything replaced.
-const retire_ms = 3000;
+/// Seconds of mixed UI audio to wait before freeing a replaced track (longer than any fade).
+const retire_s = 3;
 
 const Job = struct {
     gpa: std.mem.Allocator,
@@ -28,7 +29,7 @@ const Job = struct {
     fn decodeFile(j: *Job) ![]f32 {
         const bytes = try fs.readAlloc(j.gpa, j.io, j.path, 1 << 28);
         defer j.gpa.free(bytes);
-        return (try decode.decode(j.gpa, bytes, j.path, j.rate, null)).data;
+        return (try decode.decode(j.gpa, bytes, j.path, j.rate, &j.cancel)).data;
     }
 
     /// Hands over `path`, which the caller keeps or frees.
@@ -40,27 +41,31 @@ const Job = struct {
     }
 };
 
-const Retired = struct { data: []const f32, at: u64 };
+const Retired = struct { data: []const f32, at_frames: u64 };
 
 pub const Preview = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     rate: u32,
+    frames: *const std.atomic.Value(u64) = &engine_mod.ui_frames,
     current: []const f32 = &.{},
     current_path: []const u8 = "",
     job: ?*Job = null,
     retired: std.ArrayList(Retired) = .empty,
 
-    fn retire(p: *Preview, data: []const f32, now: u64) void {
+    fn retire(p: *Preview, data: []const f32, at_frames: u64) void {
         if (data.len == 0) return;
-        p.retired.appendAssumeCapacity(.{ .data = data, .at = now });
+        p.retired.appendAssumeCapacity(.{ .data = data, .at_frames = at_frames });
     }
 
     pub fn tick(p: *Preview, path: ?[]const u8, from_chart: bool, now: u64) void {
+        _ = now;
+        const mixed = p.frames.load(.acquire);
+        const wait_frames = @as(u64, p.rate) * retire_s;
         var i: usize = 0;
         while (i < p.retired.items.len) {
             const r = p.retired.items[i];
-            if (now - r.at < retire_ms) {
+            if (mixed -% r.at_frames < wait_frames) {
                 i += 1;
                 continue;
             }
@@ -74,7 +79,7 @@ pub const Preview = struct {
             const job_path = j.finish();
             p.job = null;
             if (path != null and std.mem.eql(u8, path.?, job_path)) {
-                p.retire(p.current, now);
+                p.retire(p.current, mixed);
                 p.gpa.free(p.current_path);
                 p.current = data;
                 p.current_path = job_path;
@@ -85,7 +90,7 @@ pub const Preview = struct {
         };
         if (p.job) |j| if (path == null or !std.mem.eql(u8, path.?, j.path)) j.cancel.store(true, .release);
         const want = path orelse {
-            p.retire(p.current, now);
+            p.retire(p.current, mixed);
             p.current = &.{};
             p.gpa.free(p.current_path);
             p.current_path = "";
@@ -137,7 +142,8 @@ test "a folder's preview is known by its name and type" {
 }
 
 test "with nothing wanted, a preview goes silent and its audio waits out the fade" {
-    var p: Preview = .{ .gpa = std.testing.allocator, .io = std.testing.io, .rate = 48000 };
+    var mixed: std.atomic.Value(u64) = .init(0);
+    var p: Preview = .{ .gpa = std.testing.allocator, .io = std.testing.io, .rate = 48000, .frames = &mixed };
     defer p.deinit();
     const data = try std.testing.allocator.alloc(f32, 2);
     p.current = data;
@@ -145,7 +151,11 @@ test "with nothing wanted, a preview goes silent and its audio waits out the fad
     p.tick(null, false, 1000);
     try std.testing.expectEqual(@as(usize, 0), p.current.len);
     try std.testing.expectEqual(@as(usize, 1), p.retired.items.len);
-    p.tick(null, false, 1000 + retire_ms);
+    // Wall clock alone cannot free while the audio thread is stalled.
+    p.tick(null, false, 100_000);
+    try std.testing.expectEqual(@as(usize, 1), p.retired.items.len);
+    mixed.store(48000 * retire_s, .release);
+    p.tick(null, false, 100_000);
     try std.testing.expectEqual(@as(usize, 0), p.retired.items.len);
 }
 

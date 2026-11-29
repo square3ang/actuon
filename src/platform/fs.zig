@@ -9,6 +9,10 @@ pub fn readAlloc(gpa: std.mem.Allocator, io: Io, path: []const u8, limit: usize)
     return Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit));
 }
 
+pub fn create(io: Io, path: []const u8) !Io.File {
+    return Dir.cwd().createFile(io, path, .{});
+}
+
 pub fn write(io: Io, path: []const u8, data: []const u8) !void {
     return Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }

@@ -81,7 +81,7 @@ pub const Board = struct {
     }
 
     pub fn setPosition(b: *Board, value: f32) void {
-        if (!b.ready() or value < 0 or value >= 1) return;
+        if (!b.ready() or !(value >= 0 and value < 1)) return;
         b.offset = @intFromFloat(@as(f32, @floatFromInt(b.places())) * value);
         b.update();
     }
@@ -407,15 +407,41 @@ pub fn startRanking(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token:
 /// The caller owns one reference to the answer and gives it back with release.
 pub fn startUpload(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, sha: []const u8, chart_path: []const u8, replay: []const u8, room: []const u8) ?*Board {
     const board = newBoard(gpa, io, base, token, sha) orelse return null;
-    const u = gpa.create(Upload) catch return null;
+    const u = gpa.create(Upload) catch {
+        board.state.store(Board.failed, .release);
+        board.release();
+        return board;
+    };
     u.* = .{
         .gpa = gpa,
-        .chart_path = gpa.dupe(u8, chart_path) catch return null,
-        .replay = gpa.dupe(u8, replay) catch return null,
-        .room = gpa.dupe(u8, room) catch return null,
+        .chart_path = gpa.dupe(u8, chart_path) catch {
+            gpa.destroy(u);
+            board.state.store(Board.failed, .release);
+            board.release();
+            return board;
+        },
+        .replay = gpa.dupe(u8, replay) catch {
+            gpa.free(u.chart_path);
+            gpa.destroy(u);
+            board.state.store(Board.failed, .release);
+            board.release();
+            return board;
+        },
+        .room = gpa.dupe(u8, room) catch {
+            gpa.free(u.chart_path);
+            gpa.free(u.replay);
+            gpa.destroy(u);
+            board.state.store(Board.failed, .release);
+            board.release();
+            return board;
+        },
         .board = board,
     };
     if (!runDetached(uploadThread, "ir-upload", u)) {
+        gpa.free(u.chart_path);
+        gpa.free(u.replay);
+        gpa.free(u.room);
+        gpa.destroy(u);
         board.state.store(Board.failed, .release);
         board.release();
     }
@@ -676,15 +702,14 @@ fn submitPatiently(gpa: std.mem.Allocator, client: *std.http.Client, base: []con
             error.NoChart => return e,
             else => if (tries == push_tries) return e else @as(u16, 0),
         };
-        if (tries == push_tries or (code != 0 and code != 503)) return code;
+        // Room uploads already retried 503 inside sendScore.
+        if (tries == push_tries or (code != 0 and (code != 503 or room.len > 0))) return code;
         if (code == 503) c.SDL_Delay(1000);
     }
 }
 
 /// One at a time: the server checks one replay per player and answers 503 to a second.
-fn pushAllReplays(s: *Sync, pending: []const Pending) !void {
-    const d = try db_mod.openMain(s.gpa);
-    defer d.close();
+fn pushAllReplays(s: *Sync, d: db_mod.Db, pending: []const Pending) !void {
     const load = try d.prepare("SELECT data FROM replay WHERE id=?1");
     defer load.deinit();
     var client = http.client(s.gpa, s.io);
@@ -705,7 +730,7 @@ fn pushAll(s: *Sync, d: db_mod.Db) !void {
     const a = arena.allocator();
     const pending = try pendingReplays(a, d, try fetchMine(a, s.io, s.base, s.token), s.send_failed);
     s.total.store(@intCast(pending.len), .release);
-    try pushAllReplays(s, pending);
+    try pushAllReplays(s, d, pending);
     // Asked again because the replays above just changed the answer.
     try sendClaims(s, a, try pendingClaims(a, d, try fetchMine(a, s.io, s.base, s.token)));
 }
@@ -954,7 +979,7 @@ test "workers send every replay once and try again on a busy server" {
     var base_buf: [64]u8 = undefined;
     const base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
     var s: Sync = .{ .gpa = a, .io = std.testing.io, .base = base, .token = @constCast("t"), .upload = true };
-    try pushAllReplays(&s, &pending);
+    try pushAllReplays(&s, d, &pending);
     try std.testing.expectEqual(@as(u32, total), s.accepted);
     try std.testing.expectEqual(@as(u32, 0), s.failed);
     try std.testing.expectEqual(@as(u32, total), s.progress.load(.acquire));
@@ -1116,6 +1141,7 @@ test "board answers the ids skins read" {
     b.setPosition(0.5);
     try std.testing.expectEqual(@as(usize, 1), b.offset);
     b.setPosition(1);
+    b.setPosition(std.math.nan(f32));
     try std.testing.expectEqual(@as(usize, 1), b.offset);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), b.position(), 0.001);
 }

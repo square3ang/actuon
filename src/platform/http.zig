@@ -1,5 +1,6 @@
 //! HTTP GET/POST over std.http; the only place the rest of the code touches the HTTP client.
 const std = @import("std");
+const fs = @import("fs.zig");
 
 pub const Response = struct { status: u16, body: []u8 };
 
@@ -260,7 +261,7 @@ fn downloadCapped(gpa: std.mem.Allocator, io: std.Io, url: []const u8, own_url: 
     defer c.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    const file = try fs.create(io, path);
     defer file.close(io);
     var buf: [1 << 16]u8 = undefined;
     var w = file.writer(io, &buf);

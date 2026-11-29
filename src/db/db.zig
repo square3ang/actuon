@@ -174,7 +174,6 @@ pub const schema =
     \\CREATE TABLE IF NOT EXISTS replay(id INTEGER PRIMARY KEY, sha256 TEXT, date INTEGER, ex INTEGER, clear INTEGER, data BLOB, ln_mode INTEGER NOT NULL DEFAULT 0,
     \\  max_combo INTEGER NOT NULL DEFAULT 0, miss INTEGER NOT NULL DEFAULT 2147483647, quit INTEGER NOT NULL DEFAULT 0);
     \\CREATE INDEX IF NOT EXISTS replay_sha ON replay(sha256);
-    \\CREATE TABLE IF NOT EXISTS dir(path TEXT PRIMARY KEY, mtime INTEGER);
     \\CREATE TABLE IF NOT EXISTS unparsed(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER);
     \\CREATE TABLE IF NOT EXISTS bms_table(url TEXT PRIMARY KEY, name TEXT, symbol TEXT);
     \\CREATE TABLE IF NOT EXISTS table_song(url TEXT, level TEXT, ord INTEGER, md5 TEXT, sha256 TEXT, title TEXT, artist TEXT, zip_url TEXT);
@@ -250,6 +249,7 @@ fn dropUnusedColumns(d: Db) !void {
         d.exec(try std.fmt.bufPrintSentinel(&buf, "ALTER TABLE {s} DROP COLUMN {s}", .{ g[0], g[1] }, 0)) catch |e|
             std.log.warn("left unused column {s}.{s}: {t}", .{ g[0], g[1], e });
     }
+    try d.exec("DROP TABLE IF EXISTS dir");
 }
 
 /// Once per database: a beta filed every replay as LN, so each is labelled from the byte after its gauge (core.replay.encode).
@@ -523,18 +523,41 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, d: Db, roots: []const []const u8
     return stats;
 }
 
+/// Exclusive upper bound for a byte-wise prefix range scan, or null when every byte is 0xff.
+fn prefixEnd(a: std.mem.Allocator, prefix: []const u8) !?[]u8 {
+    var i = prefix.len;
+    while (i > 0) : (i -= 1) {
+        if (prefix[i - 1] < 0xff) {
+            const out = try a.dupe(u8, prefix[0..i]);
+            out[i - 1] += 1;
+            return out;
+        }
+    }
+    return null;
+}
+
 /// A folder that could not be read keeps its rows, so an unplugged library does not vanish.
 fn dropUnseen(d: Db, a: std.mem.Allocator, dir: []const u8, direct: bool, seen: *const std.StringHashMapUnmanaged(void), unread: []const []const u8, stats: *ScanStats) !void {
-    const unparsed = " UNION ALL SELECT path, 1 FROM unparsed WHERE path LIKE ?1 ESCAPE '\\'";
-    // By folder, which is indexed, where it can: a LIKE reads the whole table.
-    const sel = try d.prepare(if (direct) "SELECT path, 0 FROM song WHERE folder=?2" ++ unparsed else "SELECT path, 0 FROM song WHERE path LIKE ?1 ESCAPE '\\'" ++ unparsed);
+    const end = try prefixEnd(a, dir);
+    // Byte-range bounds use the PK index; SQLite's case-insensitive LIKE cannot.
+    const sql = if (end != null)
+        (if (direct)
+            "SELECT path, 0 FROM song WHERE folder=?1 UNION ALL SELECT path, 1 FROM unparsed WHERE path>=?1 AND path<?2"
+        else
+            "SELECT path, 0 FROM song WHERE path>=?1 AND path<?2 UNION ALL SELECT path, 1 FROM unparsed WHERE path>=?1 AND path<?2")
+    else
+        (if (direct)
+            "SELECT path, 0 FROM song WHERE folder=?1 UNION ALL SELECT path, 1 FROM unparsed WHERE path>=?1"
+        else
+            "SELECT path, 0 FROM song WHERE path>=?1 UNION ALL SELECT path, 1 FROM unparsed WHERE path>=?1");
+    const sel = try d.prepare(sql);
     defer sel.deinit();
     const del = try d.prepare("DELETE FROM song WHERE path=?1");
     defer del.deinit();
     const forget = try d.prepare("DELETE FROM unparsed WHERE path=?1");
     defer forget.deinit();
-    sel.bindText(1, try likePrefix(a, dir));
-    if (direct) sel.bindText(2, dir);
+    sel.bindText(1, dir);
+    if (end) |hi| sel.bindText(2, hi);
     while (try sel.step()) {
         const path = sel.text(0);
         if (!isUnder(path, dir) or seen.contains(path)) continue;
@@ -802,6 +825,12 @@ pub fn recordScore(d: Db, s: ScoreIn) !void {
 
 pub const ImportStats = struct { imported: u32 = 0, skipped: u32 = 0 };
 
+/// Negative or missing minbp means "no BP recorded", never 0 (which MIN would lock permanently).
+fn clampBp(v: i64) u32 {
+    if (v < 0) return std.math.maxInt(i32);
+    return std.math.lossyCast(u32, @min(v, std.math.maxInt(i32)));
+}
+
 /// The source is opened read-only.
 pub fn importBeatoraja(gpa: std.mem.Allocator, d: Db, path: []const u8) !ImportStats {
     const src = try Db.open(path, gpa, true);
@@ -824,7 +853,7 @@ pub fn importBeatoraja(gpa: std.mem.Allocator, d: Db, path: []const u8) !ImportS
             .ex = lossy(u32, @max(pg, 0) *| 2 +| @max(gr, 0)),
             .counts = .{ lossy(u32, pg), lossy(u32, gr), lossy(u32, st.int(6) +| st.int(7)), lossy(u32, st.int(8) +| st.int(9)), lossy(u32, st.int(10) +| st.int(11)), lossy(u32, st.int(12) +| st.int(13)) },
             .max_combo = lossy(u32, st.int(14)),
-            .miss = lossy(u32, st.int(15)),
+            .miss = if (c.sqlite3_column_type(st.s, 15) == c.SQLITE_NULL) std.math.maxInt(i32) else clampBp(st.int(15)),
             .played = lossy(u32, st.int(16)),
             .cleared = lossy(u32, st.int(17)),
             .date = st.int(18),
@@ -846,12 +875,18 @@ pub fn importLr2(gpa: std.mem.Allocator, d: Db, path: []const u8) !ImportStats {
     const look = try d.prepare("SELECT sha256 FROM song WHERE md5=?1 LIMIT 1");
     defer look.deinit();
     const col = struct {
-        fn f(q: Stmt, name: []const u8) i64 {
+        fn opt(q: Stmt, name: []const u8) ?i64 {
             for (0..@intCast(c.sqlite3_column_count(q.s))) |i| {
                 const n = std.mem.span(c.sqlite3_column_name(q.s, @intCast(i)));
-                if (std.ascii.eqlIgnoreCase(n, name)) return q.int(@intCast(i));
+                if (std.ascii.eqlIgnoreCase(n, name)) {
+                    if (c.sqlite3_column_type(q.s, @intCast(i)) == c.SQLITE_NULL) return null;
+                    return q.int(@intCast(i));
+                }
             }
-            return 0;
+            return null;
+        }
+        fn f(q: Stmt, name: []const u8) i64 {
+            return opt(q, name) orelse 0;
         }
         fn hash(q: Stmt) []const u8 {
             for (0..@intCast(c.sqlite3_column_count(q.s))) |i| {
@@ -881,7 +916,7 @@ pub fn importLr2(gpa: std.mem.Allocator, d: Db, path: []const u8) !ImportStats {
             .ex = lossy(u32, pg *| 2 +| gr),
             .counts = .{ lossy(u32, pg), lossy(u32, gr), lossy(u32, col.f(st, "good")), lossy(u32, col.f(st, "bad")), lossy(u32, col.f(st, "poor")), 0 },
             .max_combo = lossy(u32, col.f(st, "maxcombo")),
-            .miss = lossy(u32, col.f(st, "minbp")),
+            .miss = if (col.opt(st, "minbp")) |v| clampBp(v) else std.math.maxInt(i32),
             .played = lossy(u32, col.f(st, "playcount")),
             .cleared = lossy(u32, col.f(st, "clearcount")),
             .date = 0,
@@ -1008,8 +1043,13 @@ test "an old database drops the columns nothing reads and keeps its rows" {
         \\INSERT INTO table_song(url,title,name_diff) VALUES('u','kept','x');
         \\CREATE TABLE favorite(sha256 TEXT PRIMARY KEY, date INTEGER);
         \\INSERT INTO favorite VALUES('s', 5);
+        \\CREATE TABLE dir(path TEXT PRIMARY KEY, mtime INTEGER);
     );
     try initSchema(d);
+    const has_dir = try d.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='dir'");
+    defer has_dir.deinit();
+    try std.testing.expect(try has_dir.step());
+    try std.testing.expectEqual(@as(i64, 0), has_dir.int(0));
     for ([_][2][]const u8{ .{ "song", "total" }, .{ "song", "has_random" }, .{ "table_song", "name_diff" }, .{ "favorite", "date" } }) |g| try std.testing.expect(!try hasColumn(d, g[0], g[1]));
     try std.testing.expect(try hasColumn(d, "song", "title"));
     try std.testing.expect(try hasColumn(d, "score", "clearcount"));
@@ -1096,8 +1136,9 @@ test "imports clamp negative and huge counts instead of trapping" {
     _ = try importBeatoraja(gpa, d, files[0]);
     _ = try importLr2(gpa, d, files[1]);
     const max: i64 = std.math.maxInt(u32);
-    const want = [_]struct { []const u8, [4]i64 }{ .{ "shaB", .{ max, 0, max, 0 } }, .{ "shaL", .{ 0, max, max, 0 } } };
-    const q = try d.prepare("SELECT pg,gr,ex,playcount FROM score WHERE sha256=?1");
+    const no_bp: i64 = std.math.maxInt(i32);
+    const want = [_]struct { []const u8, [5]i64 }{ .{ "shaB", .{ max, 0, max, 0, no_bp } }, .{ "shaL", .{ 0, max, max, 0, no_bp } } };
+    const q = try d.prepare("SELECT pg,gr,ex,playcount,min_bp FROM score WHERE sha256=?1");
     defer q.deinit();
     for (want) |w| {
         q.bindText(1, w[0]);
@@ -1436,4 +1477,30 @@ test "a watched folder made again under its name, or moved to another watched on
     try std.testing.expectEqual(ScanStats{ .parsed = 2, .removed = 2 }, try scan(gpa, io, d, &roots, null, &w, null));
     try fs.write(io, try std.fmt.allocPrint(a, "{s}/4.bms", .{moved}), chart);
     try std.testing.expectEqual(ScanStats{ .parsed = 1 }, try scan(gpa, io, d, &roots, null, &w, null));
+}
+
+test "dropUnseen uses index range bounds and handles SQL wildcard characters in folder names" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = try Db.open(":memory:", gpa, false);
+    defer d.close();
+    try initSchema(d);
+    try d.exec("INSERT INTO song(path,folder,sha256,md5) VALUES('/a%b/gone.bms','/a%b','1','1'),('/aXb/kept.bms','/aXb','2','2')");
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var stats: ScanStats = .{};
+    try dropUnseen(d, a, "/a%b", false, &seen, &.{}, &stats);
+    try std.testing.expectEqual(@as(u32, 1), stats.removed);
+    const left = try d.prepare("SELECT path FROM song");
+    defer left.deinit();
+    try std.testing.expect(try left.step());
+    try std.testing.expectEqualStrings("/aXb/kept.bms", left.text(0));
+    try std.testing.expect(!try left.step());
+    const plan = try d.prepare("EXPLAIN QUERY PLAN SELECT path, 0 FROM song WHERE path>=?1 AND path<?2");
+    defer plan.deinit();
+    plan.bindText(1, "/a%b");
+    plan.bindText(2, (try prefixEnd(a, "/a%b")).?);
+    try std.testing.expect(try plan.step());
+    try std.testing.expect(std.mem.indexOf(u8, plan.text(3), "SEARCH song") != null);
 }

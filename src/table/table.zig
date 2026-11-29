@@ -57,9 +57,14 @@ fn levelStr(a: std.mem.Allocator, v: ?J) ![]const u8 {
     };
 }
 
+fn parseFinite(s: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return null;
+    return if (std.math.isFinite(v)) v else null;
+}
+
 fn levelLess(_: void, l: []const u8, r: []const u8) bool {
-    const ln = std.fmt.parseFloat(f64, l) catch null;
-    const rn = std.fmt.parseFloat(f64, r) catch null;
+    const ln = parseFinite(l);
+    const rn = parseFinite(r);
     if (ln != null and rn != null) return ln.? < rn.?;
     if (ln != null) return true;
     if (rn != null) return false;
@@ -87,10 +92,10 @@ fn hashList(a: std.mem.Allocator, course: std.json.ObjectMap) ![]const u8 {
     return out.toOwnedSlice(a);
 }
 
-fn storeCourse(a: std.mem.Allocator, st: db_mod.Stmt, url: []const u8, v: J) !void {
-    if (v != .object) return;
+fn storeCourse(a: std.mem.Allocator, st: db_mod.Stmt, url: []const u8, v: J) !bool {
+    if (v != .object) return false;
     const hashes = try hashList(a, v.object);
-    if (hashes.len == 0) return;
+    if (hashes.len == 0) return false;
     var constraints: std.ArrayList(u8) = .empty;
     if (v.object.get("constraint")) |cs| if (cs == .array) for (cs.array.items) |x| {
         try constraints.appendSlice(a, str(x));
@@ -102,6 +107,7 @@ fn storeCourse(a: std.mem.Allocator, st: db_mod.Stmt, url: []const u8, v: J) !vo
     st.bindText(4, constraints.items);
     _ = try st.step();
     st.reset();
+    return true;
 }
 
 pub const FetchResult = struct { songs: u32, courses: u32 };
@@ -115,21 +121,19 @@ pub fn store(gpa: std.mem.Allocator, d: Db, url: []const u8, head_bytes: []const
     const data = try parseJson(a, data_bytes);
     if (data != .array) return error.BadTable;
 
-    var levels: std.ArrayList([]const u8) = .empty;
+    var levels: std.StringArrayHashMapUnmanaged(void) = .empty;
     if (head.object.get("level_order")) |lo| if (lo == .array) {
-        for (lo.array.items) |l| try levels.append(a, try levelStr(a, l));
+        for (lo.array.items) |l| try levels.put(a, try levelStr(a, l), {});
     };
     var extra: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (data.array.items) |e| {
         if (e != .object) continue;
         const l = try levelStr(a, e.object.get("level"));
-        var known = false;
-        for (levels.items) |k| known = known or std.mem.eql(u8, k, l);
-        if (!known) try extra.put(a, l, {});
+        if (!levels.contains(l)) try extra.put(a, l, {});
     }
     const rest = try a.dupe([]const u8, extra.keys());
     std.mem.sort([]const u8, rest, {}, levelLess);
-    try levels.appendSlice(a, rest);
+    for (rest) |l| try levels.put(a, l, {});
 
     try d.exec("BEGIN");
     errdefer d.exec("ROLLBACK") catch {};
@@ -156,11 +160,7 @@ pub fn store(gpa: std.mem.Allocator, d: Db, url: []const u8, head_bytes: []const
         if (e != .object) continue;
         const o = e.object;
         const l = try levelStr(a, o.get("level"));
-        var li: usize = 0;
-        for (levels.items, 0..) |k, j| if (std.mem.eql(u8, k, l)) {
-            li = j;
-            break;
-        };
+        const li = levels.getIndex(l) orelse 0;
         ins.bindText(1, url);
         ins.bindText(2, l);
         ins.bindInt(3, @intCast(li * 1_000_000 + i));
@@ -182,12 +182,10 @@ pub fn store(gpa: std.mem.Allocator, d: Db, url: []const u8, head_bytes: []const
             // Both a flat list and a list of groups exist in the wild.
             if (item == .array) {
                 for (item.array.items) |x| {
-                    try storeCourse(a, cs, url, x);
-                    courses += 1;
+                    if (try storeCourse(a, cs, url, x)) courses += 1;
                 }
             } else {
-                try storeCourse(a, cs, url, item);
-                courses += 1;
+                if (try storeCourse(a, cs, url, item)) courses += 1;
             }
         }
     };
@@ -361,4 +359,26 @@ test "a table added after one was removed does not inherit its course scores" {
     defer q.deinit();
     try std.testing.expect(try q.step());
     try std.testing.expectEqual(@as(i64, 0), q.int(0));
+}
+
+test "non-finite level names sort as text and empty courses are not counted" {
+    const gpa = std.testing.allocator;
+    const d = try Db.open(":memory:", gpa, false);
+    defer d.close();
+    try db_mod.initSchema(d);
+    const head =
+        \\{"name":"T","course":[{"name":"empty","md5":[]},{"name":"ok","md5":["a"]}]}
+    ;
+    const data =
+        \\[{"md5":"a","level":"NaN"},{"md5":"b","level":"2"},{"md5":"c","level":"inf"},{"md5":"d","level":"1"}]
+    ;
+    const r = try store(gpa, d, "https://example.com/t.html", head, data);
+    try std.testing.expectEqual(@as(u32, 4), r.songs);
+    try std.testing.expectEqual(@as(u32, 1), r.courses);
+    const st = try d.prepare("SELECT level FROM table_song ORDER BY ord");
+    defer st.deinit();
+    for ([_][]const u8{ "1", "2", "NaN", "inf" }) |want| {
+        try std.testing.expect(try st.step());
+        try std.testing.expectEqualStrings(want, st.text(0));
+    }
 }

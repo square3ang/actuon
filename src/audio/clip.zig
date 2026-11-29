@@ -3,6 +3,7 @@ const c = @import("c");
 const core = @import("actuon_core");
 const fs = @import("../platform/fs.zig");
 const decode = @import("decode.zig");
+const engine = @import("engine.zig");
 const session = @import("../game/session.zig");
 
 const clip_us = 12_000_000;
@@ -22,7 +23,7 @@ pub fn render(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rate: u32, c
     const start_us = @divTrunc(@max(chart.last_note_us, 0), 3);
     const hits = try collectHits(gpa, &chart, start_us +| clip_us);
     defer gpa.free(hits);
-    const out = try gpa.alloc(f32, @as(usize, @intCast(toFrames(clip_us, rate))) * 2);
+    const out = try gpa.alloc(f32, @as(usize, @intCast(engine.usToFrames(clip_us, rate))) * 2);
     errdefer gpa.free(out);
     @memset(out, 0);
     var groups: std.ArrayList(usize) = .empty;
@@ -133,21 +134,15 @@ fn soundSpan(hits: []const Hit, start_us: i64, end_us: i64) Span {
     return .{ .from_us = lo, .len_us = @max(hi -| lo, 0) };
 }
 
-/// Saturates, since chart times are untrusted.
-fn toFrames(us: i64, rate: u32) i64 {
-    const f = @divTrunc(@as(i128, us) * rate, 1_000_000);
-    return @intCast(std.math.clamp(f, std.math.minInt(i64), std.math.maxInt(i64)));
-}
-
 fn mixHits(out: []f32, data: []const f32, hits: []const Hit, start_us: i64, rate: u32, skip_us: i64) void {
     const total: i64 = @intCast(data.len / 2);
     const out_frames: i64 = @intCast(out.len / 2);
     for (hits, 0..) |h, k| {
-        const at = toFrames(h.time_us -| start_us, rate);
-        const src = toFrames(@max(h.start_us, 0) -| skip_us, rate);
+        const at = engine.usToFrames(h.time_us -| start_us, rate);
+        const src = engine.usToFrames(@max(h.start_us, 0) -| skip_us, rate);
         var to = @min(out_frames, at -| src +| total);
-        if (h.dur_us > 0) to = @min(to, at +| toFrames(h.dur_us, rate));
-        if (k + 1 < hits.len) to = @min(to, at +| toFrames(hits[k + 1].time_us -| h.time_us, rate));
+        if (h.dur_us > 0) to = @min(to, at +| engine.usToFrames(h.dur_us, rate));
+        if (k + 1 < hits.len) to = @min(to, at +| engine.usToFrames(hits[k + 1].time_us -| h.time_us, rate));
         const from = @max(at, 0, at -| src);
         var f = from;
         while (f < to) : (f += 1) {
@@ -161,8 +156,8 @@ fn mixHits(out: []f32, data: []const f32, hits: []const Hit, start_us: i64, rate
 
 fn fade(out: []f32, rate: u32) void {
     const frames = out.len / 2;
-    const in_n: usize = @intCast(toFrames(fade_in_us, rate));
-    const out_n: usize = @intCast(toFrames(fade_out_us, rate));
+    const in_n: usize = @intCast(engine.usToFrames(fade_in_us, rate));
+    const out_n: usize = @intCast(engine.usToFrames(fade_out_us, rate));
     for (0..frames) |f| {
         const g_in = @as(f32, @floatFromInt(@min(f, in_n))) / @as(f32, @floatFromInt(in_n));
         const g_out = @as(f32, @floatFromInt(@min(frames - 1 - f, out_n))) / @as(f32, @floatFromInt(out_n));

@@ -323,6 +323,9 @@ pub const Session = struct {
         errdefer gpa.free(vis);
         @memset(vis, 0);
         const s = try gpa.create(Session);
+        errdefer gpa.destroy(s);
+        const lock = c.SDL_CreateMutex() orelse return error.NoMutex;
+        errdefer c.SDL_DestroyMutex(lock);
         s.* = .{
             .gpa = gpa,
             .chart = chart,
@@ -334,10 +337,11 @@ pub const Session = struct {
             .vis = vis,
             .params = played,
             .bind = config.bindings(cfg, chart.mode),
-            .lock = c.SDL_CreateMutex() orelse return error.NoMutex,
-            .end_us = if (params.practice != null) std.math.maxInt(i64) else chart.last_time_us + post_us,
+            .lock = lock,
+            .end_us = if (params.practice != null) std.math.maxInt(i64) else chart.last_time_us +| post_us,
             .load_warnings = failed.load(.monotonic),
         };
+        errdefer s.events.deinit(gpa);
         try s.events.ensureTotalCapacity(gpa, chart.total_notes * 4 + 4096);
         try s.timed_hits.ensureTotalCapacity(gpa, chart.total_notes);
         return s;
@@ -349,15 +353,15 @@ pub const Session = struct {
         for (chart.bg) |b| out.appendAssumeCapacity(.{
             .frame = e.usToFrame(b.time_us),
             .wav = b.wav,
-            .start = @intCast(e.usToFrame(b.wav_start_us)),
-            .len = @intCast(e.usToFrame(b.wav_dur_us)),
+            .start = std.math.lossyCast(u32, e.usToFrame(b.wav_start_us)),
+            .len = std.math.lossyCast(u32, e.usToFrame(b.wav_dur_us)),
         });
         // The sim sounds an auto lane's normal and LN start notes, and never a mine there.
         for (chart.notes) |n| if (autoScratchLane(chart, auto_scratch, n.lane) and n.wav >= 0 and (n.kind == .normal or n.kind == .ln_start)) try out.append(gpa, .{
             .frame = e.usToFrame(n.time_us),
             .wav = n.wav,
-            .start = @intCast(e.usToFrame(n.wav_start_us)),
-            .len = @intCast(e.usToFrame(n.wav_dur_us)),
+            .start = std.math.lossyCast(u32, e.usToFrame(n.wav_start_us)),
+            .len = std.math.lossyCast(u32, e.usToFrame(n.wav_dur_us)),
             .key = true,
         });
         std.mem.sort(engine_mod.Sched, out.items, {}, struct {
@@ -463,8 +467,8 @@ pub const Session = struct {
             for (out[0..n]) |o| switch (o.kind) {
                 .sound => if (!autoScratchLane(&s.chart, s.sim.auto_scratch, o.lane)) {
                     const note = s.chart.notes[@intCast(o.note)];
-                    const startf: u32 = @intCast(s.engine.usToFrame(note.wav_start_us));
-                    const lenf: u32 = @intCast(s.engine.usToFrame(note.wav_dur_us));
+                    const startf = std.math.lossyCast(u32, s.engine.usToFrame(note.wav_start_us));
+                    const lenf = std.math.lossyCast(u32, s.engine.usToFrame(note.wav_dur_us));
                     s.engine.play(o.wav, startf, lenf);
                 },
                 .stop_sound => s.engine.stopWav(o.wav),
@@ -613,8 +617,9 @@ fn playEnd(chart: *const Chart, samples: []const decode.Sample, rate: u32, pract
 fn soundEnd(time_us: i64, wav: i32, start_us: i64, dur_us: i64, samples: []const decode.Sample, rate: u32) i64 {
     if (wav < 0 or wav >= samples.len) return time_us;
     const frames: i64 = @intCast(samples[@intCast(wav)].frames());
-    const rest = @max(@divTrunc(frames * 1_000_000, rate) - start_us, 0);
-    return time_us + if (dur_us > 0) @min(dur_us, rest) else rest;
+    const dur = @divTrunc(@as(i128, frames) * 1_000_000, rate);
+    const rest: i64 = @intCast(std.math.clamp(dur - start_us, 0, std.math.maxInt(i64)));
+    return time_us +| if (dur_us > 0) @min(dur_us, rest) else rest;
 }
 
 fn chartAudioEnd(chart: *const Chart, samples: []const decode.Sample, rate: u32) i64 {
@@ -763,8 +768,22 @@ test "only a hit with a timing is kept for the graph" {
     try std.testing.expect(!isTimedHit(5));
 }
 
-test "a hostile chart's time does not overflow practice scaling" {
+test "a hostile chart's time does not overflow practice scaling or schedule building" {
     try std.testing.expectEqual(@divTrunc(std.math.maxInt(i64), @as(i64, 50)), scaled(std.math.maxInt(i64) / 2, 50));
+    const gpa = std.testing.allocator;
+    const e: engine_mod.Engine = .{ .gpa = gpa, .rate = 48000 };
+    var bg = [_]core.types.BgSound{.{ .time_us = std.math.maxInt(i64), .wav = 0, .wav_start_us = -1_000_000, .wav_dur_us = std.math.maxInt(i64) }};
+    var chart: Chart = undefined;
+    chart.bg = &bg;
+    chart.notes = &.{};
+    const sched = try Session.buildSchedule(gpa, &chart, &e, false);
+    defer gpa.free(sched);
+    try std.testing.expectEqual(@as(i64, @intCast(@divFloor(@as(i128, std.math.maxInt(i64)) * 48000, 1_000_000))), sched[0].frame);
+    try std.testing.expectEqual(@as(u32, 0), sched[0].start);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), sched[0].len);
+    var data: [8000]f32 = @splat(0);
+    const samples = [_]decode.Sample{.{ .data = &data }};
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), soundEnd(std.math.maxInt(i64), 0, -1_000_000, 0, &samples, 48000));
 }
 
 test "sound end honours slices and missing samples" {

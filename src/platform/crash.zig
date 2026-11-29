@@ -68,7 +68,7 @@ pub fn onPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
 
 fn writeReport(msg: []const u8, unwind: std.debug.StackUnwindOptions) !void {
     const io = std.Options.debug_io;
-    const file = try std.Io.Dir.cwd().createFile(io, path_buf[0..path_len], .{});
+    const file = try fs.create(io, path_buf[0..path_len]);
     defer file.close(io);
     var buf: [4096]u8 = undefined;
     var w = file.writer(io, &buf);
