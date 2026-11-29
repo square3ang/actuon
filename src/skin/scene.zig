@@ -152,6 +152,8 @@ pub const State = struct {
     timelines: []const core.types.Timeline = &.{},
     graph_end_us: i64 = 0,
     note_counts: [4]i64 = @splat(0),
+    graph_totals: [graph_bins]u16 = @splat(0),
+    graph_most: u16 = 1,
     graph_judged: [graph_bins][6]u16 = @splat(@splat(0)),
     hits_seen: u32 = 0,
     /// Owned by the result screen.
@@ -202,11 +204,16 @@ pub const State = struct {
         st.timelines = ch.timelines;
         st.graph_end_us = if (ch.last_note_us > 0) ch.last_note_us else ch.last_time_us;
         st.note_counts = @splat(0);
+        st.graph_totals = @splat(0);
+        st.graph_most = 1;
         for (ch.notes) |note| {
             if (!note.graphed()) continue;
             const scratch = ch.mode.scratchOf(note.lane) >= 0;
             const long = note.kind == .ln_start;
             st.note_counts[@as(usize, @intFromBool(scratch)) * 2 + @intFromBool(long)] += 1;
+            const at = st.binOf(note.time_us);
+            st.graph_totals[at] +|= 1;
+            st.graph_most = @max(st.graph_most, st.graph_totals[at]);
         }
     }
 
@@ -706,31 +713,27 @@ const graph_colors = [6]gfx.Color{
 
 fn drawNotesGraph(g: *gfx.Gfx, st: *const State, d: c.SDL_FRect, now_us: i64) void {
     if (st.graph_end_us <= 0 or d.w <= 0) return;
-    var totals: [graph_bins]u16 = @splat(0);
-    var most: u16 = 1;
     const n = st.graphBins();
-    for (st.notes) |note| {
-        if (!note.graphed()) continue;
-        const at = st.binOf(note.time_us);
-        totals[at] +|= 1;
-        most = @max(most, totals[at]);
-    }
     const bw = d.w / @as(f32, @floatFromInt(n));
-    const unit = d.h / @as(f32, @floatFromInt(most));
-    for (totals[0..n], st.graph_judged[0..n], 0..) |count, judged, i| {
+    const unit = d.h / @as(f32, @floatFromInt(st.graph_most));
+    for (st.graph_totals[0..n], st.graph_judged[0..n], 0..) |count, judged, i| {
+        if (count == 0) continue;
         const x = d.x + bw * @as(f32, @floatFromInt(i));
         const w = @max(bw - 1, 1);
         var y = d.y + d.h;
         var left = count;
         for (judged, graph_colors) |amount, col| {
             const shown = @min(amount, left);
+            if (shown == 0) continue;
             left -= shown;
             const h = @as(f32, @floatFromInt(shown)) * unit;
             y -= h;
             g.rect(x, y, w, h, col);
         }
-        const h = @as(f32, @floatFromInt(left)) * unit;
-        g.rect(x, y - h, w, h, .{ .r = 128, .g = 128, .b = 128 });
+        if (left > 0) {
+            const h = @as(f32, @floatFromInt(left)) * unit;
+            g.rect(x, y - h, w, h, .{ .r = 128, .g = 128, .b = 128 });
+        }
     }
     const f = std.math.clamp(@as(f32, @floatFromInt(now_us)) / @as(f32, @floatFromInt(st.graph_end_us)), 0, 1);
     g.rect(d.x + d.w * f, d.y, 2, d.h, gfx.white);
@@ -797,7 +800,7 @@ fn drawTiming(g: *gfx.Gfx, o: *const m.Object, st: *const State, snap: *const Sn
 fn drawStagefile(g: *gfx.Gfx, image: ?*gfx.Texture, d: c.SDL_FRect, alpha: f32) void {
     const tex = image orelse return;
     const fitted = bga_mod.fit(1, tex.w, tex.h, d);
-    g.sprite(tex, fitted.src, fitted.dst, .{ .col = gfx.Color{ .r = 255, .g = 255, .b = 255, .a = @intFromFloat(std.math.clamp(alpha, 0, 255)) } });
+    g.sprite(tex, fitted.src, fitted.dst, .{ .col = gfx.Color{ .r = 255, .g = 255, .b = 255, .a = m.byte(alpha) } });
 }
 
 pub fn drawLoading(g: *gfx.Gfx, skin: *m.Skin, st: *State, now_ms: i64) void {
@@ -834,7 +837,7 @@ pub fn drawPlay(g: *gfx.Gfx, skin: *m.Skin, st: *State, s: *Session, view: *play
                 b.draw(&s.chart, snap.time_us, snap.last_judge, snap.judge_at_us, .{ .x = k.x * r.sx, .y = k.y * r.sy, .w = k.w * r.sx, .h = k.h * r.sy }, .{
                     // beatoraja keeps the picture's shape unless the skin asks otherwise
                     .stretch = if (o.stretch < 0) 1 else o.stretch,
-                    .alpha = @intFromFloat(std.math.clamp(k.a, 0, 255)),
+                    .alpha = m.byte(k.a),
                     .backdrop = false,
                 });
             }

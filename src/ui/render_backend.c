@@ -153,8 +153,10 @@ sg_swapchain rb_swapchain(int w, int h) {
     if (!rb_view) {
         ID3D11Texture2D *back = NULL;
         IDXGISwapChain_GetBuffer(rb_chain, 0, &IID_ID3D11Texture2D, (void **)&back);
-        ID3D11Device_CreateRenderTargetView(rb_dev, (ID3D11Resource *)back, NULL, &rb_view);
-        ID3D11Texture2D_Release(back);
+        if (back) {
+            ID3D11Device_CreateRenderTargetView(rb_dev, (ID3D11Resource *)back, NULL, &rb_view);
+            ID3D11Texture2D_Release(back);
+        }
     }
     return (sg_swapchain){ .width = w, .height = h, .sample_count = 1, .color_format = SG_PIXELFORMAT_RGBA8, .depth_format = SG_PIXELFORMAT_NONE, .d3d11.render_view = rb_view };
 }
@@ -249,14 +251,14 @@ static PFN_vkSetLatencyMarkerNV rb_set_marker;
 static VkResult rb_queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence) {
     // Two infos is sokol's frame submit, the one that draws; its uploads go one at a time.
     if (!rb_reflex || !rb_reflex_mode || count != 2) return vkQueueSubmit(queue, count, infos, fence);
-    VkLatencySubmissionPresentIdNV id = { .sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .presentID = rb_present_id };
+    VkLatencySubmissionPresentIdNV id = { .sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .pNext = infos[1].pNext, .presentID = rb_present_id };
     VkSubmitInfo tagged[2] = { infos[0], infos[1] };
     tagged[1].pNext = &id;
     return vkQueueSubmit(queue, 2, tagged, fence);
 }
 
 static void rb_marker(VkLatencyMarkerNV marker) {
-    if (!rb_reflex || !rb_reflex_mode) return;
+    if (!rb_reflex || !rb_reflex_mode || !rb_chain) return;
     rb_set_marker(rb_dev, rb_chain, &(VkSetLatencyMarkerInfoNV){ .sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV, .presentID = rb_present_id, .marker = marker });
 }
 
@@ -337,7 +339,14 @@ static bool rb_make_device(void) {
         rb_latency_sleep = (PFN_vkLatencySleepNV)vkGetDeviceProcAddr(rb_dev, "vkLatencySleepNV");
         rb_set_marker = (PFN_vkSetLatencyMarkerNV)vkGetDeviceProcAddr(rb_dev, "vkSetLatencyMarkerNV");
         VkSemaphoreTypeCreateInfo timeline = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
-        vkCreateSemaphore(rb_dev, &(VkSemaphoreCreateInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &timeline }, NULL, &rb_sleep_sem);
+        if (!rb_set_sleep_mode || !rb_latency_sleep || !rb_set_marker ||
+            vkCreateSemaphore(rb_dev, &(VkSemaphoreCreateInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &timeline }, NULL, &rb_sleep_sem) != VK_SUCCESS) {
+            if (rb_sleep_sem) {
+                vkDestroySemaphore(rb_dev, rb_sleep_sem, NULL);
+                rb_sleep_sem = VK_NULL_HANDLE;
+            }
+            rb_reflex = false;
+        }
     }
     return true;
 }
@@ -413,8 +422,9 @@ static bool rb_make_chain(int w, int h) {
         return false;
     }
     rb_extent = extent;
-    rb_image_count = RB_MAX_IMAGES;
-    if (vkGetSwapchainImagesKHR(rb_dev, rb_chain, &rb_image_count, rb_images) < 0) return false;
+    uint32_t img_count = RB_MAX_IMAGES;
+    if (vkGetSwapchainImagesKHR(rb_dev, rb_chain, &img_count, rb_images) < 0) return false;
+    rb_image_count = img_count;
     VkSemaphoreCreateInfo sem = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (uint32_t i = 0; i < rb_image_count; i++) {
         VkImageViewCreateInfo view = {
@@ -481,7 +491,7 @@ void rb_set_vsync(int mode) {
 }
 
 void rb_wait_frame(void) {
-    if (!rb_reflex || !rb_reflex_mode) return;
+    if (!rb_reflex || !rb_reflex_mode || !rb_chain) return;
     rb_sleep_value++;
     VkLatencySleepInfoNV sleep = { .sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV, .signalSemaphore = rb_sleep_sem, .value = rb_sleep_value };
     if (rb_latency_sleep(rb_dev, rb_chain, &sleep) == VK_SUCCESS) {

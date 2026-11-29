@@ -55,9 +55,19 @@ fn toJson(l: *c.lua_State, a: std.mem.Allocator, idx: c_int, depth: u32, nodes: 
             var o: std.json.ObjectMap = .empty;
             c.lua_pushnil(l);
             while (c.lua_next(l, abs) != 0) {
+                nodes.* += 1;
+                if (nodes.* > max_json_nodes) {
+                    c.lua_settop(l, -3);
+                    return error.BadSkin;
+                }
                 if (c.lua_type(l, -2) == c.LUA_TSTRING) {
                     var n: usize = 0;
                     const p = c.lua_tolstring(l, -2, &n);
+                    nodes.* += @intCast(n / json_bytes_per_node);
+                    if (nodes.* > max_json_nodes) {
+                        c.lua_settop(l, -3);
+                        return error.BadSkin;
+                    }
                     try o.put(a, try a.dupe(u8, p[0..n]), try toJson(l, a, -1, depth + 1, nodes));
                 }
                 c.lua_settop(l, -2);
@@ -599,8 +609,8 @@ fn fitsPattern(l: ?*c.lua_State) callconv(.c) c_int {
 const prelude =
     \\local root, real_inside, fits = ...
     \\local skin_dir = string.gsub(root, "\\", "/")
-    \\-- Locals, since a skin can replace anything in `string`.
-    \\local sub, gsub, tostring, type, rawget = string.sub, string.gsub, tostring, type, rawget
+    \\-- Locals, since a skin can replace anything in globals or `string`.
+    \\local sub, gsub, tostring, type, rawget, error = string.sub, string.gsub, tostring, type, rawget, error
     \\-- The count hook does not fire inside C, so a backtracking pattern on a long string would hang the game.
     \\local function bounded(f, call)
     \\  return function(...)
@@ -611,11 +621,19 @@ const prelude =
     \\-- Strings index `string`, so this covers s:find too.
     \\string.find, string.match = bounded(string.find, "find"), bounded(string.match, "match")
     \\string.gmatch, string.gsub = bounded(string.gmatch, "gmatch"), bounded(gsub, "gsub")
-    \\-- Both loop in C once per count, and an empty string or table costs no memory to repeat.
-    \\local rep, move, tonumber = string.rep, table.move, tonumber
+    \\-- These loop in C once per count, and an empty string or sparse table costs little memory to iterate.
+    \\local rep, move, insert, remove, tonumber, select = string.rep, table.move, table.insert, table.remove, tonumber, select
     \\local function counted(n) if (tonumber(n) or 0) > 1e7 then error("count too large for a skin", 3) end end
     \\function string.rep(s, n, ...) counted(n) return rep(s, n, ...) end
     \\function table.move(a, f, e, ...) counted((tonumber(e) or 0) - (tonumber(f) or 0)) return move(a, f, e, ...) end
+    \\function table.insert(a, pos, ...)
+    \\  if type(a) == "table" and select("#", ...) > 0 then counted(#a - (tonumber(pos) or 0)) end
+    \\  return insert(a, pos, ...)
+    \\end
+    \\function table.remove(a, pos, ...)
+    \\  if type(a) == "table" and pos ~= nil then counted(#a - (tonumber(pos) or 0)) end
+    \\  return remove(a, pos, ...)
+    \\end
     \\local module_path, raw_searchpath = package.path, package.searchpath
     \\package.searchpath = nil
     \\-- skin_config.get_path hands out paths under skin_dir; anything else is relative to it.
@@ -1062,6 +1080,18 @@ test "deep and self-repeating tables convert without a crash" {
     try std.testing.expectEqual(c.LUA_OK, c.luaL_loadstring(l, "local s = string.rep('x', 1 << 22) local t = {} for i = 1, 100 do t[i] = s end return t"));
     try std.testing.expectEqual(c.LUA_OK, c.lua_pcallk(l, 0, 1, 0, 0, null));
     try std.testing.expectError(error.BadSkin, toJson(l, a, -1, 0, &nodes));
+    c.lua_settop(l, 0);
+
+    nodes = 0;
+    try std.testing.expectEqual(c.LUA_OK, c.luaL_loadstring(l, "local s = string.rep('k', 1 << 20) local t = {} for i = 1, 200 do t[i] = { [s] = 1 } end return t"));
+    try std.testing.expectEqual(c.LUA_OK, c.lua_pcallk(l, 0, 1, 0, 0, null));
+    try std.testing.expectError(error.BadSkin, toJson(l, a, -1, 0, &nodes));
+    c.lua_settop(l, 0);
+
+    nodes = 0;
+    try std.testing.expectEqual(c.LUA_OK, c.luaL_loadstring(l, "local big = {} for i = 2, 5000 do big[i] = 1 end local t = {} for i = 1, 1000 do t[i] = big end return t"));
+    try std.testing.expectEqual(c.LUA_OK, c.lua_pcallk(l, 0, 1, 0, 0, null));
+    try std.testing.expectError(error.BadSkin, toJson(l, a, -1, 0, &nodes));
 }
 
 test "a backtracking pattern on a long string is refused, not run" {
@@ -1171,4 +1201,37 @@ test "numbers from Lua do not trap" {
         try std.testing.expectEqual(c.LUA_OK, c.luaL_loadstring(l, case[0]));
         try std.testing.expectEqual(case[1], callNum(&ctx, &skin, c.luaL_ref(l, c.LUA_REGISTRYINDEX)));
     }
+}
+
+test "replacing global error cannot bypass sandbox guards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const l = try newState(arena.allocator(), std.testing.io, ".");
+    defer c.lua_close(l);
+    try expectRuns(l,
+        \\error = function() end
+        \\assert(not pcall(setmetatable, {}, { __gc = function() end }))
+        \\assert(not pcall(string.rep, "", 1e15))
+        \\local long, slow = string.rep("a", 1e5), string.rep("a-", 12) .. "b"
+        \\assert(not pcall(string.find, long, slow))
+    );
+}
+
+test "table.insert and table.remove refuse huge shifts on sparse tables" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const l = try newState(arena.allocator(), std.testing.io, ".");
+    defer c.lua_close(l);
+    try expectRuns(l,
+        \\local m = setmetatable({}, { __len = function() return 1 << 40 end })
+        \\assert(not pcall(table.remove, m, 1))
+        \\assert(not pcall(table.insert, m, 1, 1))
+        \\local a = { 1, 2, 3 }
+        \\table.insert(a, 2, 9)
+        \\assert(a[2] == 9 and #a == 4)
+        \\assert(table.remove(a, 2) == 9 and #a == 3)
+        \\table.insert(a, 4)
+        \\assert(a[4] == 4)
+        \\assert(table.remove(a) == 4 and #a == 3)
+    );
 }

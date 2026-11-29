@@ -273,6 +273,7 @@ pub const Gfx = struct {
     state: State = .{},
     /// Textures released once the frame that may draw them is sent. Room for every live texture is kept, so freeing never fails.
     dead: std.ArrayList(*Texture) = .empty,
+    dead_scaled: std.ArrayList(Scaled) = .empty,
     live_textures: usize = 0,
     /// Widest side the device takes.
     max_texture: c_int,
@@ -476,6 +477,7 @@ pub const Gfx = struct {
         g.destroyTexture(g.white);
         g.reapTextures();
         g.dead.deinit(g.gpa);
+        g.dead_scaled.deinit(g.gpa);
         g.batch.deinit(g.gpa);
         c.rb_shutdown();
     }
@@ -729,14 +731,18 @@ pub const Gfx = struct {
         return s;
     }
 
-    pub fn dropScaled(g: *Gfx, s: *Scaled) void {
+    fn releaseScaled(s: Scaled) void {
         for (s.reads, s.targets, s.images) |read, target, image| {
-            c.sg_destroy_view(read);
-            c.sg_destroy_view(target);
-            c.sg_destroy_image(image);
+            if (read.id != 0) c.sg_destroy_view(read);
+            if (target.id != 0) c.sg_destroy_view(target);
+            if (image.id != 0) c.sg_destroy_image(image);
         }
-        c.sg_destroy_view(s.target);
+        if (s.target.id != 0) c.sg_destroy_view(s.target);
+    }
+
+    pub fn dropScaled(g: *Gfx, s: *Scaled) void {
         g.destroyTexture(s.tex);
+        g.dead_scaled.append(g.gpa, s.*) catch releaseScaled(s.*);
     }
 
     fn releaseGpu(t: *Texture) void {
@@ -759,6 +765,8 @@ pub const Gfx = struct {
     }
 
     fn reapTextures(g: *Gfx) void {
+        for (g.dead_scaled.items) |s| releaseScaled(s);
+        g.dead_scaled.clearRetainingCapacity();
         g.live_textures -= g.dead.items.len;
         for (g.dead.items) |t| {
             releaseGpu(t);
@@ -1151,7 +1159,13 @@ pub const Gfx = struct {
             c.rb_present();
             return false;
         };
-        if (surf.*.pitch != @max(w, 1) * 4 or !c.rb_read_pixels(w, h, surf.*.pixels)) {
+        if (surf.*.pitch != @max(w, 1) * 4) {
+            c.SDL_DestroySurface(surf);
+            g.gpa.free(owned);
+            c.rb_present();
+            return false;
+        }
+        if (!c.rb_read_pixels(w, h, surf.*.pixels)) {
             c.SDL_DestroySurface(surf);
             g.gpa.free(owned);
             return false;
@@ -1223,8 +1237,7 @@ pub fn imageFits(bytes: []const u8, max_px: i64) bool {
     return @as(i64, w) * h <= max_px;
 }
 
-pub fn loadTexture(g: *Gfx, path: []const u8, bytes: []const u8) ?*Texture {
-    _ = path;
+pub fn loadTexture(g: *Gfx, bytes: []const u8) ?*Texture {
     if (!imageFits(bytes, max_skin_image_px)) return null;
     var w: c_int = 0;
     var h: c_int = 0;

@@ -9,6 +9,9 @@ rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp zig-out/bin/actuon "$app/Contents/MacOS/actuon"
 cp packaging/macos/Info.plist "$app/Contents/Info.plist"
+ver=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon)
+[ -n "$ver" ] || { echo "missing version in build.zig.zon" >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $ver" -c "Set :CFBundleShortVersionString $ver" "$app/Contents/Info.plist"
 dylibbundler -od -b -x "$app/Contents/MacOS/actuon" -d "$app/Contents/Frameworks" -p @executable_path/../Frameworks/
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
     codesign --force --deep --options runtime --timestamp --entitlements packaging/macos/entitlements.plist --sign "$CODESIGN_IDENTITY" "$app"

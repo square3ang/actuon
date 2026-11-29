@@ -214,12 +214,24 @@ pub const App = struct {
     /// Skin Lua is untrusted: it may only play files inside a skin folder.
     fn skinAudio(ud: *anyopaque, path: []const u8, op: skin_sound.Op, gain: f32) void {
         const a: *App = @ptrCast(@alignCast(ud));
-        if (fs.climbs(path)) return;
-        const inside = for (std.enums.values(config.SkinSlot)) |slot| {
-            if (db_mod.isUnder(path, a.skinDir(slot))) break true;
-        } else false;
-        if (!inside) return;
+        var dirs: [std.enums.values(config.SkinSlot).len][]const u8 = undefined;
+        for (std.enums.values(config.SkinSlot), 0..) |slot, i| dirs[i] = a.skinDir(slot);
+        if (!skinAudioAllowed(a.gpa, a.io, path, &dirs)) return;
         a.sounds.request(path, op, gain * a.cfg.sfx_volume);
+    }
+
+    fn skinAudioAllowed(gpa: std.mem.Allocator, io: std.Io, path: []const u8, dirs: []const []const u8) bool {
+        if (fs.climbs(path)) return false;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const al = arena.allocator();
+        const real_path = fs.realPath(al, io, path) catch return false;
+        for (dirs) |dir| {
+            if (dir.len == 0) continue;
+            const real_dir = fs.realPath(al, io, dir) catch continue;
+            if (db_mod.isUnder(real_path, real_dir)) return true;
+        }
+        return false;
     }
 
     fn skinDir(a: *App, slot: config.SkinSlot) []const u8 {
@@ -652,6 +664,7 @@ pub const App = struct {
         a.play_skin = a.loadSlot(al, skin_mod.playSlot(mode), mode, env);
         a.decide_skin = a.loadSlot(al, .decide, mode, env);
         a.result_skin = a.loadSlot(al, .result, mode, env);
+        skin_mod.pruneTextures(a.gpa, &a.g);
     }
 
     fn luaEnv(a: *App, load_ctx: *const skin_mod.model.Ctx, audio_quiet: bool) skin_mod.LuaEnv {
@@ -674,6 +687,7 @@ pub const App = struct {
     pub fn syncSelectSkin(a: *App) void {
         const root = a.cfg.skinFor(.select);
         if (a.select_skin_loaded and std.mem.eql(u8, root, a.select_skin_root)) return;
+        const switched = a.select_skin_loaded;
         a.dropSelectSkin();
         a.select_skin_loaded = true;
         a.select_skin_root = a.gpa.dupe(u8, root) catch "";
@@ -684,6 +698,7 @@ pub const App = struct {
         a.select_state = .{};
         const load_ctx = a.select_state.loadCtx();
         a.select_skin = a.loadSlot(al, .select, .beat7, a.luaEnv(&load_ctx, true));
+        if (switched) skin_mod.pruneTextures(a.gpa, &a.g);
     }
 
     fn dropSelectSkin(a: *App) void {
@@ -1024,7 +1039,7 @@ pub const App = struct {
         a.showNotice(if (ok) tr("Screenshot saved") else tr("Screenshot failed"));
     }
 
-    fn showNotice(a: *App, text: []const u8) void {
+    pub fn showNotice(a: *App, text: []const u8) void {
         a.notice = text;
         a.notice_until = c.SDL_GetTicks() + 2000;
     }
@@ -1107,8 +1122,9 @@ pub const App = struct {
             a.pressShotKey();
             a.applyMouse();
             a.applyCursor();
-            if (a.shot_path != null and c.SDL_GetTicks() - a.start_ms >= a.shot_after_ms) a.shot();
-            if (a.shot_wanted) {
+            if (a.shot_path != null and c.SDL_GetTicks() - a.start_ms >= a.shot_after_ms) {
+                a.shot();
+            } else if (a.shot_wanted) {
                 a.shot_wanted = false;
                 a.saveScreenshot();
             } else {
@@ -1339,4 +1355,27 @@ test "a canceled chart image job decodes nothing more" {
         try std.testing.expectEqual(cancel, j.px[0] == null);
         if (j.px[0]) |p| c.stbi_image_free(p);
     }
+}
+
+test "skinAudio rejects symlinks pointing outside the skin folder" {
+    if (@import("builtin").os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const inner = try std.fs.path.join(a, &.{ root, "skin" });
+    try fs.mkdirs(io, inner);
+    const inside = try std.fs.path.join(a, &.{ inner, "ok.wav" });
+    const outside = try std.fs.path.join(a, &.{ root, "out.wav" });
+    try fs.write(io, inside, "");
+    try fs.write(io, outside, "");
+    try tmp.dir.symLink(io, "../out.wav", "skin/link.wav", .{});
+    const link = try std.fs.path.join(a, &.{ inner, "link.wav" });
+    try std.testing.expect(App.skinAudioAllowed(gpa, io, inside, &.{inner}));
+    try std.testing.expect(!App.skinAudioAllowed(gpa, io, link, &.{inner}));
+    try std.testing.expect(!App.skinAudioAllowed(gpa, io, outside, &.{inner}));
 }

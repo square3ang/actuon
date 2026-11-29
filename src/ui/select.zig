@@ -895,7 +895,7 @@ fn drawHeader(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    if (s.logo == null) s.logo = gfx.loadTexture(g, "logo", @embedFile("logo"));
+    if (s.logo == null) s.logo = gfx.loadTexture(g, @embedFile("logo"));
     if (s.logo) |t| g.sprite(t, null, .{ .x = 26 * u, .y = 12 * u, .w = 32 * u * t.w / t.h, .h = 32 * u }, .{});
     if (s.searching) {
         g.fmtTr(290 * u, 18 * u, g.scaled(16), gfx.cyan, "SEARCH: {s}_", .{a.text.items});
@@ -1057,7 +1057,7 @@ fn drawDock(a: *App, dock_y: f32) void {
         .{ .sc = c.SDL_SCANCODE_F4, .key = if (on) "2" else "F4", .label = tr("SORT"), .value = ([sort_count][]const u8{ tr("TITLE"), tr("ARTIST"), "BPM", tr("LENGTH"), tr("LEVEL"), "CLEAR", "EX", "MISS" })[s.sort] },
         .{ .sc = c.SDL_SCANCODE_1, .key = "1", .label = tr("KEY MODE"), .value = mode_filters[s.mode_filter].name },
         .{ .sc = if (on) c.SDL_SCANCODE_3 else null, .key = if (on) "3" else "", .label = "LN MODE", .value = ln_names[a.cfg.ln_mode] },
-        .{ .sc = c.SDL_SCANCODE_4, .key = "4", .label = tr("REPLAY"), .value = if (replays == 0) tr("NONE") else std.fmt.bufPrint(&replay_buf, "{d} / {d}", .{ s.replay_slot + 1, replays }) catch "" },
+        .{ .sc = c.SDL_SCANCODE_4, .key = "4", .label = tr("REPLAY"), .value = if (replays == 0) tr("NONE") else std.fmt.bufPrint(&replay_buf, "{d} / {d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch "" },
         .{ .sc = c.SDL_SCANCODE_F5, .key = "F5", .label = tr("AUTOPLAY"), .value = if (s.autoplay) "ON" else "OFF" },
     };
     const n: f32 = @floatFromInt(all.len);
@@ -1334,8 +1334,9 @@ fn fillSkinState(a: *App) void {
     st.select.?.cfg = cfg.*;
     st.select.?.mode_index = mode_filters[s.mode_filter].skin_index;
     st.select.?.sort_index = s.sort;
-    st.select.?.replays = if (song) |sg| replaysOf(a, sg.sha256) else 0;
-    st.select.?.replay_slot = s.replay_slot;
+    const replays = if (song) |sg| replaysOf(a, sg.sha256) else 0;
+    st.select.?.replays = replays;
+    st.select.?.replay_slot = replaySlot(s.replay_slot, replays);
     st.green_ms = cfg.green_ms;
     st.cover = cfg.coverShown();
     st.lift = cfg.liftShown();
@@ -1606,6 +1607,10 @@ pub fn selectedSong(s: *const State) ?db_mod.Song {
     return if (s.cursor < s.rows.len) s.rows[s.cursor].song else null;
 }
 
+fn replaySlot(slot: u8, replays: u8) u8 {
+    return if (replays == 0) 0 else @min(slot, replays - 1);
+}
+
 /// Cached: this runs every frame, and replays only arrive through a play, after which rows reload.
 fn replaysOf(a: *App, sha256: []const u8) u8 {
     const s = &a.sel;
@@ -1618,6 +1623,7 @@ fn replaysOf(a: *App, sha256: []const u8) u8 {
         @memcpy(&s.replay_count_for, sha256);
         s.replay_count = n;
     }
+    s.replay_slot = replaySlot(s.replay_slot, n);
     return n;
 }
 
@@ -1646,18 +1652,20 @@ fn loadReplay(a: *App, sha256: []const u8, slot: u8) !core.replay.Replay {
 fn nextReplay(a: *App) void {
     const s = &a.sel;
     const song = selectedSong(s) orelse return;
-    // @min with a constant narrows to u2, where slot 3 + 1 overflows.
-    s.replay_slot = (@as(u8, @min(s.replay_slot, max_replays - 1)) + 1) % @max(replaysOf(a, song.sha256), 1);
+    const replays = replaysOf(a, song.sha256);
+    s.replay_slot = if (replays == 0) 0 else (@as(u8, replaySlot(s.replay_slot, replays)) + 1) % replays;
     a.sfx(.adjust);
 }
 
 fn playReplay(a: *App, song: db_mod.Song) void {
     const s = &a.sel;
     if (a.load_thread != null) return;
-    if (s.replay_slot >= replaysOf(a, song.sha256)) {
+    const replays = replaysOf(a, song.sha256);
+    if (replays == 0) {
         s.status = tr("No replay in this slot");
         return;
     }
+    s.replay_slot = replaySlot(s.replay_slot, replays);
     const r = loadReplay(a, song.sha256, s.replay_slot) catch |e| {
         std.log.err("replay load failed: {t}", .{e});
         s.status = tr("Could not read this replay");
@@ -2862,4 +2870,11 @@ test "a quick second Start press toggles the lane cover, a slow one does not" {
     try std.testing.expectEqual(!was, a.cfg.lane_cover_on);
     startTap(a, 1000 + double_press_ms + 200);
     try std.testing.expectEqual(!was, a.cfg.lane_cover_on);
+}
+
+test "replay slot clamps when moving to a chart with fewer replays" {
+    try std.testing.expectEqual(@as(u8, 0), replaySlot(3, 0));
+    try std.testing.expectEqual(@as(u8, 0), replaySlot(3, 1));
+    try std.testing.expectEqual(@as(u8, 1), replaySlot(3, 2));
+    try std.testing.expectEqual(@as(u8, 2), replaySlot(2, 4));
 }

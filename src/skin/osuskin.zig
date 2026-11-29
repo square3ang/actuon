@@ -75,16 +75,21 @@ fn matches(body: []const u8, keys: ?u8) bool {
     return (std.fmt.parseInt(u8, v, 10) catch return false) == want;
 }
 
+fn parseF32(s: []const u8, def: f32) f32 {
+    const v = std.fmt.parseFloat(f32, s) catch return def;
+    return if (std.math.isFinite(v)) v else def;
+}
+
 fn number(sec: []const u8, key: []const u8, def: f32) f32 {
     const v = get(sec, key) orelse return def;
-    return std.fmt.parseFloat(f32, v) catch def;
+    return parseF32(v, def);
 }
 
 fn listAt(sec: []const u8, key: []const u8, i: usize, def: f32) f32 {
     var it = std.mem.splitScalar(u8, get(sec, key) orelse return def, ',');
     var n: usize = 0;
     while (it.next()) |v| : (n += 1) {
-        if (n == i) return std.fmt.parseFloat(f32, std.mem.trim(u8, v, " ")) catch 0;
+        if (n == i) return parseF32(std.mem.trim(u8, v, " "), 0);
     }
     return def;
 }
@@ -95,7 +100,9 @@ fn colour(sec: []const u8, key: []const u8, def: [4]f32) [4]f32 {
     var it = std.mem.splitScalar(u8, get(sec, key) orelse return def, ',');
     for (&out) |*v| {
         const s = it.next() orelse break;
-        v.* = std.fmt.parseFloat(f32, std.mem.trim(u8, s, " ")) catch return def;
+        const parsed = std.fmt.parseFloat(f32, std.mem.trim(u8, s, " ")) catch return def;
+        if (!std.math.isFinite(parsed)) return def;
+        v.* = parsed;
     }
     return out;
 }
@@ -104,7 +111,7 @@ fn colour(sec: []const u8, key: []const u8, def: [4]f32) [4]f32 {
 fn modern(general: []const u8) bool {
     const v = get(general, "Version") orelse return false;
     if (std.ascii.eqlIgnoreCase(v, "latest")) return true;
-    return (std.fmt.parseFloat(f32, v) catch return false) >= 2.5;
+    return parseF32(v, 0) >= 2.5;
 }
 
 const Found = struct { path: []const u8, scale: f32 };
@@ -127,11 +134,20 @@ fn findImage(a: std.mem.Allocator, io: std.Io, dir: []const u8, name_in: []const
 }
 
 fn pixelSize(a: std.mem.Allocator, io: std.Io, path: []const u8) ?[2]f32 {
-    const bytes = fs.readAlloc(a, io, path, 1 << 28) catch return null;
-    defer a.free(bytes);
     var w: c_int = 0;
     var h: c_int = 0;
     var n: c_int = 0;
+    // Header-only read avoids loading every full image before skin.load decodes it; fall back for non-ASCII Windows paths.
+    var buf: [1024]u8 = undefined;
+    if (path.len < buf.len) {
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        if (c.stbi_info(@ptrCast(&buf), &w, &h, &n) != 0 and w > 0 and h > 0) {
+            return .{ @floatFromInt(w), @floatFromInt(h) };
+        }
+    }
+    const bytes = fs.readAlloc(a, io, path, 1 << 28) catch return null;
+    defer a.free(bytes);
     if (c.stbi_info_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &n) == 0 or w <= 0 or h <= 0) return null;
     return .{ @floatFromInt(w), @floatFromInt(h) };
 }
@@ -159,13 +175,17 @@ const Build = struct {
     /// As osu!, the canvas is 480 high and as wide as the window's shape, so nothing stretches.
     w: f32,
     paths: std.ArrayList(?[]const u8) = .empty,
+    loaded: std.StringHashMapUnmanaged(Image) = .empty,
     objects: std.ArrayList(m.Object) = .empty,
 
     fn file(b: *Build, name: []const u8, animated: bool) !?Image {
         const f = findImage(b.a, b.io, b.dir, name, animated) orelse return null;
+        if (b.loaded.get(f.path)) |img| return img;
         const size = pixelSize(b.scratch, b.io, f.path) orelse return null;
         try b.paths.append(b.a, f.path);
-        return .{ .tex = @intCast(b.paths.items.len - 1), .w = size[0] / f.scale, .h = size[1] / f.scale };
+        const img: Image = .{ .tex = @intCast(b.paths.items.len - 1), .w = size[0] / f.scale, .h = size[1] / f.scale };
+        try b.loaded.put(b.a, f.path, img);
+        return img;
     }
 
     fn image(b: *Build, key: []const u8, def: []const u8, animated: bool) !?Image {
@@ -767,4 +787,31 @@ test "the BGA options read back from a saved pick" {
     try std.testing.expect(scratchRight(conf));
     try conf.property.map.put(a, bga_dim_name, "33%");
     try std.testing.expectEqual(@as(f32, 0), dimAlpha(conf));
+}
+
+test "non-finite floats in skin.ini fall back cleanly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = try std.fs.path.join(a, &.{ dir, "skin.ini" });
+    try fs.write(std.testing.io, path,
+        \\[General]
+        \\Version: nan
+        \\[Mania]
+        \\Keys: 8
+        \\Colour1: nan,inf,-inf,nan
+        \\HitPosition: nan
+        \\ColumnWidth: nan,inf,30,30,30,30,30,30
+        \\ScorePosition: inf
+    );
+    var skin: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer skin.arena.deinit();
+    _ = try load(&skin, std.testing.io, path, .beat7, .{}, 4.0 / 3.0);
+    for (skin.notes.lane[0..8]) |lane| {
+        const l = lane.?;
+        for (l) |v| try std.testing.expect(std.math.isFinite(v));
+    }
 }

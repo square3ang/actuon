@@ -63,14 +63,49 @@ fn offersOptions(t: i64) bool {
     return t <= 4 or t == type_select or t == type_decide or t == type_result;
 }
 
-fn typeOfFile(a: std.mem.Allocator, io: std.Io, path: []const u8) ?i32 {
-    const bytes = fs.readAlloc(a, io, path, 1 << 25) catch return null;
-    if (std.ascii.endsWithIgnoreCase(path, ".lr2skin")) {
-        const at = std.ascii.findIgnoreCase(bytes, "#INFORMATION,") orelse return null;
-        const rest = bytes[at + "#INFORMATION,".len ..];
-        const end = std.mem.indexOfScalar(u8, rest, ',') orelse return null;
-        return std.fmt.parseInt(i32, std.mem.trim(u8, rest[0..end], " "), 10) catch null;
+fn jsonType(bytes: []const u8) ?i32 {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const ch = bytes[i];
+        if (ch == '/' and i + 1 < bytes.len and bytes[i + 1] == '/') {
+            i += 2;
+            while (i < bytes.len and bytes[i] != '\n') i += 1;
+            continue;
+        }
+        if (ch == '/' and i + 1 < bytes.len and bytes[i + 1] == '*') {
+            i = (std.mem.indexOfPos(u8, bytes, i + 2, "*/") orelse return null) + 2;
+            continue;
+        }
+        if (ch != '"') {
+            i += 1;
+            continue;
+        }
+        const start = i + 1;
+        i += 1;
+        while (i < bytes.len) : (i += 1) {
+            if (bytes[i] == '\\' and i + 1 < bytes.len) {
+                i += 1;
+                continue;
+            }
+            if (bytes[i] == '"') break;
+        }
+        if (i >= bytes.len) return null;
+        const key = bytes[start..i];
+        i += 1;
+        if (!std.mem.eql(u8, key, "type")) continue;
+        while (i < bytes.len and std.ascii.isWhitespace(bytes[i])) i += 1;
+        if (i >= bytes.len or bytes[i] != ':') continue;
+        i += 1;
+        while (i < bytes.len and std.ascii.isWhitespace(bytes[i])) i += 1;
+        const num = i;
+        if (i < bytes.len and bytes[i] == '-') i += 1;
+        while (i < bytes.len and bytes[i] >= '0' and bytes[i] <= '9') i += 1;
+        return std.fmt.parseInt(i32, bytes[num..i], 10) catch null;
     }
+    return null;
+}
+
+fn typeOfFile(a: std.mem.Allocator, io: std.Io, path: []const u8) ?i32 {
     // Lua skins compute their header, so the script has to run; it runs sandboxed.
     if (std.ascii.endsWithIgnoreCase(path, ".luaskin")) {
         const h = lua.header(a, io, path) catch return null;
@@ -78,13 +113,15 @@ fn typeOfFile(a: std.mem.Allocator, io: std.Io, path: []const u8) ?i32 {
         const t = h.object.get("type") orelse return null;
         return if (t == .integer) std.math.cast(i32, t.integer) else null;
     }
+    const bytes = fs.readAlloc(a, io, path, 1 << 25) catch return null;
+    if (std.ascii.endsWithIgnoreCase(path, ".lr2skin")) {
+        const at = std.ascii.findIgnoreCase(bytes, "#INFORMATION,") orelse return null;
+        const rest = bytes[at + "#INFORMATION,".len ..];
+        const end = std.mem.indexOfScalar(u8, rest, ',') orelse return null;
+        return std.fmt.parseInt(i32, std.mem.trim(u8, rest[0..end], " "), 10) catch null;
+    }
     // A lexical peek at the JSON's `type` field avoids parsing every file.
-    const at = std.mem.indexOf(u8, bytes, "type") orelse return null;
-    var i = at + 4;
-    while (i < bytes.len and (bytes[i] == '"' or bytes[i] == ':' or bytes[i] == '=' or bytes[i] == ' ')) i += 1;
-    var end = i;
-    while (end < bytes.len and bytes[end] >= '0' and bytes[end] <= '9') end += 1;
-    return std.fmt.parseInt(i32, bytes[i..end], 10) catch null;
+    return jsonType(bytes);
 }
 
 fn isSkinFile(name: []const u8) bool {
@@ -211,11 +248,15 @@ pub fn loadConf(a: std.mem.Allocator, io: std.Io, root: []const u8, want: i32) C
     return std.json.parseFromSliceLeaky(Conf, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch .{};
 }
 
+fn saveConfErr(a: std.mem.Allocator, io: std.Io, root: []const u8, want: i32, conf: Conf) !void {
+    const p = try confPath(a, io, root, want);
+    try fs.mkdirs(io, std.fs.path.dirname(p).?);
+    const text = try std.json.Stringify.valueAlloc(a, conf, .{ .whitespace = .indent_2 });
+    try fs.writeAtomic(a, io, p, text);
+}
+
 pub fn saveConf(a: std.mem.Allocator, io: std.Io, root: []const u8, want: i32, conf: Conf) void {
-    const p = confPath(a, io, root, want) catch return;
-    fs.mkdirs(io, std.fs.path.dirname(p).?) catch {};
-    const text = std.json.Stringify.valueAlloc(a, conf, .{ .whitespace = .indent_2 }) catch return;
-    fs.writeAtomic(a, io, p, text) catch |e| std.log.err("skin settings save failed: {t}", .{e});
+    saveConfErr(a, io, root, want, conf) catch |e| std.log.err("skin settings save failed: {t}", .{e});
 }
 
 fn headerOf(a: std.mem.Allocator, io: std.Io, path: []const u8) ?std.json.Value {
@@ -308,27 +349,83 @@ pub fn options(a: std.mem.Allocator, io: std.Io, root: []const u8, want: i32) ![
     return out.items;
 }
 
-const CachedTexture = struct { tex: *gfx.Texture, size: [2]f32, mtime: i128 };
+const CachedTexture = struct { tex: *gfx.Texture, size: [2]f32, mtime: i128, refs: u32 = 0, stamp: u64 = 0 };
+const max_cached_textures = 2048;
 /// By path: skins are rebuilt per song, as their scripts read it, but their images need not be.
 var texture_cache: std.StringHashMapUnmanaged(CachedTexture) = .empty;
+var texture_stamp: u64 = 0;
 
-fn cachedTexture(gpa: std.mem.Allocator, io: std.Io, g: *gfx.Gfx, file: []const u8) ?CachedTexture {
+fn nextTextureStamp() u64 {
+    texture_stamp +%= 1;
+    return texture_stamp;
+}
+
+fn evictOldestUnused(gpa: std.mem.Allocator, g: *gfx.Gfx) void {
+    while (texture_cache.count() >= max_cached_textures) {
+        var oldest_key: ?[]const u8 = null;
+        var oldest_stamp: u64 = std.math.maxInt(u64);
+        var it = texture_cache.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.refs == 0 and e.value_ptr.stamp <= oldest_stamp) {
+                oldest_stamp = e.value_ptr.stamp;
+                oldest_key = e.key_ptr.*;
+            }
+        }
+        const key = oldest_key orelse return;
+        const removed = texture_cache.fetchRemove(key) orelse return;
+        g.destroyTexture(removed.value.tex);
+        gpa.free(removed.key);
+    }
+}
+
+fn cachedTexture(gpa: std.mem.Allocator, io: std.Io, g: *gfx.Gfx, file: []const u8) ?struct { key: []const u8, tex: *gfx.Texture, size: [2]f32 } {
     const mtime: i128 = if (fs.stat(io, file)) |st| st.mtime else 0;
     const old = texture_cache.getEntry(file);
-    if (old) |e| if (e.value_ptr.mtime == mtime) return e.value_ptr.*;
+    // Keep a live-referenced texture even if the file changed on disk; another skin still draws it.
+    if (old) |e| if (e.value_ptr.mtime == mtime or e.value_ptr.refs > 0) {
+        e.value_ptr.refs += 1;
+        e.value_ptr.stamp = nextTextureStamp();
+        return .{ .key = e.key_ptr.*, .tex = e.value_ptr.tex, .size = e.value_ptr.size };
+    };
     const bytes = fs.readAlloc(gpa, io, file, 1 << 28) catch return null;
     defer gpa.free(bytes);
-    const tex = gfx.loadTexture(g, file, bytes) orelse return null;
-    const fresh: CachedTexture = .{ .tex = tex, .size = .{ tex.w, tex.h }, .mtime = mtime };
+    const tex = gfx.loadTexture(g, bytes) orelse return null;
+    const fresh: CachedTexture = .{ .tex = tex, .size = .{ tex.w, tex.h }, .mtime = mtime, .refs = 1, .stamp = nextTextureStamp() };
     if (old) |e| {
-        // An edited file: no skin holds the old texture across a reload that gets here.
         g.destroyTexture(e.value_ptr.tex);
         e.value_ptr.* = fresh;
-        return fresh;
+        return .{ .key = e.key_ptr.*, .tex = fresh.tex, .size = fresh.size };
     }
-    const key = gpa.dupe(u8, file) catch return fresh;
-    texture_cache.put(gpa, key, fresh) catch gpa.free(key);
-    return fresh;
+    evictOldestUnused(gpa, g);
+    const key = gpa.dupe(u8, file) catch {
+        g.destroyTexture(tex);
+        return null;
+    };
+    texture_cache.put(gpa, key, fresh) catch {
+        gpa.free(key);
+        g.destroyTexture(tex);
+        return null;
+    };
+    return .{ .key = key, .tex = fresh.tex, .size = fresh.size };
+}
+
+fn releaseCachedTextures(s: *const Skin) void {
+    for (s.cached_keys) |maybe_key| {
+        const key = maybe_key orelse continue;
+        if (texture_cache.getPtr(key)) |e| e.refs -|= 1;
+    }
+}
+
+/// Drops cached textures no live skin references, used when switching skins.
+pub fn pruneTextures(gpa: std.mem.Allocator, g: *gfx.Gfx) void {
+    var drop: std.ArrayList([]const u8) = .empty;
+    defer drop.deinit(gpa);
+    var it = texture_cache.iterator();
+    while (it.next()) |e| if (e.value_ptr.refs == 0) drop.append(gpa, e.key_ptr.*) catch break;
+    for (drop.items) |key| if (texture_cache.fetchRemove(key)) |removed| {
+        g.destroyTexture(removed.value.tex);
+        gpa.free(removed.key);
+    };
 }
 
 pub fn clearTextures(gpa: std.mem.Allocator, g: *gfx.Gfx) void {
@@ -358,21 +455,29 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, g: *gfx.Gfx, path: []const u8, m
     else
         try lua.load(skin, io, path, resolver, conf, lua_env);
     skin.textures = try a.alloc(?*gfx.Texture, paths.len);
+    skin.cached_keys = try a.alloc(?[]const u8, paths.len);
+    @memset(skin.cached_keys, null);
+    errdefer releaseCachedTextures(skin);
     skin.tex_sizes = try a.alloc([2]f32, paths.len);
     var videos: std.ArrayList(*bga.Video) = .empty;
-    for (paths, skin.textures, skin.tex_sizes) |p, *t, *sz| {
+    errdefer for (videos.items) |v| v.destroy(gpa);
+    for (paths, skin.textures, skin.cached_keys, skin.tex_sizes) |p, *t, *ck, *sz| {
         t.* = null;
         sz.* = .{ 0, 0 };
         const file = p orelse continue;
         if (bga.isVideo(file)) {
             const v = bga.Video.open(gpa, g, file) catch continue;
-            try videos.append(a, v);
+            videos.append(a, v) catch |e| {
+                v.destroy(gpa);
+                return e;
+            };
             t.* = v.tex;
             sz.* = .{ @floatFromInt(v.w), @floatFromInt(v.h) };
             continue;
         }
         const cached = cachedTexture(gpa, io, g, file) orelse continue;
         t.* = cached.tex;
+        ck.* = cached.key;
         sz.* = cached.size;
     }
     skin.videos = videos.items;
@@ -381,6 +486,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, g: *gfx.Gfx, path: []const u8, m
 
 pub fn destroy(gpa: std.mem.Allocator, g: *gfx.Gfx, s: *Skin) void {
     g.closeFileFonts();
+    releaseCachedTextures(s);
     for (s.videos) |v| v.destroy(gpa);
     s.deinit();
     gpa.destroy(s);
@@ -550,4 +656,15 @@ test "an osu! skin reloads when the window changes shape" {
     try std.testing.expect(!changed(&s, std.testing.io, 0.6));
     s.path = "missing/skin.json";
     try std.testing.expect(!changed(&s, std.testing.io, 16.0 / 9.0));
+}
+
+test "JSON type peek ignores comments, values and whitespace before the type key" {
+    try std.testing.expectEqual(@as(?i32, 7), jsonType(
+        \\// file type: 1
+        \\/* another type: 2 */
+        \\{"name": "Prototype", "type":
+        \\  7}
+    ));
+    try std.testing.expectEqual(@as(?i32, 0), jsonType("{\"desc\":\"type = 9\",\"type\":0}"));
+    try std.testing.expectEqual(@as(?i32, null), jsonType("{\"name\":\"Prototype\"}"));
 }

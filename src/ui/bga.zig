@@ -91,8 +91,17 @@ pub const Video = struct {
             c.avfilter_graph_free(&graph);
         };
         const sws = c.sws_getContext(w, h, if (filters != null) c.AV_PIX_FMT_YUV420P else dec.?.pix_fmt, w, h, c.AV_PIX_FMT_RGBA, c.SWS_FAST_BILINEAR, null, null, null) orelse return error.Open;
+        errdefer c.sws_freeContext(sws);
         // sws's SIMD writes past the last row (seen: 32 bytes at 1080x1080), so leave it a spare row.
         const size: usize = @intCast(w * (h + 1) * 4);
+        const front = try gpa.alloc(u8, size);
+        errdefer gpa.free(front);
+        const back = try gpa.alloc(u8, size);
+        errdefer gpa.free(back);
+        const lock = c.SDL_CreateMutex() orelse return error.Open;
+        errdefer c.SDL_DestroyMutex(lock);
+        const tex = g.createTexture(w, h) orelse return error.Open;
+        errdefer g.destroyTexture(tex);
         const v = try gpa.create(Video);
         v.* = .{
             .fmt = fmt.?,
@@ -105,10 +114,10 @@ pub const Video = struct {
             .w = w,
             .h = h,
             .pix_fmt = dec.?.pix_fmt,
-            .front = try gpa.alloc(u8, size),
-            .back = try gpa.alloc(u8, size),
-            .lock = c.SDL_CreateMutex() orelse return error.Open,
-            .tex = g.createTexture(w, h) orelse return error.Open,
+            .front = front,
+            .back = back,
+            .lock = lock,
+            .tex = tex,
             .g = g,
         };
         v.thread = c.SDL_CreateThread(decodeThread, "bga", v);

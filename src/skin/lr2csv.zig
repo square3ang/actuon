@@ -1,9 +1,12 @@
 const std = @import("std");
 const core = @import("actuon_core");
 const fs = @import("../platform/fs.zig");
+const db = @import("../db/db.zig");
 const m = @import("model.zig");
 const jsonskin = @import("jsonskin.zig");
 const bitfont = @import("bitfont.zig");
+
+const IfFrame = struct { parent_skip: bool, taken: bool };
 
 const Parser = struct {
     a: std.mem.Allocator,
@@ -21,7 +24,8 @@ const Parser = struct {
     judge_obj: ?usize = null,
     judge_cur: [6]?usize = @splat(null),
     skip: bool = false,
-    taken: bool = false,
+    if_stack: [32]IfFrame = undefined,
+    if_depth: usize = 0,
     depth: u32 = 0,
     includes: u32 = 0,
     room: usize = max_skin_bytes,
@@ -122,7 +126,9 @@ pub fn walk(a: std.mem.Allocator, io: std.Io, root: []const u8, rel: []const u8)
         }
         cur = std.fs.path.join(a, &.{ cur, found orelse return null }) catch return null;
     }
-    return cur;
+    const real_root = fs.realPath(a, io, root) catch return null;
+    const real = fs.realPath(a, io, cur) catch return null;
+    return if (db.isUnder(real, real_root)) cur else null;
 }
 
 fn laneOf(mode: core.types.Mode, code: i32) ?u8 {
@@ -249,25 +255,38 @@ fn line(p: *Parser, raw: []const u8) Error!void {
     const cmd = str[0][1..];
     const eq = std.ascii.eqlIgnoreCase;
     if (eq(cmd, "IF")) {
-        p.taken = condition(p, str);
-        p.skip = !p.taken;
+        const parent_skip = p.skip;
+        const taken = !parent_skip and condition(p, str);
+        if (p.if_depth < p.if_stack.len) p.if_stack[p.if_depth] = .{ .parent_skip = parent_skip, .taken = taken };
+        p.if_depth += 1;
+        p.skip = parent_skip or !taken;
         return;
     }
     if (eq(cmd, "ELSEIF")) {
-        if (p.taken) {
+        if (p.if_depth == 0 or p.if_depth > p.if_stack.len) return;
+        const top = &p.if_stack[p.if_depth - 1];
+        if (top.parent_skip or top.taken) {
             p.skip = true;
         } else {
-            p.taken = condition(p, str);
-            p.skip = !p.taken;
+            top.taken = condition(p, str);
+            p.skip = !top.taken;
         }
         return;
     }
     if (eq(cmd, "ELSE")) {
-        p.skip = p.taken;
+        if (p.if_depth == 0 or p.if_depth > p.if_stack.len) return;
+        const top = &p.if_stack[p.if_depth - 1];
+        p.skip = top.parent_skip or top.taken;
+        top.taken = true;
         return;
     }
     if (eq(cmd, "ENDIF")) {
-        p.skip = false;
+        if (p.if_depth == 0) {
+            p.skip = false;
+            return;
+        }
+        p.if_depth -= 1;
+        p.skip = if (p.if_depth < p.if_stack.len) p.if_stack[p.if_depth].parent_skip else true;
         return;
     }
     if (p.skip) return;
@@ -450,10 +469,15 @@ fn runFile(p: *Parser, path: []const u8) !void {
     while (it.next()) |l| try line(p, l);
 }
 
-/// What "LR2files\Theme\<name>\" stands for: <name>/Play/7key.lr2skin gives <name>.
+/// What "LR2files\Theme\<name>\" stands for: <name>/Play/7key.lr2skin gives <name>, while <name>/7key.lr2skin stays in <name>.
 pub fn skinRoot(path: []const u8) []const u8 {
     const d = std.fs.path.dirname(path) orelse ".";
-    return std.fs.path.dirname(d) orelse d;
+    const parent = std.fs.path.dirname(d) orelse return d;
+    const base = std.fs.path.basename(parent);
+    if (base.len == 0) return d;
+    const grand = std.fs.path.dirname(parent);
+    if (std.ascii.eqlIgnoreCase(base, "skins") and (grand == null or !std.ascii.eqlIgnoreCase(std.fs.path.basename(grand.?), "skins"))) return d;
+    return parent;
 }
 
 pub fn load(skin: *m.Skin, io: std.Io, path: []const u8, mode: core.types.Mode, resolver: *const fn (i32) bool, conf: jsonskin.Conf) ![]const ?[]const u8 {
@@ -589,6 +613,51 @@ test "paths that climb out of the skin are refused" {
     try std.testing.expectEqual(@as(?[]const u8, null), resolvePath(a, std.testing.io, inner, &.{}, "LR2files\\Theme\\x\\..\\out.png"));
     try std.testing.expectEqual(@as(?[]const u8, null), resolvePath(a, std.testing.io, inner, &.{}, "../out.png"));
     try std.testing.expectEqual(@as(?[]const u8, null), resolvePath(a, std.testing.io, inner, &.{}, "/etc/hostname"));
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.symLink(std.testing.io, "../out.png", "skin/link.png", .{});
+        try std.testing.expectEqual(@as(?[]const u8, null), resolvePath(a, std.testing.io, inner, &.{}, "LR2files\\Theme\\x\\link.png"));
+    }
+}
+
+test "nested #IF blocks keep the outer skip state" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const play = try std.fs.path.join(a, &.{ root, "play" });
+    try fs.mkdirs(std.testing.io, play);
+    const path = try std.fs.path.join(a, &.{ play, "s.lr2skin" });
+    try fs.write(std.testing.io, path,
+        \\#IF,999
+        \\#IF,999
+        \\#SETOPTION,10,1
+        \\#ELSE
+        \\#SETOPTION,11,1
+        \\#ENDIF
+        \\#SETOPTION,12,1
+        \\#ELSE
+        \\#IF,999
+        \\#SETOPTION,13,1
+        \\#ELSE
+        \\#SETOPTION,14,1
+        \\#ENDIF
+        \\#SETOPTION,15,1
+        \\#ENDIF
+        \\#SETOPTION,16,1
+    );
+    var skin: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer skin.arena.deinit();
+    _ = try load(&skin, std.testing.io, path, .beat7, &noneEnabled, .{});
+    for ([_]i32{ 10, 11, 12, 13 }) |op| try std.testing.expect(!skin.enabled.contains(op));
+    for ([_]i32{ 14, 15, 16 }) |op| try std.testing.expect(skin.enabled.contains(op));
+}
+
+test "skinRoot keeps depth-1 skin folders and unwraps Play subfolders" {
+    try std.testing.expectEqualStrings("/data/skins/my_skin", skinRoot("/data/skins/my_skin/7key.lr2skin"));
+    try std.testing.expectEqualStrings("/data/skins/my_skin", skinRoot("/data/skins/my_skin/Play/7key.lr2skin"));
+    try std.testing.expectEqualStrings("/tmp", skinRoot("/tmp/s.lr2skin"));
 }
 
 fn noneEnabled(_: i32) bool {

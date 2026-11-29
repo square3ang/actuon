@@ -150,9 +150,9 @@ pub fn tick(a: *App) void {
             return;
         }
         var buf: [4]u8 = undefined;
-        const digit = std.fmt.bufPrint(&buf, "{d}", .{left * 3 / count_ms + 1}) catch "";
+        const digit = std.fmt.bufPrint(&buf, "{d}", .{(left - 1) * 3 / count_ms + 1}) catch "";
         const slot = count_ms / 3;
-        const age: f32 = @floatFromInt(slot - @min(left % slot, slot));
+        const age: f32 = @floatFromInt(slot - 1 - (left - 1) % slot);
         const scale = 1 + 0.7 * (1 - easeOut(age / 350));
         g.textPop(digit, g.w / 2, g.h * 0.5 - 48 * u, g.scaled(96), gfx.white, scale);
     }

@@ -140,6 +140,7 @@ pub const Skin = struct {
     objects: []Object = &.{},
     /// Owned by the texture cache in skin.zig.
     textures: []?*gfx.Texture = &.{},
+    cached_keys: []?[]const u8 = &.{},
     tex_sizes: [][2]f32 = &.{},
     /// Movies among `textures`; these the skin owns.
     videos: []*bga.Video = &.{},
@@ -163,7 +164,7 @@ pub const Skin = struct {
 };
 
 fn fontSize(px: f32) u16 {
-    return @intFromFloat(std.math.clamp(px, 8, 1024));
+    return if (std.math.isNan(px)) 8 else @intFromFloat(std.math.clamp(px, 8, 1024));
 }
 
 /// Skin numbers are untrusted; this range leaves room for the arithmetic drawing does on them.
@@ -385,7 +386,7 @@ pub const Renderer = struct {
         }
         const dst: c.SDL_FRect = .{ .x = k.x * r.sx, .y = k.y * r.sy, .w = k.w * r.sx, .h = k.h * r.sy };
         if (src.solid) |col| {
-            r.g.rect(dst.x, dst.y, dst.w, dst.h, .{ .r = col[0], .g = col[1], .b = col[2], .a = @intFromFloat(std.math.clamp(k.a, 0, 255)) });
+            r.g.rect(dst.x, dst.y, dst.w, dst.h, .{ .r = col[0], .g = col[1], .b = col[2], .a = byte(k.a) });
             return;
         }
         if (src.tex < 0 or src.tex >= r.s.textures.len) return;
@@ -494,7 +495,7 @@ pub const Renderer = struct {
             r.ctx.lua_call_str.?(r.ctx, r.s, o.lua_value, &buf)
         else if (o.constant.len > 0) o.constant else r.ctx.st.str(o.ref);
         if (s.len == 0 or k.a <= 0) return;
-        const col: gfx.Color = .{ .r = @intFromFloat(std.math.clamp(k.r, 0, 255)), .g = @intFromFloat(std.math.clamp(k.g, 0, 255)), .b = @intFromFloat(std.math.clamp(k.b, 0, 255)), .a = @intFromFloat(std.math.clamp(k.a, 0, 255)) };
+        const col: gfx.Color = .{ .r = byte(k.r), .g = byte(k.g), .b = byte(k.b), .a = byte(k.a) };
         if (o.bitmap) |font| return r.drawBitmapText(font, o, k, s, col, o.align_, font.lr2);
         const size = fontSize(k.h * r.sy);
         r.g.text_font = o.font;
@@ -688,8 +689,8 @@ pub const Renderer = struct {
     }
 };
 
-fn byte(v: f32) u8 {
-    return @intFromFloat(std.math.clamp(v, 0, 255));
+pub fn byte(v: f32) u8 {
+    return if (std.math.isNan(v)) 0 else @intFromFloat(std.math.clamp(v, 0, 255));
 }
 
 /// A number's frames are rows of 10, 11 (with a pad glyph) or 12 (signed) glyphs, one row per animation step.
@@ -732,6 +733,9 @@ test "skin numbers are bounded" {
     try std.testing.expectEqual(@as(i32, -10_000_000), skinValue(std.math.minInt(i64)));
     try std.testing.expectEqual(@as(u16, 1024), fontSize(1e30));
     try std.testing.expectEqual(@as(u16, 8), fontSize(-1e30));
+    try std.testing.expectEqual(@as(u16, 8), fontSize(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(u8, 0), byte(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(u8, 255), byte(std.math.inf(f32)));
     try std.testing.expectEqual(@as(i32, 0), clampDigits(-5));
     try std.testing.expectEqual(@as(i32, 32), clampDigits(std.math.maxInt(i32)));
 }

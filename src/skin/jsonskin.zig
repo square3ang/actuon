@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const core = @import("actuon_core");
 const fs = @import("../platform/fs.zig");
+const db = @import("../db/db.zig");
 const m = @import("model.zig");
 const bitfont = @import("bitfont.zig");
 const gfx = @import("../ui/gfx.zig");
@@ -175,8 +176,12 @@ pub fn wildChoices(a: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []con
     const tail = rel[star + 1 .. seg_end];
     const ext = tail[0 .. std.mem.indexOfScalar(u8, tail, '|') orelse tail.len];
     const pre = rel[base_end..star];
+    const real_dir = fs.realPath(a, io, dir) catch return &.{};
+    const folder = try std.fs.path.join(a, &.{ dir, rel[0..base_end] });
+    const real_folder = fs.realPath(a, io, folder) catch return &.{};
+    if (!db.holds(real_dir, real_folder)) return &.{};
     var out: std.ArrayList([]const u8) = .empty;
-    for (try fs.list(a, io, try std.fs.path.join(a, &.{ dir, rel[0..base_end] }))) |e| {
+    for (try fs.list(a, io, real_folder)) |e| {
         if (e.name.len < pre.len + ext.len) continue;
         if (!std.ascii.startsWithIgnoreCase(e.name, pre) or !std.ascii.endsWithIgnoreCase(e.name, ext)) continue;
         if (seg_end < rel.len and !e.is_dir) continue;
@@ -801,4 +806,13 @@ test "wildcards resolve to the default, or the closest name" {
     try std.testing.expect((try wildChoices(a, std.testing.io, dir, "s/*.lua")).len > 0);
     try std.testing.expectEqual(@as(usize, 0), (try wildChoices(a, std.testing.io, dir, "s/../*")).len);
     try std.testing.expectEqual(@as(usize, 0), (try wildChoices(a, std.testing.io, dir, "/*")).len);
+    if (@import("builtin").os.tag != .windows) {
+        const inner = try std.fs.path.join(a, &.{ dir, "skin" });
+        const outside = try std.fs.path.join(a, &.{ dir, "outside" });
+        try fs.mkdirs(std.testing.io, inner);
+        try fs.mkdirs(std.testing.io, outside);
+        try fs.write(std.testing.io, try std.fs.path.join(a, &.{ outside, "secret.png" }), "");
+        try tmp.dir.symLink(std.testing.io, "../outside", "skin/link", .{ .is_directory = true });
+        try std.testing.expectEqual(@as(usize, 0), (try wildChoices(a, std.testing.io, inner, "link/*.png")).len);
+    }
 }

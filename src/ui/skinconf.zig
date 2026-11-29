@@ -31,7 +31,8 @@ pub fn open(a: *App, root_in: []const u8, want: i32, back: app_mod.Scene) void {
     const rows = skin_mod.options(al, a.io, root, want) catch &.{};
     if (rows.len == 0) {
         arena.deinit();
-        return settings.say(a, "This skin has no settings.", .{});
+        if (back == .settings) return settings.say(a, "This skin has no settings.", .{});
+        return a.showNotice(tr("This skin has no settings."));
     }
     a.skinconf = .{ .arena = arena, .rows = rows, .conf = skin_mod.loadConf(al, a.io, root, want), .root = root, .want = want, .back = back };
     a.scene = .skinconf;

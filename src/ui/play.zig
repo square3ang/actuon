@@ -445,7 +445,7 @@ fn fillDensity(v: *View, chart: *const core.types.Chart) void {
     for (chart.notes) |note| {
         if (!note.graphed()) continue;
         const i: usize = @intCast(@min(@divTrunc(@max(note.time_us, 0) * @as(i64, v.density.len), chart.last_time_us), v.density.len - 1));
-        v.density[i] += 1;
+        v.density[i] +|= 1;
         v.density_max = @max(v.density_max, v.density[i]);
     }
 }
