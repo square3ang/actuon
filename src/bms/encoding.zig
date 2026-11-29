@@ -13,7 +13,7 @@ fn cp949At(lead: u8, trail: u8) u16 {
     return tables.cp949[@as(usize, lead - 0x81) * (0xFE - 0x41 + 1) + (trail - 0x41)];
 }
 
-fn isStrictEucKr(bytes: []const u8) bool {
+fn isStrictEucKr(bytes: []const u8, truncated: bool) bool {
     var i: usize = 0;
     while (i < bytes.len) {
         const c = bytes[i];
@@ -21,7 +21,7 @@ fn isStrictEucKr(bytes: []const u8) bool {
             i += 1;
             continue;
         }
-        if (i + 1 >= bytes.len) return true; // a sample may cut a character in half
+        if (i + 1 >= bytes.len) return truncated; // a truncated sample may cut a character in half
         const t = bytes[i + 1];
         if (c < 0xA1 or c > 0xFE or t < 0xA1 or t > 0xFE or cp949At(c, t) == 0) return false;
         i += 2;
@@ -43,7 +43,7 @@ pub fn detect(bytes: []const u8) Encoding {
         if (end > 0 and sample[end - 1] >= 0xC0) end -= 1;
     }
     if (std.unicode.utf8ValidateSlice(sample[0..end])) return .utf8;
-    if (isStrictEucKr(sample)) return .euckr;
+    if (isStrictEucKr(sample, sample.len < bytes.len)) return .euckr;
     return .sjis;
 }
 
@@ -134,4 +134,10 @@ test "detect and decode" {
     defer gpa.free(b);
     try std.testing.expectEqualStrings("한글", b);
     try std.testing.expectEqual(Encoding.utf8, detect("한글 テスト"));
+    // Un-truncated text ending with a single half-width katakana byte is Shift-JIS, not EUC-KR.
+    const hw = "#TITLE TEST\xB1";
+    try std.testing.expectEqual(Encoding.sjis, detect(hw));
+    const c = try toUtf8(gpa, hw, .sjis);
+    defer gpa.free(c);
+    try std.testing.expectEqualStrings("#TITLE TESTｱ", c);
 }

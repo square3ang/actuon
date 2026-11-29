@@ -59,7 +59,6 @@ const LaneState = struct {
     down: [2]bool = .{ false, false },
     pass_cursor: u32 = 0,
     mark: u32 = 0,
-    last_sound_wav: i32 = -1,
     scratch: i8 = -1,
 };
 
@@ -292,7 +291,9 @@ pub const Sim = struct {
                         if (n.kind == .ln_end) {
                             ls.passing = -1;
                             ls.passing_count = 0;
-                        } else ls.passing = @intCast(idx);
+                        } else if (n.pair >= 0 and s.notes[@intCast(n.pair)].time_us >= n.time_us) {
+                            ls.passing = @intCast(idx);
+                        }
                     }
                 },
                 .mine => if (down) {
@@ -1082,4 +1083,17 @@ test "lamps: a GREAT is PERFECT, a GOOD is FULL COMBO, an untouched quit is NO P
     const idle = try Sim.create(testing.allocator, &c, .{});
     defer idle.destroy();
     try testing.expectEqual(types.Clear.no_play, idle.clear(false));
+}
+
+test "a backwards same-bar HCN does not leave passing active forever" {
+    var c = try chartFrom("#BPM 120\n#LNMODE 3\n#WAV01 a.wav\n#00151:0001\n#00151:0100\n");
+    defer c.deinit();
+    const s = try Sim.create(testing.allocator, &c, .{});
+    defer s.destroy();
+    const head = c.notes[1].time_us;
+    s.input(.{ .time_us = head, .lane = 0, .down = true });
+    const after_head = s.gauge().value;
+    s.advance(head + 5_000_000);
+    try testing.expectEqual(@as(i32, -1), s.lanes[0].passing);
+    try testing.expectEqual(after_head, s.gauge().value);
 }

@@ -66,10 +66,6 @@ const Tl = struct {
     fn of(node: *Tree.Node) *Tl {
         return @fieldParentPtr("node", node);
     }
-
-    fn prev(tl: *Tl) ?*Tl {
-        return of(tl.node.prev() orelse return null);
-    }
 };
 
 const Held = struct {
@@ -157,7 +153,9 @@ const Timelines = struct {
 };
 
 pub fn truncMicro(t: f64) i64 {
-    if (!(t < 9.0e18 and t > -9.0e18)) return 0; // hostile #STOP/#BPM values must not trap
+    const cap: i64 = 9_000_000_000_000_000_000;
+    if (t <= -9.0e18) return -cap;
+    if (!(t < 9.0e18)) return cap; // saturate so hostile #STOP/#BPM cannot wrap to 0 and slip past TooLong
     return @intFromFloat(t);
 }
 
@@ -321,9 +319,11 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8, opts: Options) Error!Chart
     const a = chart.arena.allocator();
     chart.is_pms = opts.is_pms;
     hash.fill(&chart, raw);
-    // Lines are split on bytes, so UTF-16 becomes UTF-8 first; jbms-parser rejects such files.
-    const data = switch (encoding.detect(raw)) {
-        .utf16le, .utf16be => |enc| try encoding.toUtf8(a, raw, enc),
+    // Lines are split on bytes, so UTF-16 becomes UTF-8 first and UTF-8 BOM is stripped after hashing.
+    const raw_enc = encoding.detect(raw);
+    const data = switch (raw_enc) {
+        .utf16le, .utf16be => try encoding.toUtf8(a, raw, raw_enc),
+        .utf8 => if (std.mem.startsWith(u8, raw, "\xEF\xBB\xBF")) raw[3..] else raw,
         else => raw,
     };
 
@@ -334,7 +334,8 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8, opts: Options) Error!Chart
     @memset(wm, -2);
     @memset(bm, -2);
 
-    var d: Decoder = .{ .a = a, .chart = &chart, .enc = encoding.detect(data), .wm = wm, .bm = bm, .bars = bars };
+    const enc: encoding.Encoding = if (raw_enc == .utf16le or raw_enc == .utf16be) .utf8 else raw_enc;
+    var d: Decoder = .{ .a = a, .chart = &chart, .enc = enc, .wm = wm, .bm = bm, .bars = bars };
     d.mode = if (opts.is_pms) .popn9 else .beat5;
 
     // #BASE must be known before any table is read.
@@ -627,6 +628,7 @@ fn build(d: *Decoder, maxsec: usize) !void {
     }
 
     if (base_tl.bpm == 0) return error.NoBpm;
+    if (chart.bpm == 0) chart.bpm = base_tl.bpm;
 
     // An LN that never ends disappears, as in jbms-parser.
     for (state.start, 0..) |maybe, lane| {
@@ -866,6 +868,7 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
                                 try c.st.addLn(c.a, k, ln);
                             },
                             .long => |note| if (note.pair == null) {
+                                note.ln_type = c.d.lnmode;
                                 const end = try c.a.create(Ln);
                                 end.* = .{ .wav = -2, .section = tl.section };
                                 try c.tls.setSlot(tl, k, .{ .long = end });
@@ -900,17 +903,13 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
                         c.st.start[k] = null;
                     } else {
                         const start = c.st.start[k].?;
-                        var below = tl.prev();
-                        while (below) |tl2| : (below = tl2.prev()) {
-                            if (!(tl2.section > start.section)) break;
-                            switch (c.tls.slot(tl2, k)) {
-                                .none => {},
-                                .normal => |w| {
-                                    try c.d.bg.append(c.a, .{ .tl = tl2, .wav = w });
-                                    try c.tls.setSlot(tl2, k, .none);
-                                },
-                                else => try c.tls.setSlot(tl2, k, .none),
-                            }
+                        var below = c.tls.heldBelow(tl, k);
+                        while (below) |held| {
+                            if (!(held.tl.section > start.section)) break;
+                            below = if (held.node.prev()) |p| Held.of(p) else null;
+                            if (held.slot == .normal) try c.d.bg.append(c.a, .{ .tl = held.tl, .wav = held.slot.normal });
+                            var gone = c.tls.lanes[k].getEntryForExisting(&held.node);
+                            gone.set(null);
                         }
                         start.ln_type = c.d.lnmode;
                         const end = try c.a.create(Ln);
@@ -1274,4 +1273,56 @@ test "only Qwilight's #4K and #6K headers make those modes" {
     var plain = try parse(std.testing.allocator, "#BPM 120\n#WAV01 a.wav\n#00111:01\n#00112:01\n#00114:01\n#00115:01\n", .{});
     defer plain.deinit();
     try std.testing.expectEqual(Mode.beat5, plain.mode);
+}
+
+test "UTF-8 BOM keeps line 1 directives intact" {
+    const src = "\xEF\xBB\xBF#TITLE BOM Song\n#BPM 120\n#WAV01 a.wav\n#00111:01\n";
+    var c = try parse(std.testing.allocator, src, .{});
+    defer c.deinit();
+    try std.testing.expectEqualStrings("BOM Song", c.title);
+    var bpm_first = try parse(std.testing.allocator, "\xEF\xBB\xBF#BPM 140\n#WAV01 a.wav\n#00111:01\n", .{});
+    defer bpm_first.deinit();
+    try std.testing.expectEqual(@as(f64, 140), bpm_first.bpm);
+    var base_first = try parse(std.testing.allocator, "\xEF\xBB\xBF#BASE 62\n#BPM 120\n#WAVzz a.wav\n#00111:zz\n", .{});
+    defer base_first.deinit();
+    try std.testing.expectEqual(@as(i32, 0), base_first.notes[0].wav);
+}
+
+test "initial BPM from channel 03 populates chart.bpm and min_bpm" {
+    var c = try parse(std.testing.allocator, "#WAV01 a.wav\n#00003:78\n#00111:01\n", .{});
+    defer c.deinit();
+    try std.testing.expectEqual(@as(f64, 120), c.bpm);
+    try std.testing.expectEqual(@as(f64, 120), c.min_bpm);
+    try std.testing.expectEqual(@as(f64, 120), c.bpmAt(-1000));
+}
+
+test "LNOBJ closing an unpaired channel-5x LN inherits LNMODE" {
+    var c = try parse(std.testing.allocator, "#BPM 120\n#LNMODE 2\n#LNOBJ ZZ\n#WAV01 a.wav\n#00151:0100\n#00111:00ZZ\n", .{});
+    defer c.deinit();
+    try std.testing.expectEqual(@as(u32, 2), c.total_notes);
+    try std.testing.expectEqual(types.LnType.cn, c.notes[0].ln_type);
+    try std.testing.expect(!c.notes[0].ln_open);
+}
+
+test "concentric LNs around dense BGM stay fast and move covered notes to bg" {
+    const gpa = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "#BPM 120\n#WAV01 a.wav\n#WAV02 b.wav\n#00001:");
+    for (0..4000) |_| try src.appendSlice(gpa, "01");
+    try src.appendSlice(gpa, "\n#00011:00020000\n");
+    // Concentric pairs expanding around the middle of bar 0 so each endpoint falls outside the prior span.
+    const n: usize = 200;
+    const total = n * 2 + 2;
+    for (0..n) |k| {
+        try src.appendSlice(gpa, "#00051:");
+        for (0..total) |j| {
+            try src.appendSlice(gpa, if (j == n - k or j == n + 1 + k) "01" else "00");
+        }
+        try src.append(gpa, '\n');
+    }
+    var c = try parse(gpa, src.items, .{});
+    defer c.deinit();
+    try std.testing.expectEqual(@as(u32, 1), c.total_notes);
+    try std.testing.expectEqual(@as(usize, 4001), c.bg.len);
 }

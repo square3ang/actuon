@@ -25,8 +25,20 @@ fn tooLong(chart: *const core.types.Chart) bool {
     return chart.last_time_us > max_song_us;
 }
 
-/// Returns 0 on success; negative codes: -1 malformed replay, -2 malformed chart or one PMS parsing cuts notes from, -3 hash mismatch.
-export fn actuon_verify(input: *const VerifyInput, out: *replay.Result) callconv(.c) i32 {
+pub const ChartInfo = extern struct {
+    /// UTF-8, NUL-terminated, cut short when longer than the field.
+    title: [256]u8,
+    artist: [256]u8,
+};
+
+fn copyText(out: *[256]u8, text: []const u8) void {
+    const n = @min(text.len, out.len - 1);
+    @memcpy(out[0..n], text[0..n]);
+    out[n] = 0;
+}
+
+/// Returns 0 on success (filling `info` when non-null); negative codes: -1 malformed replay or disallowed mode/gauge, -2 malformed chart or one PMS parsing cuts notes from, -3 hash mismatch.
+export fn actuon_verify(input: *const VerifyInput, out: *replay.Result, info: ?*ChartInfo) callconv(.c) i32 {
     const gpa = std.heap.c_allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -35,6 +47,8 @@ export fn actuon_verify(input: *const VerifyInput, out: *replay.Result) callconv
     const r = replay.decode(a, input.replay[0..input.replay_len]) catch return -1;
     // A CN or HCN play changes the note count, so it cannot rank against the chart's own board.
     if (r.ln_mode != .ln) return -1;
+    // Course gauges ignore chart damage scaling and cannot rank on a single chart's board.
+    if (@backingInt(r.gauge) > @backingInt(core.gauge.Type.hazard)) return -1;
     const format = formatOf(input.format);
     var chart = core.parse(gpa, format, chart_bytes, .{ .selected_random = r.bms_random }) catch return -2;
     defer chart.deinit();
@@ -49,57 +63,45 @@ export fn actuon_verify(input: *const VerifyInput, out: *replay.Result) callconv
         if (whole.total_notes != chart.total_notes) return -2;
     }
     out.* = replay.resimulate(gpa, &chart, r) catch return -2;
+    if (info) |dst| {
+        copyText(&dst.title, chart.title);
+        copyText(&dst.artist, chart.artist);
+    }
     return 0;
 }
 
-pub const ChartInfo = extern struct {
-    /// UTF-8, NUL-terminated, cut short when longer than the field.
-    title: [256]u8,
-    artist: [256]u8,
-};
-
-fn copyText(out: *[256]u8, text: []const u8) void {
-    const n = @min(text.len, out.len - 1);
-    @memcpy(out[0..n], text[0..n]);
-    out[n] = 0;
-}
-
-/// 0 when the bytes parse as a chart with notes to play, else -2.
-export fn actuon_check_chart(data: [*]const u8, len: usize, format: u8, info: *ChartInfo) callconv(.c) i32 {
-    const gpa = std.heap.c_allocator;
-    const bytes = data[0..len];
-    var chart = core.parse(gpa, formatOf(format), bytes, .{}) catch return -2;
-    defer chart.deinit();
-    if (chart.total_notes == 0 or tooLong(&chart)) return -2;
-    copyText(&info.title, chart.title);
-    copyText(&info.artist, chart.artist);
-    return 0;
-}
-
-export fn actuon_chart_hash(data: [*]const u8, len: usize, sha256_hex: *[64]u8, md5_hex: *[32]u8) callconv(.c) void {
-    var sha: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data[0..len], &sha, .{});
-    sha256_hex.* = std.fmt.bytesToHex(sha, .lower);
-    var md5: [16]u8 = undefined;
-    std.crypto.hash.Md5.hash(data[0..len], &md5, .{});
-    md5_hex.* = std.fmt.bytesToHex(md5, .lower);
-}
-
-fn verifyWith(chart_src: []const u8, r: replay.Replay) !i32 {
+fn verifyWithFormat(chart_src: []const u8, format: u8, r: replay.Replay, info: ?*ChartInfo) !i32 {
     const gpa = std.testing.allocator;
-    var chart = try core.parse(gpa, .bms, chart_src, .{});
+    var chart = try core.parse(gpa, formatOf(format), chart_src, .{});
     defer chart.deinit();
     var with_hash = r;
     with_hash.sha256 = chart.sha256;
     const bytes = try replay.encode(gpa, with_hash);
     defer gpa.free(bytes);
     var out: replay.Result = .{};
-    return actuon_verify(&.{ .chart = chart_src.ptr, .chart_len = chart_src.len, .replay = bytes.ptr, .replay_len = bytes.len, .format = 1 }, &out);
+    return actuon_verify(&.{ .chart = chart_src.ptr, .chart_len = chart_src.len, .replay = bytes.ptr, .replay_len = bytes.len, .format = format }, &out, info);
 }
 
-test "the server refuses a CN play and a chart with nothing to hit" {
-    const chart = "#BPM 120\n#WAV01 a.wav\n#00111:01\n";
-    try std.testing.expectEqual(@as(i32, 0), try verifyWith(chart, .{}));
-    try std.testing.expectEqual(@as(i32, -1), try verifyWith(chart, .{ .ln_mode = .cn }));
-    try std.testing.expectEqual(@as(i32, -2), try verifyWith("#BPM 120\n#WAV01 a.wav\n#00101:01\n", .{ .gauge = .hard }));
+test "the server refuses CN, course gauges, overrun, hash mismatch, PMS note drops, and empty charts" {
+    const chart = "#TITLE Long Song\n#ARTIST Composer\n#BPM 120\n#WAV01 a.wav\n#00111:01\n";
+    var info: ChartInfo = undefined;
+    try std.testing.expectEqual(@as(i32, 0), try verifyWithFormat(chart, 1, .{}, &info));
+    try std.testing.expectEqualStrings("Long Song", std.mem.sliceTo(&info.title, 0));
+    try std.testing.expectEqualStrings("Composer", std.mem.sliceTo(&info.artist, 0));
+    try std.testing.expectEqual(@as(i32, 0), try verifyWithFormat(chart, 1, .{}, null));
+    try std.testing.expectEqual(@as(i32, -1), try verifyWithFormat(chart, 1, .{ .ln_mode = .cn }, null));
+    for ([_]core.gauge.Type{ .class, .exclass, .exhardclass }) |g| {
+        try std.testing.expectEqual(@as(i32, -1), try verifyWithFormat(chart, 1, .{ .gauge = g }, null));
+    }
+    try std.testing.expectEqual(@as(i32, -2), try verifyWithFormat("#BPM 120\n#WAV01 a.wav\n#00101:01\n", 1, .{ .gauge = .hard }, null));
+    // Channel 16 is scratch in BMS and dropped by PMS parsing.
+    try std.testing.expectEqual(@as(i32, -2), try verifyWithFormat("#BPM 120\n#WAV01 a.wav\n#00111:01\n#00116:01\n", 2, .{}, null));
+    // Event past chart end + overrun cap.
+    const late = [_]core.sim.Event{.{ .time_us = 2_000_000 + max_overrun_us + 1, .lane = 0, .down = true }};
+    try std.testing.expectEqual(@as(i32, -1), try verifyWithFormat(chart, 1, .{ .events = &late }, null));
+    // Hash mismatch.
+    const bad_bytes = try replay.encode(std.testing.allocator, .{ .sha256 = @splat('f') });
+    defer std.testing.allocator.free(bad_bytes);
+    var out: replay.Result = .{};
+    try std.testing.expectEqual(@as(i32, -3), actuon_verify(&.{ .chart = chart.ptr, .chart_len = chart.len, .replay = bad_bytes.ptr, .replay_len = bad_bytes.len, .format = 1 }, &out, null));
 }

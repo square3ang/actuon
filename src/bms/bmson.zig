@@ -223,15 +223,17 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     var ib: usize = 0;
     var ist: usize = 0;
     var isc: usize = 0;
-    const max = std.math.maxInt(i64);
     while (ib < root.bpm_events.len or ist < root.stop_events.len or isc < root.scroll_events.len) {
-        const by = if (ib < root.bpm_events.len) root.bpm_events[ib].y else max;
-        const sty = if (ist < root.stop_events.len) root.stop_events[ist].y else max;
-        const scy = if (isc < root.scroll_events.len) root.scroll_events[isc].y else max;
-        if (scy <= sty and scy <= by) {
+        const has_b = ib < root.bpm_events.len;
+        const has_st = ist < root.stop_events.len;
+        const has_sc = isc < root.scroll_events.len;
+        const by = if (has_b) root.bpm_events[ib].y else std.math.maxInt(i64);
+        const sty = if (has_st) root.stop_events[ist].y else std.math.maxInt(i64);
+        const scy = if (has_sc) root.scroll_events[isc].y else std.math.maxInt(i64);
+        if (has_sc and (!has_st or scy <= sty) and (!has_b or scy <= by)) {
             (try tls.get(scy)).scroll = root.scroll_events[isc].rate;
             isc += 1;
-        } else if (by <= sty) {
+        } else if (has_b and (!has_st or by <= sty)) {
             if (validBpm(root.bpm_events[ib].bpm)) (try tls.get(by)).bpm = root.bpm_events[ib].bpm;
             ib += 1;
         } else {
@@ -248,8 +250,8 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
         var ys: std.ArrayList(i64) = .empty;
         for (root.lines) |l| try ys.append(a, l.y);
         for (root.sound_channels) |sc| for (sc.notes) |n| {
-            const end = std.math.add(i64, n.y, n.l) catch continue;
-            try ys.appendSlice(a, &.{ n.y, end });
+            try ys.append(a, n.y);
+            if (std.math.add(i64, n.y, n.l)) |end| try ys.append(a, end) else |_| {}
         };
         for ([_][]const JMineCh{ root.key_channels, root.mine_channels }) |chs| for (chs) |ch| for (ch.notes) |n| try ys.append(a, n.y);
         for ([_][]const JBgaEvent{ root.bga.bga_events, root.bga.layer_events, root.bga.poor_events }) |evs| for (evs) |ev| try ys.append(a, ev.y);
@@ -309,34 +311,30 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
                 if (n.up) {
                     try ups.put(a, occKey(lane, n.y), .{ .wav = id, .start = start_time, .dur = dur });
                 } else {
-                    if (taken[lane].holds(n.y)) {
+                    if (taken[lane].holds(n.y) or occupied.contains(occKey(lane, n.y))) {
                         try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
                     } else if (n.l > 0) {
                         const end = try tls.get(n.y + n.l);
-                        if (!occupied.contains(occKey(lane, n.y))) {
-                            // Nothing sits at n.y itself, as every y in taken is also in occupied.
-                            const above = if (taken[lane].below(n.y)) |b| b.next() else taken[lane].tree.getMin();
-                            if (above != null and above.?.key.y <= n.y + n.l) {
-                                try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
-                            } else {
-                                const ty: types.LnType = switch (n.t) {
-                                    1 => .ln,
-                                    2 => .cn,
-                                    3 => .hcn,
-                                    else => lnmode,
-                                };
-                                const ln_open = n.t == 0 and info.ln_type == 0;
-                                try occupied.put(a, occKey(lane, n.y), {});
-                                try occupied.put(a, occKey(lane, n.y + n.l), {});
-                                try placed.append(a, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .ln_start, .ln_type = ty, .ln_open = ln_open, .wav_start_us = start_time, .wav_dur_us = dur } });
-                                try placed.append(a, .{ .y = n.y + n.l, .lane = lane, .note = .{ .time_us = end.micro, .y = 0, .wav = -2, .lane = lane, .kind = .ln_end, .ln_type = ty, .ln_open = ln_open } });
-                                try taken[lane].add(a, n.y, n.y + n.l);
-                                try taken[lane].add(a, n.y + n.l, n.y + n.l);
-                                chart.has_ln = true;
-                            }
+                        // Nothing sits at n.y itself, as every y in taken is also in occupied.
+                        const above = if (taken[lane].below(n.y)) |b| b.next() else taken[lane].tree.getMin();
+                        if (above != null and above.?.key.y <= n.y + n.l) {
+                            try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
+                        } else {
+                            const ty: types.LnType = switch (n.t) {
+                                1 => .ln,
+                                2 => .cn,
+                                3 => .hcn,
+                                else => lnmode,
+                            };
+                            const ln_open = n.t == 0 and info.ln_type == 0;
+                            try occupied.put(a, occKey(lane, n.y), {});
+                            try occupied.put(a, occKey(lane, n.y + n.l), {});
+                            try placed.append(a, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .ln_start, .ln_type = ty, .ln_open = ln_open, .wav_start_us = start_time, .wav_dur_us = dur } });
+                            try placed.append(a, .{ .y = n.y + n.l, .lane = lane, .note = .{ .time_us = end.micro, .y = 0, .wav = -2, .lane = lane, .kind = .ln_end, .ln_type = ty, .ln_open = ln_open } });
+                            try taken[lane].add(a, n.y, n.y + n.l);
+                            try taken[lane].add(a, n.y + n.l, n.y + n.l);
+                            chart.has_ln = true;
                         }
-                    } else if (occupied.contains(occKey(lane, n.y))) {
-                        try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
                     } else {
                         try occupied.put(a, occKey(lane, n.y), {});
                         try taken[lane].add(a, n.y, n.y);
@@ -365,7 +363,8 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
             const tl = try tls.get(n.y);
             if (!taken[lane].holds(n.y) and !occupied.contains(occKey(lane, n.y))) {
                 try occupied.put(a, occKey(lane, n.y), {});
-                try placed.append(a, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .mine, .damage = @floatCast(n.damage) } });
+                const dmg: f32 = if (n.damage > 0 and n.damage <= std.math.floatMax(f32)) @floatCast(n.damage) else 0;
+                try placed.append(a, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .mine, .damage = dmg } });
                 chart.has_mine = true;
             }
         }
@@ -567,4 +566,51 @@ test "bmson basic" {
     try std.testing.expectEqual(@as(usize, 1), c.bg.len);
     try std.testing.expectEqual(@as(i64, 500_000), c.notes[1].time_us);
     try std.testing.expect(c.has_ln);
+}
+
+test "maxInt(i64) tempo events, negative mine damage, duplicate-y LNs, and overflow lookahead" {
+    const a = std.testing.allocator;
+    // maxInt(i64) y in bpm_events and stop_events with empty scroll_events must not panic.
+    var max_y = try parse(a,
+        \\{"info":{"init_bpm":120,"resolution":240},
+        \\ "bpm_events":[{"y":9223372036854775807,"bpm":140}],
+        \\ "stop_events":[{"y":9223372036854775807,"duration":10}],
+        \\ "sound_channels":[{"name":"a.wav","notes":[{"x":1,"y":0}]}]}
+    );
+    defer max_y.deinit();
+    try std.testing.expectEqual(@as(u32, 1), max_y.total_notes);
+
+    // Negative and huge mine damage clamp to 0; valid damage stays.
+    var mines = try parse(a,
+        \\{"info":{"init_bpm":120,"resolution":240},
+        \\ "mine_channels":[{"name":"m.wav","notes":[
+        \\  {"x":1,"y":0,"damage":-100},{"x":2,"y":0,"damage":1e308},{"x":3,"y":0,"damage":25.5}]}]}
+    );
+    defer mines.deinit();
+    try std.testing.expectEqual(@as(f32, 0), mines.notes[0].damage);
+    try std.testing.expectEqual(@as(f32, 0), mines.notes[1].damage);
+    try std.testing.expectEqual(@as(f32, 25.5), mines.notes[2].damage);
+
+    // A second LN starting at an occupied (lane, y) sounds as BGM rather than vanishing.
+    var dup_ln = try parse(a,
+        \\{"info":{"init_bpm":120,"resolution":240},"sound_channels":[
+        \\ {"name":"a.wav","notes":[{"x":1,"y":100,"l":50}]},
+        \\ {"name":"b.wav","notes":[{"x":1,"y":100,"l":50}]}]}
+    );
+    defer dup_ln.deinit();
+    try std.testing.expectEqual(@as(u32, 1), dup_ln.total_notes);
+    try std.testing.expectEqual(@as(usize, 1), dup_ln.bg.len);
+
+    // Notes whose y + l overflows still have y pre-merged so continuation lookahead stays fast.
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "{\"info\":{\"init_bpm\":120,\"resolution\":240},\"sound_channels\":[");
+    for (0..2000) |i| {
+        if (i > 0) try src.append(a, ',');
+        try src.print(a, "{{\"name\":\"a\",\"notes\":[{{\"x\":0,\"y\":0}},{{\"x\":0,\"y\":{d},\"l\":9223372036854775807,\"c\":true}}]}}", .{2000 - i});
+    }
+    try src.appendSlice(a, "]}");
+    var ov = try parse(a, src.items);
+    defer ov.deinit();
+    try std.testing.expectEqual(@as(usize, 2000), ov.bg.len);
 }

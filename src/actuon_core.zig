@@ -46,7 +46,9 @@ test "a chart's name picks its format" {
 
 test "a chart longer than the cap is refused" {
     try std.testing.expectError(error.TooLong, parse(std.testing.allocator, .bms, "#BPM 120\n#WAV01 a.wav\n#00002:10000000000\n#00111:01\n", .{}));
+    try std.testing.expectError(error.TooLong, parse(std.testing.allocator, .bms, "#BPM 120\n#WAV01 a.wav\n#00102:10000\n#00211:01\n#00302:10000000000000\n#00411:01\n", .{}));
     try std.testing.expectError(error.TooLong, parse(std.testing.allocator, .bms, "#BPM 0.001\n#WAV01 a.wav\n#99901:01\n", .{}));
+    try std.testing.expectError(error.TooLong, parse(std.testing.allocator, .bmson, "{\"info\":{\"init_bpm\":0.001,\"resolution\":1},\"sound_channels\":[{\"name\":\"a\",\"notes\":[{\"x\":1,\"y\":100000000000}]}]}", .{}));
 }
 
 test {
