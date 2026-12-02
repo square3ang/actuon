@@ -216,7 +216,7 @@ fn reroll(chart: *types.Chart, opts: [2]Random, spirals: *[2]Spiral, rnd: std.Ra
             j += 1;
         }
         for (chart.notes[i..j]) |*n| {
-            if (n.kind == .ln_end and n.pair >= 0) {
+            if (n.pair >= 0 and @as(usize, @intCast(n.pair)) < i) {
                 n.lane = chart.notes[@intCast(n.pair)].lane;
                 used[n.lane] = true;
             } else if (mode.scratchOf(n.lane) >= 0 and opts[n.lane / per] != .s_random_ex) used[n.lane] = true;
@@ -231,14 +231,17 @@ fn reroll(chart: *types.Chart, opts: [2]Random, spirals: *[2]Spiral, rnd: std.Ra
             } else spirals[side].head = @intCast((spirals[side].head + spirals[side].step) % keys.len);
         }
         for (chart.notes[i..j]) |*n| {
-            if (n.kind == .ln_end and n.pair >= 0) continue;
+            if (n.pair >= 0) {
+                const pair: usize = @intCast(n.pair);
+                if (pair < i or (n.kind == .ln_end and pair < j)) continue;
+            }
             const side: u8 = n.lane / per;
             const opt = opts[side];
             if (!perNote(opt)) continue;
             // Scratch notes that stay put still hold their lane, so ALL-SCR adds nothing inside a scratch LN.
             defer {
                 last_at[n.lane] = t;
-                if (n.kind == .ln_start and n.pair >= 0) busy_until[n.lane] = chart.notes[@intCast(n.pair)].time_us;
+                if (n.pair >= 0) busy_until[n.lane] = @max(busy_until[n.lane], chart.notes[@intCast(n.pair)].time_us);
             }
             const on_scratch = mode.scratchOf(n.lane) >= 0;
             if (on_scratch and opt != .s_random_ex) continue;
@@ -274,6 +277,13 @@ fn reroll(chart: *types.Chart, opts: [2]Random, spirals: *[2]Spiral, rnd: std.Ra
                 else => unreachable,
             }
             used[n.lane] = true;
+        }
+        // Same-time LN ends wait until their paired start has its final lane.
+        for (chart.notes[i..j]) |*n| {
+            if (n.kind == .ln_end and n.pair >= 0) {
+                const pair: usize = @intCast(n.pair);
+                if (pair >= i and pair < j) n.lane = chart.notes[pair].lane;
+            }
         }
         i = j;
     }
@@ -413,4 +423,95 @@ test "NO MINE and LEGACY NOTE drop notes and keep the count right" {
     legacyNotes(&c);
     try std.testing.expectEqual(notes, c.total_notes);
     for (c.notes) |n| try std.testing.expectEqual(types.NoteKind.normal, n.kind);
+}
+
+test "zero-duration LN keeps start and end on the same lane under s_random and h_random" {
+    for ([_]Random{ .s_random, .h_random }) |opt| {
+        for (0..8) |seed| {
+            var notes = [_]types.Note{
+                .{ .time_us = 1_000_000, .y = 1, .wav = 1, .pair = 1, .lane = 0, .kind = .ln_start },
+                .{ .time_us = 1_000_000, .y = 1, .wav = 1, .pair = 0, .lane = 0, .kind = .ln_end },
+            };
+            var c = types.Chart{
+                .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+                .mode = .beat7,
+                .notes = &notes,
+            };
+            defer c.deinit();
+            apply(&c, .{ opt, .off }, seed);
+            try std.testing.expectEqual(c.notes[0].lane, c.notes[1].lane);
+        }
+    }
+}
+
+test "backwards LN keeps start and end on the same lane under s_random and h_random" {
+    for ([_]Random{ .s_random, .h_random }) |opt| {
+        for (0..8) |seed| {
+            var notes = [_]types.Note{
+                .{ .time_us = 1_000_000, .y = 1, .wav = 1, .pair = 1, .lane = 0, .kind = .ln_end },
+                .{ .time_us = 2_000_000, .y = 2, .wav = 1, .pair = 0, .lane = 0, .kind = .ln_start },
+            };
+            var c = types.Chart{
+                .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+                .mode = .beat7,
+                .notes = &notes,
+            };
+            defer c.deinit();
+            apply(&c, .{ opt, .off }, seed);
+            try std.testing.expectEqual(c.notes[0].lane, c.notes[1].lane);
+        }
+    }
+}
+
+test "backwards LN avoids same-time, active HCN, and ALL-SCR scratch collisions" {
+    const parser = @import("../bms/parser.zig");
+    const same_time =
+        \\#BPM 120
+        \\#WAV01 a.wav
+        \\#00151:0001
+        \\#00151:0100
+        \\#00112:0100
+    ;
+    const active_hcn =
+        \\#BPM 120
+        \\#WAV01 a.wav
+        \\#LNMODE 3
+        \\#00052:0001
+        \\#00152:00010000
+        \\#00151:0001
+        \\#00151:0100
+    ;
+    const scr_all =
+        \\#BPM 120
+        \\#WAV01 a.wav
+        \\#00156:0001
+        \\#00156:0100
+        \\#00111:0100
+    ;
+    for (1..65) |seed| {
+        var c1 = try parser.parse(std.testing.allocator, same_time, .{});
+        defer c1.deinit();
+        apply(&c1, .{ .s_random, .off }, seed);
+        try expectPlayable(&c1);
+
+        var c2 = try parser.parse(std.testing.allocator, active_hcn, .{});
+        defer c2.deinit();
+        apply(&c2, .{ .s_random, .off }, seed);
+        try expectPlayable(&c2);
+        // Backwards LN end must not land on an active forward HCN lane.
+        for (c2.notes, 0..) |n, idx| {
+            if (n.kind == .ln_start and n.pair >= 0 and @as(usize, @intCast(n.pair)) > idx) {
+                const end_t = c2.notes[@intCast(n.pair)].time_us;
+                for (c2.notes) |m| {
+                    if (m.time_us > n.time_us and m.time_us < end_t) try std.testing.expect(m.lane != n.lane);
+                }
+            }
+        }
+
+        var c3 = try parser.parse(std.testing.allocator, scr_all, .{});
+        defer c3.deinit();
+        apply(&c3, .{ .all_scratch, .off }, seed);
+        try expectPlayable(&c3);
+        for (c3.notes) |n| if (n.kind == .normal) try std.testing.expect(c3.mode.scratchOf(n.lane) < 0);
+    }
 }

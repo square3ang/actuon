@@ -242,11 +242,6 @@ fn new_token() -> Result<String, ApiError> {
 /// The body comes whole, read up to its route's limit.
 type Req = Request<Bytes>;
 
-fn has_bearer<B>(req: &Request<B>) -> bool {
-    header_of(req, "Authorization")
-        .is_some_and(|v| v.strip_prefix("Bearer ").is_some_and(|t| !t.is_empty()))
-}
-
 fn body_limit(method: &Method, path: &str, authed: bool) -> usize {
     if authed
         && method == Method::POST
@@ -270,12 +265,23 @@ fn body_slot(ctx: &Ctx, limit: usize) -> Result<OwnedSemaphorePermit, ApiError> 
         .map_err(|_| ApiError::new(503, "server is busy"))
 }
 
+async fn resolve_body_limit<B>(req: &Request<B>, pool: &Arc<Pool>) -> Result<usize, ApiError> {
+    let limit = body_limit(req.method(), req.uri().path(), true);
+    if limit > MAX_JSON {
+        let header = header_of(req, "Authorization");
+        pool.run(move |db| auth_header(header.as_deref(), db))
+            .await??;
+    }
+    Ok(limit)
+}
+
 /// The permit must live as long as the body.
 async fn read_body(
     req: Request<Incoming>,
     ctx: &Ctx,
+    pool: &Arc<Pool>,
 ) -> Result<(Req, OwnedSemaphorePermit), ApiError> {
-    let limit = body_limit(req.method(), req.uri().path(), has_bearer(&req));
+    let limit = resolve_body_limit(&req, pool).await?;
     let permit = body_slot(ctx, limit)?;
     let (head, body) = req.into_parts();
     let body = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect())
@@ -296,16 +302,18 @@ fn url_of<B>(req: &Request<B>) -> &str {
     req.uri().path_and_query().map_or("/", |p| p.as_str())
 }
 
-fn auth<B>(req: &Request<B>, db: &Connection) -> Result<i64, ApiError> {
-    let header = header_of(req, "Authorization");
+fn auth_header(header: Option<&str>, db: &Connection) -> Result<i64, ApiError> {
     let token = header
-        .as_deref()
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(ApiError::new(401, "missing token"))?;
     db.prepare_cached("SELECT id FROM user WHERE token=?1")?
         .query_row([token_hash(token)], |r| r.get(0))
         .optional()?
         .ok_or(ApiError::new(401, "bad token"))
+}
+
+fn auth<B>(req: &Request<B>, db: &Connection) -> Result<i64, ApiError> {
+    auth_header(header_of(req, "Authorization").as_deref(), db)
 }
 
 /// Only nginx reaches this port and it sets X-Real-IP (docs/ir.md). An IPv6 client owns a whole /64,
@@ -396,21 +404,8 @@ async fn register(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
         ));
     }
     let (ip64, ip48) = (client_of(&req, 4), client_of(&req, 3));
-    pool.run(move |db| {
-        throttle(
-            db,
-            &format!("register:{ip64}"),
-            REGISTER_WINDOW_SECS,
-            REGISTER_ATTEMPTS,
-        )?;
-        throttle(
-            db,
-            &format!("register48:{ip48}"),
-            REGISTER_WINDOW_SECS,
-            REGISTER_ATTEMPTS * 4,
-        )
-    })
-    .await??;
+    pool.run(move |db| register_throttle(db, &ip64, &ip48))
+        .await??;
     let password = c.password;
     let pass = blocking(move || {
         let _slot = Slot::take(&ctx.hashes, MAX_HASHES)?;
@@ -487,6 +482,23 @@ fn throttle(db: &Connection, key: &str, window_secs: u64, limit: u32) -> Result<
         return Err(ApiError::new(429, "too many attempts"));
     }
     Ok(())
+}
+
+fn register_throttle(db: &Connection, ip64: &str, ip48: &str) -> Result<(), ApiError> {
+    if ip48 != ip64 {
+        throttle(
+            db,
+            &format!("register48:{ip48}"),
+            REGISTER_WINDOW_SECS,
+            REGISTER_ATTEMPTS * 4,
+        )?;
+    }
+    throttle(
+        db,
+        &format!("register:{ip64}"),
+        REGISTER_WINDOW_SECS,
+        REGISTER_ATTEMPTS,
+    )
 }
 
 fn login_throttle(db: &Connection, ip64: &str, ip48: &str, name: &str) -> Result<(), ApiError> {
@@ -1045,7 +1057,7 @@ async fn handle(mut req: Request<Incoming>, peer: IpAddr, ctx: Arc<Ctx>, pool: A
         return open_play(req, ctx, pool).await;
     }
     req.extensions_mut().insert(peer);
-    let result = match read_body(req, &ctx).await {
+    let result = match read_body(req, &ctx, &pool).await {
         Ok((req, _permit)) => dispatch(req, ctx, pool).await,
         Err(e) => Err(e),
     };
@@ -1638,6 +1650,76 @@ mod tests {
             .query_row("SELECT date FROM claim WHERE user=1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stored, 0);
+    }
+
+    #[test]
+    fn register_throttle_bounds_ipv6_48() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let ip48 = client_key(Some("2001:db8:abcd:0::1"), None, 3);
+        for i in 0..(REGISTER_ATTEMPTS * 4) {
+            let ip64 = client_key(Some(&format!("2001:db8:abcd:{i:x}::1")), None, 4);
+            assert!(register_throttle(&db, &ip64, &ip48).is_ok());
+        }
+        let rows_at_cap: i64 = db
+            .query_row("SELECT COUNT(*) FROM attempt", [], |r| r.get(0))
+            .unwrap();
+        for i in 0..20 {
+            let ip64 = client_key(Some(&format!("2001:db8:abcd:{:x}::1", 0x1000 + i)), None, 4);
+            assert_eq!(register_throttle(&db, &ip64, &ip48).unwrap_err().0, 429);
+        }
+        let rows_after: i64 = db
+            .query_row("SELECT COUNT(*) FROM attempt", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rows_after, rows_at_cap,
+            "throttled /48 must not insert new /64 register rows"
+        );
+    }
+
+    #[test]
+    fn fake_bearer_rejected_before_upload_slot() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO user(id,name,pass,token) VALUES(1,'p','',?1)",
+            [token_hash("real-token")],
+        )
+        .unwrap();
+        let pool = Arc::new(Pool {
+            free: Arc::new(Semaphore::new(1)),
+            conns: Mutex::new(vec![db]),
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let valid = format!("/scores/{}", "a".repeat(64));
+
+        rt.block_on(async {
+            let fake = Request::builder()
+                .method(Method::POST)
+                .uri(&valid)
+                .header("Authorization", "Bearer fake")
+                .body(Bytes::new())
+                .unwrap();
+            assert_eq!(resolve_body_limit(&fake, &pool).await.unwrap_err().0, 401);
+
+            let missing = Request::builder()
+                .method(Method::POST)
+                .uri(&valid)
+                .body(Bytes::new())
+                .unwrap();
+            assert_eq!(resolve_body_limit(&missing, &pool).await.unwrap_err().0, 401);
+
+            let real = Request::builder()
+                .method(Method::POST)
+                .uri(&valid)
+                .header("Authorization", "Bearer real-token")
+                .body(Bytes::new())
+                .unwrap();
+            assert_eq!(
+                resolve_body_limit(&real, &pool).await.unwrap(),
+                MAX_CHART + MAX_REPLAY
+            );
+        });
     }
 
     #[test]

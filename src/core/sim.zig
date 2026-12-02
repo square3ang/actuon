@@ -469,10 +469,20 @@ pub const Sim = struct {
             }
         } else {
             var n_idx: i32 = if (list.len > 0) @intCast(list[0]) else -1;
-            for (list) |li| {
+            var lo: usize = 0;
+            var hi: usize = list.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (s.notes[list[mid]].time_us < pt) lo = mid + 1 else hi = mid;
+            }
+            while (lo > 0) {
+                lo -= 1;
+                const li = list[lo];
                 const n = s.notes[li];
-                if (n.time_us >= pt) break;
-                if (!(n.kind == .ln_start and s.state[li] != 0) and n.kind != .ln_end) n_idx = @intCast(li);
+                if (!(n.kind == .ln_start and s.state[li] != 0) and n.kind != .ln_end) {
+                    n_idx = @intCast(li);
+                    break;
+                }
             }
             if (n_idx >= 0 and ls.passing < 0 and s.notes[@intCast(n_idx)].kind != .mine) s.sound(n_idx);
         }
@@ -1096,4 +1106,67 @@ test "a backwards same-bar HCN does not leave passing active forever" {
     s.advance(head + 5_000_000);
     try testing.expectEqual(@as(i32, -1), s.lanes[0].passing);
     try testing.expectEqual(after_head, s.gauge().value);
+}
+
+test "empty-press keysound picks the latest eligible note before press time" {
+    const src =
+        \\#BPM 120
+        \\#LNMODE 2
+        \\#WAV01 a.wav
+        \\#WAV02 b.wav
+        \\#WAV03 c.wav
+        \\#00111:01
+        \\#00351:02
+        \\#00551:02
+        \\#00711:03
+    ;
+    var c = try chartFrom(src);
+    defer c.deinit();
+    const s = try Sim.create(testing.allocator, &c, .{});
+    defer s.destroy();
+    const lastSound = struct {
+        fn get(sim: *Sim) i32 {
+            var buf: [16]Out = undefined;
+            const n = sim.drain(&buf);
+            var got: i32 = -1;
+            for (buf[0..n]) |o| if (o.kind == .sound) {
+                got = o.note;
+            };
+            return got;
+        }
+    }.get;
+
+    // Before first note: falls back to list[0].
+    s.input(.{ .time_us = 500_000, .lane = 0, .down = true });
+    s.input(.{ .time_us = 500_100, .lane = 0, .down = false });
+    try testing.expectEqual(@as(i32, 0), lastSound(s));
+
+    // Hit note 0, then empty-press between note 0 and ln_start.
+    s.input(.{ .time_us = c.notes[0].time_us, .lane = 0, .down = true });
+    s.input(.{ .time_us = c.notes[0].time_us + 100, .lane = 0, .down = false });
+    _ = lastSound(s);
+    s.input(.{ .time_us = 4_000_000, .lane = 0, .down = true });
+    s.input(.{ .time_us = 4_000_100, .lane = 0, .down = false });
+    try testing.expectEqual(@as(i32, 0), lastSound(s));
+
+    // Judge ln_start and release early; empty-press after judged ln_start skips it.
+    s.input(.{ .time_us = c.notes[1].time_us, .lane = 0, .down = true });
+    s.input(.{ .time_us = c.notes[1].time_us + 100_000, .lane = 0, .down = false });
+    _ = lastSound(s);
+    s.input(.{ .time_us = 8_000_000, .lane = 0, .down = true });
+    s.input(.{ .time_us = 8_000_100, .lane = 0, .down = false });
+    try testing.expectEqual(@as(i32, 0), lastSound(s));
+
+    // Empty-press after ln_end skips both ln_end and judged ln_start.
+    s.input(.{ .time_us = 12_000_000, .lane = 0, .down = true });
+    s.input(.{ .time_us = 12_000_100, .lane = 0, .down = false });
+    try testing.expectEqual(@as(i32, 0), lastSound(s));
+
+    // Hit note 3, then empty-press after it selects note 3.
+    s.input(.{ .time_us = c.notes[3].time_us, .lane = 0, .down = true });
+    s.input(.{ .time_us = c.notes[3].time_us + 100, .lane = 0, .down = false });
+    _ = lastSound(s);
+    s.input(.{ .time_us = 16_000_000, .lane = 0, .down = true });
+    s.input(.{ .time_us = 16_000_100, .lane = 0, .down = false });
+    try testing.expectEqual(@as(i32, 3), lastSound(s));
 }
