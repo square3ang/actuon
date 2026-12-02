@@ -385,6 +385,7 @@ static bool rb_make_chain(int w, int h) {
     while (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) {
         SDL_Delay(10);
         SDL_PumpEvents();
+        if (SDL_HasEvent(SDL_EVENT_QUIT)) return false;
         vkGetPhysicalDeviceSurfaceCapabilitiesKHR(rb_phys, rb_surface, &caps);
     }
     VkExtent2D extent = caps.currentExtent;
@@ -423,7 +424,11 @@ static bool rb_make_chain(int w, int h) {
     }
     rb_extent = extent;
     uint32_t img_count = RB_MAX_IMAGES;
-    if (vkGetSwapchainImagesKHR(rb_dev, rb_chain, &img_count, rb_images) < 0) return false;
+    if (vkGetSwapchainImagesKHR(rb_dev, rb_chain, &img_count, rb_images) != VK_SUCCESS) {
+        vkDestroySwapchainKHR(rb_dev, rb_chain, NULL);
+        rb_chain = VK_NULL_HANDLE;
+        return false;
+    }
     rb_image_count = img_count;
     VkSemaphoreCreateInfo sem = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     for (uint32_t i = 0; i < rb_image_count; i++) {
@@ -506,7 +511,10 @@ sg_swapchain rb_swapchain(int w, int h) {
     rb_marker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
     for (;;) {
         if (rb_stale || !rb_chain || (uint32_t)w != rb_extent.width || (uint32_t)h != rb_extent.height) {
-            if (!rb_make_chain(w, h)) SDL_Delay(10);
+            if (!rb_make_chain(w, h)) {
+                if (SDL_HasEvent(SDL_EVENT_QUIT)) return (sg_swapchain){0};
+                SDL_Delay(10);
+            }
             // A surface can refuse the window's size: keep what it gave instead of rebuilding every frame.
             w = (int)rb_extent.width;
             h = (int)rb_extent.height;

@@ -190,12 +190,25 @@ fn thread(ud: ?*anyopaque) callconv(.c) c_int {
 pub fn start(gpa: std.mem.Allocator, io: std.Io, url: []const u8, own_url: []const u8, root: []const u8, id: []const u8) ?*Job {
     for (id) |ch| if (!std.ascii.isAlphanumeric(ch)) return null;
     if (id.len == 0) return null;
-    const j = gpa.create(Job) catch return null;
-    j.* = .{ .gpa = gpa, .io = io, .url = gpa.dupe(u8, url) catch return null, .own_url = gpa.dupe(u8, own_url) catch return null, .root = gpa.dupe(u8, root) catch return null, .id = gpa.dupe(u8, id) catch return null };
+    const j = newJob(gpa, io, url, own_url, root, id) catch return null;
     j.thread = c.SDL_CreateThread(thread, "download", j) orelse {
         j.destroy();
         return null;
     };
+    return j;
+}
+
+fn newJob(gpa: std.mem.Allocator, io: std.Io, url: []const u8, own_url: []const u8, root: []const u8, id: []const u8) !*Job {
+    const j = try gpa.create(Job);
+    errdefer gpa.destroy(j);
+    const copy_url = try gpa.dupe(u8, url);
+    errdefer gpa.free(copy_url);
+    const copy_own_url = try gpa.dupe(u8, own_url);
+    errdefer gpa.free(copy_own_url);
+    const copy_root = try gpa.dupe(u8, root);
+    errdefer gpa.free(copy_root);
+    const copy_id = try gpa.dupe(u8, id);
+    j.* = .{ .gpa = gpa, .io = io, .url = copy_url, .own_url = copy_own_url, .root = copy_root, .id = copy_id };
     return j;
 }
 

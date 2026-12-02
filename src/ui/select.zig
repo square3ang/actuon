@@ -681,6 +681,7 @@ fn startImageJob(a: *App, sg: db_mod.Song, name: []const u8, image: u64, max_w: 
 fn shrink(px: []u8, w: c_int, h: c_int, max_w: c_int) [2]c_int {
     if (w <= max_w) return .{ w, h };
     const step: usize = @intCast(@divTrunc(w + max_w - 1, max_w));
+    if (@as(usize, @intCast(h)) < step) return .{ w, h };
     const uw: usize = @intCast(w);
     const nw = uw / step;
     const nh = @as(usize, @intCast(h)) / step;
@@ -2255,6 +2256,8 @@ test "shrinking keeps a whole number of steps and averages each block" {
     // Block 0 is pixels 0, 1, 4 and 5; block 1 is 2, 3, 6 and 7.
     try std.testing.expectEqualSlices(u8, &.{ 10, 11, 12, 13, 18, 19, 20, 21 }, px[0..8]);
     try std.testing.expectEqual([2]c_int{ 4, 2 }, shrink(&px, 4, 2, 4));
+    var thin: [10 * 1 * 4]u8 = @splat(0);
+    try std.testing.expectEqual([2]c_int{ 10, 1 }, shrink(&thin, 10, 1, 4));
 }
 
 fn expectRows(a: *App, want: []const []const u8) !void {

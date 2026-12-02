@@ -129,6 +129,7 @@ void actuon_input_wait(unsigned long long ns) {
 
 int actuon_rawinput_start(void) {
     static volatile LONG ready = 0;
+    if (ready != 0) return ready == 1;
     build_code_vk();
     HANDLE t = CreateThread(NULL, 0, thread_main, (LPVOID)&ready, 0, NULL);
     if (t == NULL) return 0;

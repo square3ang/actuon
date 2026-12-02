@@ -11,22 +11,18 @@ KEY_START_MS, KEY_GAP_MS, SETTLE_MS = 2000, 300, 2000
 EXACT, MOVING = 0.002, 0.06
 
 
-def keys(*names):
-    return list(names)
-
-
 def tab(i, *more):
     return ["F10"] + ["Down"] * i + list(more)
 
 
 SCREENS = {
-    "select_root": (keys(), [], EXACT),
-    "select_library": (keys("Return"), [], EXACT),
-    "select_songs": (keys("Return", "Return", "Down"), [], EXACT),
-    "select_options": (keys("F4", "F5"), [], EXACT),
-    "select_search": (keys("F6"), [], EXACT),
-    "select_courses": (keys("Up", "Return"), [], EXACT),
-    "select_ir": (keys("F9"), [], EXACT),
+    "select_root": ([], [], EXACT),
+    "select_library": (["Return"], [], EXACT),
+    "select_songs": (["Return", "Return", "Down"], [], EXACT),
+    "select_options": (["F4", "F5"], [], EXACT),
+    "select_search": (["F6"], [], EXACT),
+    "select_courses": (["Up", "Return"], [], EXACT),
+    "select_ir": (["F9"], [], EXACT),
     "settings_tabs": (tab(0), [], EXACT),
     "settings_library": (tab(0, "Return"), [], EXACT),
     "settings_tables": (tab(1, "Return"), [], EXACT),
@@ -41,10 +37,10 @@ SCREENS = {
     "settings_online": (tab(9, "Return"), [], EXACT),
     "settings_controls": (tab(10, "Return"), [], EXACT),
     "settings_capture": (tab(10, "Return", "Down", "Return"), [], EXACT),
-    "play": (keys(), [chart, "--auto"], MOVING),
-    "play_double": (keys(), [os.path.join(root, "tests/charts/double.bme"), "--auto"], MOVING),
-    "result": (keys(), [chart, "--auto"], EXACT),
-    "versus_lounge": (keys("Return", "Return", "Down", "V"), [], EXACT),
+    "play": ([], [chart, "--auto"], MOVING),
+    "play_double": ([], [os.path.join(root, "tests/charts/double.bme"), "--auto"], MOVING),
+    "result": ([], [chart, "--auto"], EXACT),
+    "versus_lounge": (["Return", "Return", "Down", "V"], [], EXACT),
 }
 # The versus screen needs a sign-in, not a server: this IR answers nobody.
 SIGNED_IN = {"ir_url": "http://127.0.0.1:1", "ir_token": "t"}

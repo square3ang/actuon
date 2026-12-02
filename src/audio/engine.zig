@@ -174,6 +174,11 @@ pub const Engine = struct {
         e.feed_frames = out.period;
         e.feed_quit.store(false, .release);
         e.feed_thread = c.SDL_CreateThread(alsaThread, "audio-write", e);
+        if (e.feed_thread == null) {
+            e.alsa_out.?.close();
+            e.alsa_out = null;
+            return false;
+        }
         return true;
     }
 

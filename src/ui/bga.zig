@@ -102,6 +102,8 @@ pub const Video = struct {
         errdefer c.SDL_DestroyMutex(lock);
         const tex = g.createTexture(w, h) orelse return error.Open;
         errdefer g.destroyTexture(tex);
+        const tb = c.av_q2d(st.*.time_base);
+        if (!std.math.isFinite(tb) or tb <= 0) return error.Open;
         const v = try gpa.create(Video);
         v.* = .{
             .fmt = fmt.?,
@@ -109,8 +111,8 @@ pub const Video = struct {
             .sws = sws,
             .filters = filters,
             .stream = si,
-            .tb = c.av_q2d(st.*.time_base),
-            .start_us = if (st.*.start_time == c.AV_NOPTS_VALUE) 0 else frameUs(st.*.start_time, c.av_q2d(st.*.time_base)),
+            .tb = tb,
+            .start_us = if (st.*.start_time == c.AV_NOPTS_VALUE) 0 else frameUs(st.*.start_time, tb),
             .w = w,
             .h = h,
             .pix_fmt = dec.?.pix_fmt,

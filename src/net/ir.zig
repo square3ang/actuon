@@ -383,20 +383,26 @@ fn rankingThread(ud: ?*anyopaque) callconv(.c) c_int {
 }
 
 /// Keeps where it came from, to fetch more pages as the player scrolls.
-fn newBoard(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, sha: []const u8) ?*Board {
-    const board = gpa.create(Board) catch return null;
+fn newBoard(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, sha: []const u8) !*Board {
+    const board = try gpa.create(Board);
+    errdefer gpa.destroy(board);
+    const own_base = try gpa.dupe(u8, base);
+    errdefer gpa.free(own_base);
+    const own_token = try gpa.dupe(u8, token);
+    errdefer gpa.free(own_token);
+    const own_sha = try gpa.dupe(u8, sha);
     board.* = .{ .gpa = gpa, .source = .{
         .io = io,
-        .base = gpa.dupe(u8, base) catch return null,
-        .token = gpa.dupe(u8, token) catch return null,
-        .sha = gpa.dupe(u8, sha) catch return null,
+        .base = own_base,
+        .token = own_token,
+        .sha = own_sha,
     } };
     return board;
 }
 
 /// The caller owns one reference, as with startUpload.
 pub fn startRanking(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, sha: []const u8) ?*Board {
-    const board = newBoard(gpa, io, base, token, sha) orelse return null;
+    const board = newBoard(gpa, io, base, token, sha) catch return null;
     if (!runDetached(rankingThread, "ir-ranking", board)) {
         board.state.store(Board.failed, .release);
         board.release();
@@ -406,7 +412,7 @@ pub fn startRanking(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token:
 
 /// The caller owns one reference to the answer and gives it back with release.
 pub fn startUpload(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, sha: []const u8, chart_path: []const u8, replay: []const u8, room: []const u8) ?*Board {
-    const board = newBoard(gpa, io, base, token, sha) orelse return null;
+    const board = newBoard(gpa, io, base, token, sha) catch return null;
     const u = gpa.create(Upload) catch {
         board.state.store(Board.failed, .release);
         board.release();
@@ -515,15 +521,20 @@ fn run(q: *Query) !void {
     for (list.array.items, 1..) |row, i| try q.lines.append(q.gpa, try formatRow(q.gpa, row, i));
 }
 
+fn newQuery(gpa: std.mem.Allocator, io: std.Io, url: []const u8, token: []const u8, body: ?[]const u8) !*Query {
+    const q = try gpa.create(Query);
+    errdefer gpa.destroy(q);
+    const own_url = try gpa.dupe(u8, url);
+    errdefer gpa.free(own_url);
+    const own_token = try gpa.dupe(u8, token);
+    errdefer gpa.free(own_token);
+    const own_body = if (body) |b| try gpa.dupe(u8, b) else null;
+    q.* = .{ .gpa = gpa, .io = io, .url = own_url, .token = own_token, .body = own_body };
+    return q;
+}
+
 pub fn startQuery(gpa: std.mem.Allocator, io: std.Io, url: []const u8, token: []const u8, body: ?[]const u8) ?*Query {
-    const q = gpa.create(Query) catch return null;
-    q.* = .{
-        .gpa = gpa,
-        .io = io,
-        .url = gpa.dupe(u8, url) catch return null,
-        .token = gpa.dupe(u8, token) catch return null,
-        .body = if (body) |b| gpa.dupe(u8, b) catch return null else null,
-    };
+    const q = newQuery(gpa, io, url, token, body) catch return null;
     if (!runDetached(queryThread, "ir-query", q)) {
         q.failed = true;
         q.done.store(true, .release);
@@ -756,16 +767,18 @@ fn syncThread(ud: ?*anyopaque) callconv(.c) c_int {
     return 0;
 }
 
+fn newSync(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, upload: bool, send_failed: bool) !*Sync {
+    const s = try gpa.create(Sync);
+    errdefer gpa.destroy(s);
+    const own_base = try gpa.dupe(u8, base);
+    errdefer gpa.free(own_base);
+    const own_token = try gpa.dupe(u8, token);
+    s.* = .{ .gpa = gpa, .io = io, .base = own_base, .token = own_token, .upload = upload, .send_failed = send_failed };
+    return s;
+}
+
 pub fn startSync(gpa: std.mem.Allocator, io: std.Io, base: []const u8, token: []const u8, upload: bool, send_failed: bool) ?*Sync {
-    const s = gpa.create(Sync) catch return null;
-    s.* = .{
-        .gpa = gpa,
-        .io = io,
-        .base = gpa.dupe(u8, base) catch return null,
-        .token = gpa.dupe(u8, token) catch return null,
-        .upload = upload,
-        .send_failed = send_failed,
-    };
+    const s = newSync(gpa, io, base, token, upload, send_failed) catch return null;
     s.thread = c.SDL_CreateThread(syncThread, "ir-sync", s);
     if (s.thread == null) {
         s.err = error.NoThread;
@@ -851,16 +864,20 @@ fn runAccount(s: *Account, a: std.mem.Allocator) !void {
     if (r.token) |t| s.token = try s.gpa.dupe(u8, t);
 }
 
+fn newAccount(gpa: std.mem.Allocator, io: std.Io, base: []const u8, name: []const u8, secret: []const u8, action: AccountAction) !*Account {
+    const s = try gpa.create(Account);
+    errdefer gpa.destroy(s);
+    const own_base = try gpa.dupe(u8, base);
+    errdefer gpa.free(own_base);
+    const own_name = try gpa.dupe(u8, name);
+    errdefer gpa.free(own_name);
+    const own_secret = try gpa.dupe(u8, secret);
+    s.* = .{ .gpa = gpa, .io = io, .base = own_base, .name = own_name, .secret = own_secret, .action = action };
+    return s;
+}
+
 pub fn startAccount(gpa: std.mem.Allocator, io: std.Io, base: []const u8, name: []const u8, secret: []const u8, action: AccountAction) ?*Account {
-    const s = gpa.create(Account) catch return null;
-    s.* = .{
-        .gpa = gpa,
-        .io = io,
-        .base = gpa.dupe(u8, base) catch return null,
-        .name = gpa.dupe(u8, name) catch return null,
-        .secret = gpa.dupe(u8, secret) catch return null,
-        .action = action,
-    };
+    const s = newAccount(gpa, io, base, name, secret, action) catch return null;
     s.thread = c.SDL_CreateThread(accountThread, "ir-account", s);
     if (s.thread == null) {
         s.err = error.NoThread;

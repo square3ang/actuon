@@ -402,8 +402,8 @@ const Loader = struct {
     fn build(l: *Loader, root: J) !void {
         const a = l.a;
         const r = root.object;
-        l.skin.w = @floatFromInt(int(r.get("w"), 1280));
-        l.skin.h = @floatFromInt(int(r.get("h"), 720));
+        l.skin.w = @floatFromInt(@max(int(r.get("w"), 1280), 1));
+        l.skin.h = @floatFromInt(@max(int(r.get("h"), 720), 1));
         l.skin.loadend_ms = int(r.get("loadend"), 0);
         l.skin.scene_ms = int(r.get("scene"), 3000);
         l.skin.input_ms = int(r.get("input"), 0);
@@ -760,6 +760,16 @@ test "hostile numbers in a JSON skin are bounded" {
     var skin2: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
     defer skin2.arena.deinit();
     _ = try fromJson(&skin2, std.testing.io, nested, nested, ".", &noneEnabled, .{});
+}
+
+test "a skin canvas is at least one pixel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const root = try std.json.parseFromSliceLeaky(J, arena.allocator(), "{\"w\":0,\"h\":-5}", .{});
+    var skin: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer skin.arena.deinit();
+    _ = try fromJson(&skin, std.testing.io, root, root, ".", &noneEnabled, .{});
+    try std.testing.expect(skin.w >= 1 and skin.h >= 1);
 }
 
 test "a destination's mouseRect is read, and one without has none" {

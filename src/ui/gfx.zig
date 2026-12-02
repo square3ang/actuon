@@ -795,17 +795,9 @@ pub const Gfx = struct {
         c.sg_write_buffer_transient(&d);
     }
 
-    fn record(g: *Gfx, hold_present: bool) void {
+    fn record(g: *Gfx, hold_present: bool) bool {
         defer g.batch.reset();
         const ready = g.batch.cmds.items.len > 0;
-        if (ready) {
-            const verts = std.mem.sliceAsBytes(g.batch.verts.items);
-            const idx = std.mem.sliceAsBytes(g.batch.idx.items);
-            growBuffer(&g.vbuf, &g.vbuf_size, verts.len, false);
-            growBuffer(&g.ibuf, &g.ibuf_size, idx.len, true);
-            writeBuffer(g.vbuf, verts);
-            writeBuffer(g.ibuf, idx);
-        }
         var w: c_int = 0;
         var h: c_int = 0;
         _ = c.SDL_GetWindowSizeInPixels(g.win, &w, &h);
@@ -815,6 +807,15 @@ pub const Gfx = struct {
         pass.action.colors[0].load_action = c.SG_LOADACTION_CLEAR;
         pass.action.colors[0].clear_value = .{ .r = @as(f32, bg.r) / 255, .g = @as(f32, bg.g) / 255, .b = @as(f32, bg.b) / 255, .a = 1 };
         pass.swapchain = c.rb_swapchain(w, h);
+        if (pass.swapchain.width == 0 or pass.swapchain.height == 0) return false;
+        if (ready) {
+            const verts = std.mem.sliceAsBytes(g.batch.verts.items);
+            const idx = std.mem.sliceAsBytes(g.batch.idx.items);
+            growBuffer(&g.vbuf, &g.vbuf_size, verts.len, false);
+            growBuffer(&g.ibuf, &g.ibuf_size, idx.len, true);
+            writeBuffer(g.vbuf, verts);
+            writeBuffer(g.ibuf, idx);
+        }
         c.sg_begin_pass(&pass);
         if (ready) {
             const size = [4]f32{ g.w, g.h, 0, 0 };
@@ -843,6 +844,7 @@ pub const Gfx = struct {
         if (hold_present) c.rb_hold_present();
         c.sg_end_pass();
         c.sg_commit();
+        return true;
     }
 
     pub fn rect(g: *Gfx, x: f32, y: f32, w: f32, h: f32, col: Color) void {
@@ -1138,15 +1140,14 @@ pub const Gfx = struct {
 
     pub fn present(g: *Gfx) void {
         defer g.reapTextures();
-        g.record(false);
-        c.rb_present();
+        if (g.record(false)) c.rb_present();
     }
 
     /// Replaces `present`; false when nothing will be saved. The file is written on a thread, so the frame does not hitch; `shotResult` collects it.
     pub fn saveShot(g: *Gfx, path: []const u8) bool {
         _ = g.shotResult(true);
         defer g.reapTextures();
-        g.record(true);
+        if (!g.record(true)) return false;
         var w: c_int = 0;
         var h: c_int = 0;
         c.rb_frame_size(&w, &h);
