@@ -13,13 +13,19 @@ function visit({ path = "/", search = "", languages = ["en"], stored = null, blo
     getItem(k) { if (blocked) throw new Error("blocked"); return store[k]; },
     setItem(k, v) { if (blocked) throw new Error("blocked"); store[k] = v; },
   };
+  let click = null;
   vm.runInNewContext(script, {
     localStorage,
     navigator: { languages },
-    document: { addEventListener() {} },
+    URLSearchParams,
+    document: { addEventListener(_, fn) { click = fn; } },
     location: { pathname: path, search, replace(to) { went = to; } },
   });
-  return { went, stored: store.lang };
+  return {
+    went,
+    get stored() { return store.lang; },
+    click(hreflang) { click({ target: { closest: () => ({ hreflang }) } }); },
+  };
 }
 
 assert.equal(visit({ languages: ["ko-KR", "en"] }).went, "/ko/");
@@ -31,11 +37,17 @@ assert.equal(visit({ languages: ["fr"] }).went, null);
 assert.equal(visit({ languages: ["ko"], stored: "en" }).went, null);
 assert.equal(visit({ languages: ["en"], stored: "ja" }).went, "/ja/");
 assert.equal(visit({ path: "/ko/", languages: ["ja"] }).went, null);
+assert.equal(visit({ path: "/index.html", languages: ["ko"] }).went, "/ko/");
 const english = visit({ search: "?lang=en", languages: ["ko"] });
 assert.equal(english.went, null);
 assert.equal(english.stored, "en");
 assert.equal(visit({ search: "?lang=en", languages: ["ko"], blocked: true }).went, null);
+assert.equal(visit({ search: "?lang=en&utm=1", languages: ["ko"] }).stored, "en");
 assert.equal(visit({ languages: ["ko"], blocked: true }).went, "/ko/");
+const picked = visit({ path: "/ko/", languages: ["ko"] });
+picked.click("zh");
+assert.equal(picked.stored, "zh");
+assert.equal(visit({ stored: "zh", languages: ["en"] }).went, "/zh/");
 
 for (const [page, lang] of [["index.html", "en"], ["ko/index.html", "ko"], ["ja/index.html", "ja"], ["zh/index.html", "zh-Hans"]]) {
   const html = readFileSync(new URL(page, root), "utf8");

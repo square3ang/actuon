@@ -64,6 +64,9 @@ modules:
       - /run/build/actuon/zig/zig build -Doptimize=ReleaseSafe --prefix /app --global-cache-dir /run/build/actuon/.zig-global
       - install -Dm644 packaging/linux/io.github.square3ang.actuon.desktop /app/share/applications/io.github.square3ang.actuon.desktop
       - install -Dm644 packaging/linux/io.github.square3ang.actuon.svg /app/share/icons/hicolor/scalable/apps/io.github.square3ang.actuon.svg
+      - install -Dm644 LICENSE /app/share/licenses/io.github.square3ang.actuon/LICENSE
+      - install -Dm644 assets/fonts/LICENSE-SUITE.txt /app/share/licenses/io.github.square3ang.actuon/LICENSE-SUITE.txt
+      - install -Dm644 docs/licenses.md /app/share/licenses/io.github.square3ang.actuon/licenses.md
     sources:
       - type: dir
         path: ../..

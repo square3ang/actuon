@@ -23,9 +23,9 @@
     if (link) save(link.hreflang);
   });
 
-  if (location.pathname !== "/") return;
+  if (location.pathname !== "/" && location.pathname !== "/index.html") return;
   // The English link carries this, so it still works where storage is blocked.
-  if (location.search === "?lang=en") return save("en");
+  if (new URLSearchParams(location.search).get("lang") === "en") return save("en");
   var lang = saved() || preferred(navigator.languages || [navigator.language || ""]);
   if (pages.indexOf(lang) >= 0) location.replace("/" + lang + "/");
 })();

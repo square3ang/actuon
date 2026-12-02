@@ -27,7 +27,7 @@ The next-generation BMS player.
   <img src="site/screens/result.webp" width="49%" alt="The result screen after autoplay: rank AAA and a MAX lamp">
 </p>
 
-<sub>Screens show demo charts. Photographs, cropped: <a href="https://commons.wikimedia.org/wiki/File:Pumori,_Nepal,_Asia.jpg">Vyacheslav Argenberg</a> (CC BY 4.0), <a href="https://commons.wikimedia.org/wiki/File:Lake_Kinney_mit_Mount_Whitehorn.jpg">Florian Fuchs</a> (CC BY 3.0), via Wikimedia Commons. Retake them with <code>tools/site_shots.py</code>.</sub>
+<sub>Screens show demo charts. Photographs, cropped: <a href="https://commons.wikimedia.org/wiki/File:Pumori,_Nepal,_Asia.jpg">Vyacheslav Argenberg</a> (CC BY 4.0), <a href="https://commons.wikimedia.org/wiki/File:Olkhon_Island,_Capes,_cliffs_at_sunset,_Lake_Baikal,_Russia.jpg">Vyacheslav Argenberg</a> (CC BY 4.0), <a href="https://commons.wikimedia.org/wiki/File:Herbert_Lake_beim_Icefields_Parkway.jpg">Florian Fuchs</a> (CC BY 3.0), <a href="https://commons.wikimedia.org/wiki/File:Lake_Kinney_mit_Mount_Whitehorn.jpg">Florian Fuchs</a> (CC BY 3.0), <a href="https://commons.wikimedia.org/wiki/File:Winter_in_Tatry_Mountains_-_Poland.jpg">Radek Kucharski</a> (CC BY 4.0), <a href="https://commons.wikimedia.org/wiki/File:Utah_Dunes_Landscape_-_West_Desert_District.jpg">Bureau of Land Management</a> (public domain), via Wikimedia Commons. Retake them with <code>tools/site_shots.py</code>.</sub>
 
 ## Features
 

@@ -29,6 +29,7 @@ pub fn main(init: std.process.Init) !void {
         return error.Usage;
     }
     const secret = try cwd.readFileAlloc(io, args[2], a, .limited(Ed25519.SecretKey.encoded_length + 1));
+    defer std.crypto.secureZero(u8, secret);
     if (secret.len != Ed25519.SecretKey.encoded_length) return error.BadSecretKey;
     const pair = try Ed25519.KeyPair.fromSecretKey(try .fromBytes(secret[0..Ed25519.SecretKey.encoded_length].*));
     try release_sig.checkTag(args[3]);
@@ -41,7 +42,12 @@ pub fn main(init: std.process.Init) !void {
         a.free(bytes);
         const name = try std.fmt.allocPrint(a, "{s}/{s}", .{ args[3], std.fs.path.basename(path) });
         const sig = try pair.sign(try release_sig.message(a, name, sum), null);
-        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.sig", .{path}), .data = &sig.toBytes() });
+        const sig_path = try std.fmt.allocPrint(a, "{s}.sig", .{path});
+        const tmp_path = try std.fmt.allocPrint(a, "{s}.sig.tmp", .{path});
+        // A crash mid-write must not leave a half signature behind; the tmp name is never signed or uploaded.
+        errdefer cwd.deleteFile(io, tmp_path) catch {};
+        try cwd.writeFile(io, .{ .sub_path = tmp_path, .data = &sig.toBytes() });
+        try cwd.rename(tmp_path, cwd, sig_path, io);
         std.debug.print("signed {s}\n", .{name});
     }
 }
