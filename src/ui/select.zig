@@ -322,6 +322,26 @@ test "a pad can leave the practice screen, and a section is refused on another c
     try std.testing.expect(!a.practice.open);
 }
 
+test "under beatoraja controls Esc still leaves the practice screen, and Start's release still counts" {
+    const t = @import("testing.zig");
+    const a = try t.open();
+    defer t.close(a);
+    a.sel.view = .folder;
+    a.sel.folder = "/a";
+    reload(a);
+    a.cfg.beatoraja_select = true;
+    a.scene = .select;
+    try std.testing.expect(pad(a, a.cfg.p1[2], true, false));
+    try std.testing.expect(a.practice.open);
+    // As when Start skipped the end of a practice play.
+    a.sel.start_held = true;
+    _ = pad(a, a.cfg.start_select[0], false, false);
+    try std.testing.expect(!a.sel.start_held);
+    try std.testing.expect(!pad(a, c.SDL_SCANCODE_ESCAPE, true, false));
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expect(!a.practice.open);
+}
+
 test "keys mark a favorite and the favorites folder lists it" {
     const t = @import("testing.zig");
     const a = try t.open();
@@ -2068,10 +2088,6 @@ fn indexOf5(i: usize) usize {
 /// True when used, so not also a menu key; Start and Select track on every screen, as their release may outlive it.
 pub fn pad(a: *App, code: u16, down: bool, repeat: bool) bool {
     if (!a.cfg.beatoraja_select) return false;
-    if (a.practice.open) {
-        if (down) if (menuIndex(&a.cfg, code)) |i| if (overlayKey(i)) |sc| practice.key(a, sc);
-        return true;
-    }
     const s = &a.sel;
     const was = panelOf(s);
     const is_start = code == a.cfg.start_select[0];
@@ -2088,6 +2104,12 @@ pub fn pad(a: *App, code: u16, down: bool, repeat: bool) bool {
         return false;
     }
     const bound = at != null or is_start or is_select;
+    // Unbound keys go on to select.key, so Esc, Enter and the arrows still work here.
+    if (a.practice.open) {
+        s.pad_scroll = 0;
+        if (down) if (at) |i| if (overlayKey(i)) |sc| practice.key(a, sc);
+        return bound;
+    }
     switch (a.scene) {
         // Other keys go on to the screen, so the keyboard and its buttons work there too.
         .versus => {
