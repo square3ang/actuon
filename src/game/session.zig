@@ -165,6 +165,8 @@ fn simConfig(p: Params, autoplay: bool) core.sim.Config {
 }
 
 const preroll_us: i64 = 2_000_000;
+/// About 23 minutes of stereo at 48 kHz.
+const max_premix_bytes = 512 << 20;
 const post_us: i64 = 3_000_000;
 const practice_rest_us: i64 = 1_000_000;
 
@@ -176,6 +178,8 @@ pub const Session = struct {
     sim: *Sim,
     samples: []decode.Sample,
     schedule: []engine_mod.Sched,
+    /// Every keysound is already in the schedule's premix, so the sim's sounds are not played again.
+    premixed: bool = false,
     params: Params,
     bind: [input.code_count]?config.Binding,
     thread: ?*c.SDL_Thread = null,
@@ -294,7 +298,7 @@ pub const Session = struct {
         parsed.chart = chart;
         parsed.ready.store(true, .release);
 
-        const samples = try gpa.alloc(decode.Sample, chart.wavs.len);
+        var samples = try gpa.alloc(decode.Sample, chart.wavs.len);
         @memset(samples, .{});
         errdefer {
             for (samples) |sm| if (sm.data.len > 0) gpa.free(sm.data);
@@ -314,7 +318,8 @@ pub const Session = struct {
         if (parsed.cancel.load(.acquire)) return error.Canceled;
 
         chart.last_time_us = playEnd(&chart, samples, engine.rate, params.practice != null);
-        const sched = try buildSchedule(gpa, &chart, engine, played.assist.auto_scratch);
+        const premixed = if (params.autoplay) try premixSchedule(gpa, &chart, engine, &samples) else null;
+        const sched = premixed orelse try buildSchedule(gpa, &chart, engine, played.assist.auto_scratch, false);
         errdefer gpa.free(sched);
         const sim = try Sim.create(gpa, &chart, simConfig(played, params.autoplay));
         errdefer sim.destroy();
@@ -334,6 +339,7 @@ pub const Session = struct {
             .sim = sim,
             .samples = samples,
             .schedule = sched,
+            .premixed = premixed != null,
             .vis = vis,
             .params = played,
             .bind = config.bindings(cfg, chart.mode),
@@ -347,7 +353,7 @@ pub const Session = struct {
         return s;
     }
 
-    fn buildSchedule(gpa: std.mem.Allocator, chart: *const Chart, e: *const engine_mod.Engine, auto_scratch: bool) ![]engine_mod.Sched {
+    fn buildSchedule(gpa: std.mem.Allocator, chart: *const Chart, e: *const engine_mod.Engine, auto_scratch: bool, every_lane: bool) ![]engine_mod.Sched {
         var out: std.ArrayList(engine_mod.Sched) = try .initCapacity(gpa, chart.bg.len);
         errdefer out.deinit(gpa);
         for (chart.bg) |b| out.appendAssumeCapacity(.{
@@ -357,7 +363,7 @@ pub const Session = struct {
             .len = std.math.lossyCast(u32, e.usToFrame(b.wav_dur_us)),
         });
         // The sim sounds an auto lane's normal and LN start notes, and never a mine there.
-        for (chart.notes) |n| if (autoScratchLane(chart, auto_scratch, n.lane) and n.wav >= 0 and (n.kind == .normal or n.kind == .ln_start)) try out.append(gpa, .{
+        for (chart.notes) |n| if ((every_lane or autoScratchLane(chart, auto_scratch, n.lane)) and n.wav >= 0 and (n.kind == .normal or n.kind == .ln_start)) try out.append(gpa, .{
             .frame = e.usToFrame(n.time_us),
             .wav = n.wav,
             .start = std.math.lossyCast(u32, e.usToFrame(n.wav_start_us)),
@@ -370,6 +376,24 @@ pub const Session = struct {
             }
         }.lt);
         return out.toOwnedSlice(gpa);
+    }
+
+    /// Autoplay of a dense chart overruns the live mixer and its command queue, so every sound is rendered
+    /// up front into one extra sample, replayed in chunks that each restart its voice where the last left off.
+    /// Null when the song is too long to hold mixed, leaving autoplay to the live mixer.
+    fn premixSchedule(gpa: std.mem.Allocator, chart: *const Chart, e: *const engine_mod.Engine, samples: *[]decode.Sample) !?[]engine_mod.Sched {
+        const frames: usize = @intCast(@max(e.usToFrame(chart.last_time_us +| post_us), 1));
+        if (frames > max_premix_bytes / (2 * @sizeOf(f32))) return null;
+        const full = try buildSchedule(gpa, chart, e, false, true);
+        defer gpa.free(full);
+        const mix = try engine_mod.Engine.premix(gpa, e.rate, samples.*, full, frames, e.key_gain.load(.monotonic), e.bg_gain.load(.monotonic));
+        errdefer gpa.free(mix);
+        samples.* = try gpa.realloc(samples.*, samples.len + 1);
+        samples.*[samples.len - 1] = .{ .data = mix };
+        const chunk: usize = e.rate / 20; // a seek lands at most this late into the sound
+        const out = try gpa.alloc(engine_mod.Sched, (frames + chunk - 1) / chunk);
+        for (out, 0..) |*s, i| s.* = .{ .frame = @intCast(i * chunk), .wav = @intCast(samples.len - 1), .start = @intCast(i * chunk), .len = @intCast(chunk), .premixed = true };
+        return out;
     }
 
     /// `late_us` is how long ago a shared versus start was, so a slow loader joins where the others are.
@@ -465,7 +489,7 @@ pub const Session = struct {
 
             const n = s.sim.drain(&out);
             for (out[0..n]) |o| switch (o.kind) {
-                .sound => if (!autoScratchLane(&s.chart, s.sim.auto_scratch, o.lane)) {
+                .sound => if (!s.premixed and !autoScratchLane(&s.chart, s.sim.auto_scratch, o.lane)) {
                     const note = s.chart.notes[@intCast(o.note)];
                     const startf = std.math.lossyCast(u32, s.engine.usToFrame(note.wav_start_us));
                     const lenf = std.math.lossyCast(u32, s.engine.usToFrame(note.wav_dur_us));
@@ -697,16 +721,52 @@ test "judging waits for input a slow frame has not read yet" {
     try std.testing.expectEqual(@as(u32, 1), s.sim.score.count(.pg));
 }
 
+test "autoplay premixes every keysound at its exact frame, with live retrigger rules" {
+    const gpa = std.testing.allocator;
+    // At 120 BPM and 1000 Hz a 16th is 125 frames: BGM a at 2000, key b at 2000, key b again at 2125, inside one live buffer.
+    var chart = try core.bms.parse(gpa, "#BPM 120\n#WAV01 a.wav\n#WAV02 b.wav\n#00101:01\n#00111:02020000000000000000000000000000\n", .{});
+    defer chart.deinit();
+    chart.last_time_us = 2_500_000;
+    const e: engine_mod.Engine = .{ .gpa = gpa, .rate = 1000 };
+    var samples = try gpa.alloc(decode.Sample, 2);
+    defer {
+        for (samples) |sm| gpa.free(sm.data);
+        gpa.free(samples);
+    }
+    samples[0] = .{ .data = try gpa.alloc(f32, 2 * 1000) };
+    samples[1] = .{ .data = try gpa.alloc(f32, 2 * 1000) };
+    @memset(samples[0].data, 0.25);
+    for (samples[1].data, 0..) |*x, i| x.* = @floatFromInt(i / 2 + 1); // frame k of b is k + 1
+    const sched = (try Session.premixSchedule(gpa, &chart, &e, &samples)).?;
+    defer gpa.free(sched);
+    try std.testing.expectEqual(@as(usize, 3), samples.len);
+    for (sched, 0..) |s, i| {
+        try std.testing.expect(s.premixed and s.wav == 2);
+        try std.testing.expectEqual(@as(i64, @intCast(i * 50)), s.frame);
+    }
+    const mix = samples[2].data;
+    try std.testing.expectEqual(@as(f32, 0), mix[1999 * 2]);
+    try std.testing.expectEqual(@as(f32, 1.25), mix[2000 * 2]);
+    try std.testing.expectEqual(@as(f32, 125.25), mix[2124 * 2]);
+    // The second b cuts the first, as live play does.
+    try std.testing.expectEqual(@as(f32, 1.25), mix[2125 * 2]);
+
+    // A song too long to hold mixed is left to the live mixer.
+    chart.last_time_us = 100_000 * std.time.us_per_s;
+    try std.testing.expectEqual(null, try Session.premixSchedule(gpa, &chart, &e, &samples));
+    try std.testing.expectEqual(@as(usize, 3), samples.len);
+}
+
 test "auto-scratch keysounds play from the schedule, not from the lagged judge step" {
     const gpa = std.testing.allocator;
     // BGM at 2 s, a key note at 2.5 s and a scratch note at 3 s.
     var chart = try core.bms.parse(gpa, "#BPM 120\n#WAV01 a.wav\n#WAV02 b.wav\n#WAV03 c.wav\n#00101:01\n#00111:0002\n#00116:0003\n", .{});
     defer chart.deinit();
     const e: engine_mod.Engine = .{ .gpa = gpa, .rate = 1000 };
-    const plain = try Session.buildSchedule(gpa, &chart, &e, false);
+    const plain = try Session.buildSchedule(gpa, &chart, &e, false, false);
     defer gpa.free(plain);
     try std.testing.expectEqual(@as(usize, 1), plain.len);
-    const auto = try Session.buildSchedule(gpa, &chart, &e, true);
+    const auto = try Session.buildSchedule(gpa, &chart, &e, true, false);
     defer gpa.free(auto);
     try std.testing.expectEqual(@as(usize, 2), auto.len);
     try std.testing.expectEqual(@as(i64, 2000), auto[0].frame);
@@ -776,7 +836,7 @@ test "a hostile chart's time does not overflow practice scaling or schedule buil
     var chart: Chart = undefined;
     chart.bg = &bg;
     chart.notes = &.{};
-    const sched = try Session.buildSchedule(gpa, &chart, &e, false);
+    const sched = try Session.buildSchedule(gpa, &chart, &e, false, false);
     defer gpa.free(sched);
     try std.testing.expectEqual(@as(i64, @intCast(@divFloor(@as(i128, std.math.maxInt(i64)) * 48000, 1_000_000))), sched[0].frame);
     try std.testing.expectEqual(@as(u32, 0), sched[0].start);
