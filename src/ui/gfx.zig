@@ -27,43 +27,21 @@ pub const sky: Color = .{ .r = 130, .g = 190, .b = 255 };
 pub const danger: Color = .{ .r = 214, .g = 62, .b = 54 };
 pub const amber: Color = .{ .r = 240, .g = 170, .b = 70 };
 
-// SUITE is built in. It has no kana or hanzi, so system CJK fonts stay as fallbacks for those.
+// SUITE covers Latin and Hangul; Noto Sans CJK is built in for kana and hanzi.
 const font_medium = @embedFile("font_medium");
 const backdrop_jpg = @embedFile("backdrop");
 const font_heavy = @embedFile("font_heavy");
+const font_cjk_medium = @embedFile("font_cjk_medium");
+const font_cjk_heavy = @embedFile("font_cjk_heavy");
 const heavy_from_size = 24;
 
-// The closest weights to SUITE's medium and heavy faces; regular only where a system has nothing nearer.
-const cjk_medium = [_][:0]const u8{
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
-    "/usr/share/fonts/noto/NotoSansCJK-Medium.ttc",
-    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Medium.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-    "/System/Library/Fonts/ヒラギノ角ゴシック W5.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "C:/Windows/Fonts/YuGothM.ttc",
-    "C:/Windows/Fonts/msyh.ttc",
-    "C:/Windows/Fonts/meiryo.ttc",
-};
-const cjk_heavy = [_][:0]const u8{
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/noto/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-    "/System/Library/Fonts/ヒラギノ角ゴシック W7.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "C:/Windows/Fonts/YuGothB.ttc",
-    "C:/Windows/Fonts/msyhbd.ttc",
-    "C:/Windows/Fonts/meiryob.ttc",
-};
-const max_cjk_fonts = 3;
+fn openMemFont(data: []const u8, size: u16) ?*c.TTF_Font {
+    const io = c.SDL_IOFromConstMem(data.ptr, data.len);
+    const f = c.TTF_OpenFontIO(io, true, @floatFromInt(size)) orelse return null;
+    // Hinting bends SUITE's outlines at small sizes.
+    c.TTF_SetFontHinting(f, c.TTF_HINTING_NONE);
+    return f;
+}
 
 const TextKey = struct { hash: u64, size: u16 };
 const TextEntry = struct { tex: *Texture, w: f32, h: f32, frame: u64 };
@@ -282,7 +260,7 @@ pub const Gfx = struct {
     vbuf_size: usize = 0,
     ibuf_size: usize = 0,
     fonts: [font_sizes.len]?*c.TTF_Font = @splat(null),
-    cjk_fonts: [font_sizes.len][max_cjk_fonts]?*c.TTF_Font = @splat(@splat(null)),
+    cjk_fonts: [font_sizes.len]?*c.TTF_Font = @splat(null),
     text_font: ?[:0]const u8 = null,
     /// Null remembers a file that would not open.
     file_fonts: std.AutoHashMapUnmanaged(u64, ?*c.TTF_Font) = .empty,
@@ -329,20 +307,9 @@ pub const Gfx = struct {
         const pixel = [4]u8{ 255, 255, 255, 255 };
         g.white = g.textureFromPixels(&pixel, 1, 1, 4) orelse return error.GpuTexture;
         for (font_sizes, 0..) |sz, i| {
-            const data: []const u8 = if (sz >= heavy_from_size) font_heavy else font_medium;
-            const io = c.SDL_IOFromConstMem(data.ptr, data.len);
-            g.fonts[i] = c.TTF_OpenFontIO(io, true, @floatFromInt(sz));
-            // Hinting bends SUITE's outlines at small sizes.
-            if (g.fonts[i] != null) c.TTF_SetFontHinting(g.fonts[i], c.TTF_HINTING_NONE);
-            var found: usize = 0;
-            const cjk_paths: []const [:0]const u8 = if (sz >= heavy_from_size) &cjk_heavy else &cjk_medium;
-            for (cjk_paths) |path| {
-                if (found == max_cjk_fonts) break;
-                const f = c.TTF_OpenFont(path.ptr, @floatFromInt(sz)) orelse continue;
-                c.TTF_SetFontHinting(f, c.TTF_HINTING_NONE);
-                g.cjk_fonts[i][found] = f;
-                found += 1;
-            }
+            const heavy = sz >= heavy_from_size;
+            g.fonts[i] = openMemFont(if (heavy) font_heavy else font_medium, sz);
+            g.cjk_fonts[i] = openMemFont(if (heavy) font_cjk_heavy else font_cjk_medium, sz);
         }
         return g;
     }
@@ -470,7 +437,7 @@ pub const Gfx = struct {
         g.file_fonts.deinit(g.gpa);
         _ = g.shotResult(true);
         for (g.fonts) |f| if (f != null) c.TTF_CloseFont(f);
-        for (g.cjk_fonts) |set| for (set) |f| if (f != null) c.TTF_CloseFont(f);
+        for (g.cjk_fonts) |f| if (f != null) c.TTF_CloseFont(f);
         c.TTF_Quit();
         g.collectBackdrop(false);
         if (g.backdrop_tex) |t| g.destroyTexture(t);
@@ -1034,7 +1001,7 @@ pub const Gfx = struct {
 
     /// SDL_ttf sets a fallback glyph below the main baseline, so each CJK run is rendered alone and placed by hand.
     fn renderRuns(g: *Gfx, main: *c.TTF_Font, size: u16, s: []const u8, col: c.SDL_Color) ?*c.SDL_Surface {
-        const picker: GlyphFont = .{ .main = main, .cjk = &g.cjk_fonts[fontIndex(size)] };
+        const picker: GlyphFont = .{ .main = main, .cjk = g.cjk_fonts[fontIndex(size)] };
         if (runEnd(s, 0, picker) == s.len and picker.of(decodeAt(s, 0).cp) == main) {
             return c.TTF_RenderText_Blended(main, s.ptr, s.len, col);
         }
@@ -1271,11 +1238,11 @@ fn fitTexture(w: c_int, h: c_int, max: c_int) [2]c_int {
 
 const GlyphFont = struct {
     main: *c.TTF_Font,
-    cjk: []const ?*c.TTF_Font,
+    cjk: ?*c.TTF_Font,
 
     fn of(p: GlyphFont, cp: u32) *c.TTF_Font {
         if (c.TTF_FontHasGlyph(p.main, cp)) return p.main;
-        for (p.cjk) |f| if (f != null and c.TTF_FontHasGlyph(f, cp)) return f.?;
+        if (p.cjk) |f| if (c.TTF_FontHasGlyph(f, cp)) return f;
         return p.main;
     }
 };
@@ -1356,6 +1323,24 @@ test "sprite flips by swapping texture coordinates and turns about its pivot" {
     const turned = spriteVerts(10, 10, src, dst, .{ .angle = 90, .pivot = .{ 0, 0 } });
     try std.testing.expectApproxEqAbs(@as(f32, 100), turned[1].x, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 110), turned[1].y, 0.001);
+}
+
+test "built-in fonts cover Latin, Hangul, Japanese and Chinese without system fonts" {
+    if (!c.TTF_Init()) return error.Ttf;
+    defer c.TTF_Quit();
+    const main = openMemFont(font_medium, 16).?;
+    defer c.TTF_CloseFont(main);
+    for ([_][]const u8{ font_cjk_medium, font_cjk_heavy }) |data| {
+        const cjk = openMemFont(data, 16).?;
+        defer c.TTF_CloseFont(cjk);
+        const picker: GlyphFont = .{ .main = main, .cjk = cjk };
+        try std.testing.expectEqual(main, picker.of('A'));
+        try std.testing.expectEqual(main, picker.of(0xD55C)); // 한
+        try std.testing.expectEqual(cjk, picker.of(0x3042)); // あ
+        try std.testing.expectEqual(cjk, picker.of(0x30A2)); // ア
+        try std.testing.expectEqual(cjk, picker.of(0x8BED)); // 语
+        try std.testing.expectEqual(cjk, picker.of(0x8A9E)); // 語
+    }
 }
 
 test "a screenshot is written as PNG on its thread, and BMP when the name asks" {

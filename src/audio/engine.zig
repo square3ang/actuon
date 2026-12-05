@@ -42,6 +42,7 @@ const UiVoice = struct {
     data: []const f32 = &.{},
     pos: usize = 0,
     loop: bool = false,
+    stopping: bool = false,
     gain: f32 = 0,
     target: f32 = 0,
 };
@@ -49,6 +50,7 @@ const UiVoice = struct {
 const Cmd = union(enum) {
     ui_play: struct { slot: u8, data: []const f32, loop: bool, gain: f32 },
     ui_gain: struct { slot: u8, gain: f32 },
+    ui_stop: u8,
     play: struct { wav: i32, start: u32, len: u32 },
     stop_wav: i32,
     stop_all,
@@ -434,6 +436,9 @@ pub const Engine = struct {
     pub fn uiGain(e: *Engine, slot: u8, gain: f32) void {
         e.push(.{ .ui_gain = .{ .slot = slot, .gain = gain } });
     }
+    pub fn uiStop(e: *Engine, slot: u8) void {
+        e.push(.{ .ui_stop = slot });
+    }
 
     fn mixUi(e: *Engine, out: [*]f32, frames: usize) void {
         const step = 1 / @as(f32, @floatFromInt(e.rate));
@@ -449,8 +454,9 @@ pub const Engine = struct {
                     v.pos = 0;
                 }
                 v.gain += std.math.clamp(v.target - v.gain, -step, step);
-                if (v.gain <= 0 and v.target <= 0) {
+                if (v.stopping and v.gain <= 0) {
                     v.data = &.{};
+                    v.stopping = false;
                     break;
                 }
                 out[i * 2] += v.data[v.pos] * v.gain * master;
@@ -512,6 +518,10 @@ pub const Engine = struct {
                 },
                 .ui_play => |p| e.ui_voices[p.slot] = .{ .data = p.data, .loop = p.loop, .gain = if (p.loop) 0 else p.gain, .target = p.gain },
                 .ui_gain => |p| e.ui_voices[p.slot].target = p.gain,
+                .ui_stop => |slot| {
+                    e.ui_voices[slot].target = 0;
+                    e.ui_voices[slot].stopping = true;
+                },
             }
         }
         e.cmd_tail.store(t, .release);
@@ -805,13 +815,30 @@ test "menu layer plays while paused and leaves the song clock alone" {
     e.uiPlay(0, &data, true, 1);
     e.mix(&out, 4);
     try std.testing.expect(out[0] > 0);
+    // Turning volume to 0 mutes without killing the loop; raising it again resumes sound.
     e.uiGain(0, 0);
+    e.mix(&out, 4);
+    try std.testing.expectEqual(@as(usize, data.len), e.ui_voices[0].data.len);
+    e.uiGain(0, 1);
+    e.mix(&out, 4);
+    try std.testing.expect(out[0] > 0);
+    e.uiStop(0);
+    e.mix(&out, 4);
+    try std.testing.expectEqual(@as(usize, 0), e.ui_voices[0].data.len);
+    // Starting a loop at 0 volume stays alive until volume rises.
+    e.uiPlay(0, &data, true, 0);
+    e.mix(&out, 4);
+    try std.testing.expectEqual(@as(usize, data.len), e.ui_voices[0].data.len);
+    e.uiGain(0, 1);
+    e.mix(&out, 4);
+    try std.testing.expect(out[0] > 0);
+    e.uiStop(0);
     e.mix(&out, 4);
     try std.testing.expectEqual(@as(usize, 0), e.ui_voices[0].data.len);
     e.rate = 4;
     e.uiPlay(0, &data, true, 1);
     e.mix(&out, 4);
-    e.uiGain(0, 0);
+    e.uiStop(0);
     e.uiPlay(1, &data, true, 1);
     e.mix(&out, 1);
     try std.testing.expect(e.ui_voices[0].gain > 0 and e.ui_voices[1].gain > 0);

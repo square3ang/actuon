@@ -169,7 +169,7 @@ pub const Player = struct {
             .play, .loop => e.pending = .{ .loop = op == .loop, .gain = gain },
             .stop => {
                 e.pending = null;
-                if (e.loop_slot) |s| p.engine.uiGain(s, 0);
+                if (e.loop_slot) |s| p.engine.uiStop(s);
                 p.releaseLoop(e);
             },
         }

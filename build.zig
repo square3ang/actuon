@@ -77,6 +77,8 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("backdrop", .{ .root_source_file = b.path("assets/backgrounds/rogland_clear_night.jpg") });
     mod.addAnonymousImport("font_medium", .{ .root_source_file = b.path("assets/fonts/SUITE-Medium.ttf") });
     mod.addAnonymousImport("font_heavy", .{ .root_source_file = b.path("assets/fonts/SUITE-ExtraBold.ttf") });
+    mod.addAnonymousImport("font_cjk_medium", .{ .root_source_file = b.path("assets/fonts/NotoSansCJK-Medium.ttc") });
+    mod.addAnonymousImport("font_cjk_heavy", .{ .root_source_file = b.path("assets/fonts/NotoSansCJK-Bold.ttc") });
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     build_options.addOption([]const u8, "update_key", b.option([]const u8, "update-key", "Hex Ed25519 public key self-updates must be signed with; without it the game only opens the releases page") orelse "");

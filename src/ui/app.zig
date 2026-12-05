@@ -330,24 +330,24 @@ pub const App = struct {
     fn tickBgm(a: *App) void {
         a.sounds.tick();
         if (a.scene != .result) if (a.res.music_slot) |s| {
-            a.engine.uiGain(s, 0);
+            a.engine.uiStop(s);
             a.res.music_slot = null;
         };
         const want = a.scene == .select or a.scene == .settings or a.scene == .skinconf or a.scene == .skinslots or a.scene == .versus;
         if (a.decide_bgm_on and a.decide_at == 0) {
-            a.engine.uiGain(engine_mod.decide_slot, 0);
+            a.engine.uiStop(engine_mod.decide_slot);
             a.decide_bgm_on = false;
         }
         if (want) {
             if (a.menuBgm()) |data| if (!a.bgm_on or data.ptr != a.bgm_playing.ptr) {
-                if (a.bgm_on) a.engine.uiGain(a.bgm_slot, 0);
+                if (a.bgm_on) a.engine.uiStop(a.bgm_slot);
                 a.bgm_slot = (a.bgm_slot + 1) % engine_mod.menu_slots;
                 a.engine.uiPlay(a.bgm_slot, data, true, a.cfg.bgm_volume);
                 a.bgm_playing = data;
                 a.bgm_on = true;
             };
         } else if (a.bgm_on) {
-            a.engine.uiGain(a.bgm_slot, 0);
+            a.engine.uiStop(a.bgm_slot);
             a.bgm_on = false;
         }
     }
@@ -918,7 +918,10 @@ pub const App = struct {
             switch (ev.type) {
                 c.SDL_EVENT_QUIT => a.running = false,
                 c.SDL_EVENT_WINDOW_FOCUS_GAINED => input.focused.store(true, .release),
-                c.SDL_EVENT_WINDOW_FOCUS_LOST => input.focused.store(false, .release),
+                c.SDL_EVENT_WINDOW_FOCUS_LOST => {
+                    input.focused.store(false, .release);
+                    a.g.down = false;
+                },
                 c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                     const down = ev.type == c.SDL_EVENT_KEY_DOWN;
                     if (a.set.capture_slot != null and down and a.scene == .settings) {

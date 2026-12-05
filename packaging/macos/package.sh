@@ -9,7 +9,7 @@ rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp zig-out/bin/actuon "$app/Contents/MacOS/actuon"
 cp packaging/macos/Info.plist "$app/Contents/Info.plist"
-cp LICENSE assets/fonts/LICENSE-SUITE.txt docs/licenses.md "$app/Contents/Resources/"
+cp LICENSE assets/fonts/LICENSE-SUITE.txt assets/fonts/LICENSE-NotoCJK.txt docs/licenses.md "$app/Contents/Resources/"
 ver=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon)
 [ -n "$ver" ] || { echo "missing version in build.zig.zon" >&2; exit 1; }
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $ver" -c "Set :CFBundleShortVersionString $ver" "$app/Contents/Info.plist"

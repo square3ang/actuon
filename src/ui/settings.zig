@@ -328,6 +328,7 @@ pub const State = struct {
     drop_for: Item = .skin,
     drop_values: []const []const u8 = &.{},
     drop_arena: ?std.heap.ArenaAllocator = null,
+    dragging: ?Item = null,
     sync: ?*ir.Sync = null,
     account: ?*ir.Account = null,
     account_name: ?[]const u8 = null,
@@ -603,7 +604,7 @@ pub fn keyName(code: u16, buf: []u8) []const u8 {
     return if (name.len > 0) name else "-";
 }
 
-fn drawSlider(g: *gfx.Gfx, right: f32, y: f32, h: f32, v: f32, on: bool) ?f32 {
+fn drawSlider(s: *State, it: Item, g: *gfx.Gfx, right: f32, y: f32, h: f32, v: f32, on: bool) ?f32 {
     const u = g.h / 720;
     const w = 220 * u;
     const x = right - w - 72 * u;
@@ -614,8 +615,13 @@ fn drawSlider(g: *gfx.Gfx, right: f32, y: f32, h: f32, v: f32, on: bool) ?f32 {
     g.disc(x + w * v, y + h / 2, 8 * u, gfx.white);
     var buf: [8]u8 = undefined;
     g.textRight(std.fmt.bufPrint(&buf, "{d:.0}%", .{v * 100}) catch "", right, y + (h - 22 * u) / 2, g.scaled(16), gfx.white);
-    if (!g.down or !g.hit(x - 10 * u, y, w + 20 * u, h)) return null;
-    g.clicked = false;
+    var active = s.dragging == it and g.down;
+    if (s.dragging == null and !s.drop.open and s.editing == null and s.capture_slot == null and g.clicked and g.hit(x - 10 * u, y, w + 20 * u, h)) {
+        if (g.down) s.dragging = it;
+        g.clicked = false;
+        active = true;
+    }
+    if (!active) return null;
     return @round(std.math.clamp((g.mx - x) / w, 0, 1) * 20) / 20;
 }
 
@@ -845,23 +851,23 @@ fn drawValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, on: bool) vo
         }
     }.f;
     switch (it) {
-        .volume => if (drawSlider(g, right, y, h, cfg.volume, on)) |v| {
+        .volume => if (drawSlider(&a.set, it, g, right, y, h, cfg.volume, on)) |v| {
             cfg.volume = v;
             a.engine.gain.store(v, .monotonic);
         },
-        .key_volume => if (drawSlider(g, right, y, h, cfg.key_volume, on)) |v| {
+        .key_volume => if (drawSlider(&a.set, it, g, right, y, h, cfg.key_volume, on)) |v| {
             cfg.key_volume = v;
             a.engine.key_gain.store(v, .monotonic);
         },
-        .bg_volume => if (drawSlider(g, right, y, h, cfg.bg_volume, on)) |v| {
+        .bg_volume => if (drawSlider(&a.set, it, g, right, y, h, cfg.bg_volume, on)) |v| {
             cfg.bg_volume = v;
             a.engine.bg_gain.store(v, .monotonic);
         },
-        .bgm_volume => if (drawSlider(g, right, y, h, cfg.bgm_volume, on)) |v| {
+        .bgm_volume => if (drawSlider(&a.set, it, g, right, y, h, cfg.bgm_volume, on)) |v| {
             cfg.bgm_volume = v;
             if (a.bgm_on) a.engine.uiGain(a.bgm_slot, v);
         },
-        .sfx_volume => if (drawSlider(g, right, y, h, cfg.sfx_volume, on)) |v| {
+        .sfx_volume => if (drawSlider(&a.set, it, g, right, y, h, cfg.sfx_volume, on)) |v| {
             cfg.sfx_volume = v;
         },
         .resolution => step(a, it, drawStepper(g, right, y, h, std.fmt.bufPrint(&buf, "{d}x{d}", .{ cfg.width, cfg.height }) catch "", on)),
@@ -971,6 +977,7 @@ fn drawNav(a: *App, current: Section, nav_w: f32) void {
             a.sfx(.confirm);
             s.cursor = firstOf(a, sec);
             s.inside = true;
+            s.dragging = null;
         }
         if (here and !s.inside) {
             g.round(14 * u, sy, nav_w, 38 * u, 8 * u, gfx.accent);
@@ -1050,6 +1057,7 @@ pub fn draw(a: *App) void {
     const u = g.h / 720;
     pollPicker(a);
     if (select.tickTables(a)) say(a, "{s}", .{a.sel.status});
+    if (!g.down or s.drop.open or s.editing != null or s.capture_slot != null) s.dragging = null;
     const current = items[s.cursor].section();
     const drop_click = s.drop.open and g.clicked;
     if (drop_click) g.clicked = false;
@@ -1556,6 +1564,7 @@ fn keyTabs(a: *App, it: Item, sc: u32) void {
             // Left/Right steps the buffer without reopening the driver on every press.
             a.engine.reopen(a.cfg.audio_frames, a.cfg.audio_device);
             freeDrop(s);
+            s.dragging = null;
             a.scene = .select;
         },
         else => {},
@@ -1983,4 +1992,25 @@ test "a typed poll rate shows as the nearest choice at or below it, wherever Eve
     try std.testing.expectEqual(event_index, pollIndex(500));
     try std.testing.expectEqual(@as(u32, 1000), poll_rates[pollIndex(1500)]);
     try std.testing.expectEqual(@as(u32, 8000), poll_rates[pollIndex(9000)]);
+}
+
+test "muting menu music keeps the setting across tab switches and steps back up" {
+    const a = try testing.open();
+    defer testing.close(a);
+    a.cfg.bgm_volume = 0.5;
+    a.bgm_on = true;
+    a.bgm_slot = 0;
+    openItem(a, .bgm_volume);
+    for (0..10) |_| key(a, c.SDL_SCANCODE_LEFT);
+    try std.testing.expectEqual(@as(f32, 0), a.cfg.bgm_volume);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    key(a, c.SDL_SCANCODE_DOWN);
+    key(a, c.SDL_SCANCODE_RETURN);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    key(a, c.SDL_SCANCODE_UP);
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expectEqual(@as(f32, 0), a.cfg.bgm_volume);
+    openItem(a, .bgm_volume);
+    key(a, c.SDL_SCANCODE_RIGHT);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), a.cfg.bgm_volume, 0.001);
 }
