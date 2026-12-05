@@ -13,10 +13,13 @@ permissions: { contents: read }
 jobs:
   linux:
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    # The AppImage runs only on this glibc or newer.
+    container: ubuntu:22.04
     steps:
-      - run: pacman -Syu --noconfirm git sdl3 sdl3_ttf portaudio sqlite lua54 libarchive ffmpeg vulkan-icd-loader vulkan-headers rust python nodejs base-devel pkgconf patchelf
-      # Arch's Zig moves ahead of what the build pins, so take the Flatpak tarball.
+      - uses: actions/checkout@v4
+      - run: packaging/linux/build-deps.sh
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
       - name: Zig
         run: |
           curl -fsSLo /tmp/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
@@ -24,16 +27,18 @@ jobs:
           mkdir -p /usr/local/zig
           tar -xJf /tmp/zig.tar.xz -C /usr/local/zig --strip-components=1
           ln -sf /usr/local/zig/zig /usr/local/bin/zig
-      - uses: actions/checkout@v4
       # A tag the binary does not report would offer the same update forever.
       - if: github.ref_type == 'tag'
         run: grep -qF ".version = \"${GITHUB_REF_NAME#v}\"" build.zig.zon
       # A release built without the key could never update itself.
       - if: github.ref_type == 'tag'
         run: test -n "$ACTUON_UPDATE_KEY"
+      # Named after the container: a naga built on a newer glibc does not start here.
       - id: naga
         uses: actions/cache@v4
-        with: { path: .naga, key: "naga-${{ env.NAGA_VERSION }}-${{ runner.os }}" }
+        with: { path: .naga, key: "naga-${{ env.NAGA_VERSION }}-ubuntu-22.04" }
+      - if: steps.naga.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
       - if: steps.naga.outputs.cache-hit != 'true'
         run: cargo install naga-cli --version "$NAGA_VERSION" --locked --root .naga
       - run: echo "$PWD/.naga/bin" >> "$GITHUB_PATH"
@@ -45,6 +50,9 @@ jobs:
           echo "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  /usr/local/bin/linuxdeploy" | sha256sum -c -
           chmod +x /usr/local/bin/linuxdeploy
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 packaging/linux/build-appimage.sh
+      - run: |
+          ./actuon-x86_64.AppImage --appimage-extract >/dev/null
+          packaging/linux/check-glibc.sh squashfs-root 2.35
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: actuon-x86_64.AppImage, if-no-files-found: error }
   server:
