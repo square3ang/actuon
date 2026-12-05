@@ -14,12 +14,17 @@
 
 ## Skins
 
-Select, decide, play and result skins load in all three formats. Tested with lr2oraja-endlessdream's `default` and `ModernChic`, and KCOOL for LR2. osu! mania `skin.ini` works for play.
+Select, decide, play and result skins load in all three formats. Tested with lr2oraja-endlessdream's `default` and `ModernChic`, and KCOOL and WMIX HD (with the WFIX beatoraja patch) for LR2. osu! mania `skin.ini` works for play.
+
+An LR2 skin without `#RESOLUTION`, as made for LR2's HD builds, is sized by the full-screen images most of its DST lines place
+at the origin. LR2 play skins get beatoraja's additions: `#SRC_LIFT`, `#SRC_HIDDEN`, and offset 3 in a DST line's field 21
+to move a part with the lift.
 
 Not implemented, so skins using them look incomplete:
 
 - LR2 fonts packed in encrypted `.dxa` archives (unpacked `.lr2font` works, as in beatoraja).
 - Pop-up and rarely used beatoraja Lua API: stubs return defaults.
+- LR2 song bar labels, flash, rival lamps and folder graphs, and LR2 play's measure lines (`#SRC_LINE`).
 
 ## Versus
 

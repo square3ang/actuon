@@ -42,7 +42,32 @@ const Parser = struct {
     has_judge: bool = false,
     has_notes: bool = false,
     judge_shift: bool = true,
+    /// Index into `resolutions`; without one, the size most DSTs at the origin fill.
+    resolution: ?usize = null,
+    fills: [resolutions.len]u32 = @splat(0),
+    bar: ?*Bars = null,
 };
+
+/// beatoraja's SkinBar.BAR_COUNT.
+const max_bar_places = 60;
+const Part = struct { o: m.Object = .{}, d: Dst = .{} };
+/// Indexed by the LR2 numbers; load turns them into the SongList.
+const Bars = struct {
+    list: *m.SongList,
+    listed: bool = false,
+    bodies: [10]m.Src = @splat(.{}),
+    on: [max_bar_places]Part = @splat(.{}),
+    off: [max_bar_places]Part = @splat(.{}),
+    title: [11]Part = @splat(.{}),
+    level: [7]Part = @splat(.{}),
+    lamp: [11]Part = @splat(.{}),
+};
+/// LR2 bar body per Bar.kind (song, folder, table, grade, missing, command, search); beatoraja's own 4 would be LR2's rival folder.
+const bar_bodies = [_]usize{ 0, 1, 2, 6, 5, 1, 2 };
+/// The Clear values each LR2 lamp shows, its own first, as LR2SelectSkinLoader's lampg.
+const lamp_clears = [_][]const u8{ &.{0}, &.{1}, &.{ 4, 2, 3 }, &.{5}, &.{ 6, 7 }, &.{7}, &.{ 8, 9, 10 }, &.{9}, &.{10}, &.{2}, &.{3} };
+
+const resolutions = [_][2]i32{ .{ 640, 480 }, .{ 1280, 720 }, .{ 1920, 1080 }, .{ 3840, 2160 } };
 
 const Dst = struct {
     keys: std.ArrayList(m.Key) = .empty,
@@ -54,6 +79,8 @@ fn int(s: []const u8) i32 {
     var buf: [16]u8 = undefined;
     var n: usize = 0;
     for (s) |ch| {
+        // LR2 reads "781.5" as 781.
+        if (ch == '.') break;
         if ((ch >= '0' and ch <= '9') or (ch == '-' and n == 0)) {
             if (n < buf.len) {
                 buf[n] = ch;
@@ -169,6 +196,105 @@ fn begin(p: *Parser, o: m.Object) !void {
     p.current = p.objects.items.len - 1;
 }
 
+fn numberOf(v: [24]i32) ?m.Object {
+    const src = srcOf(v);
+    const n = src.divx * src.divy;
+    if (n < 10) return null;
+    var o: m.Object = .{ .kind = .number, .src = src, .ref = v[11], .align_ = v[12], .digits = m.clampDigits(v[13]) };
+    if (@mod(n, 24) == 0) {
+        o.signed = true;
+        o.digits += 1;
+    } else if (@mod(n, 10) != 0) o.zero_pad = true;
+    return o;
+}
+
+fn fontOf(p: *Parser, i: i32) ?*bitfont.BitmapFont {
+    return if (i >= 0 and i < p.fonts.items.len) p.fonts.items[@intCast(i)] else null;
+}
+
+fn barLine(p: *Parser, cmd: []const u8, v: [24]i32) !void {
+    const eq = std.ascii.eqlIgnoreCase;
+    const b = p.bar orelse blk: {
+        const list = try p.a.create(m.SongList);
+        list.* = .{ .from_top = true };
+        const fresh = try p.a.create(Bars);
+        fresh.* = .{ .list = list };
+        p.bar = fresh;
+        break :blk fresh;
+    };
+    if (eq(cmd, "BAR_CENTER")) {
+        b.list.center = @intCast(std.math.clamp(v[1], 0, max_bar_places - 1));
+        return;
+    }
+    const src = std.ascii.toUpper(cmd[0]) == 'S';
+    if (src) p.current = null;
+    const name = cmd["SRC_BAR_".len..];
+    if (src and eq(name, "BODY")) {
+        if (v[1] >= 0 and v[1] < b.bodies.len) b.bodies[@intCast(v[1])] = srcOf(v);
+        return;
+    }
+    const which: enum { off, on, title, level, lamp } = if (eq(name, "BODY_OFF")) .off else if (eq(name, "BODY_ON")) .on else if (eq(name, "TITLE")) .title else if (eq(name, "LEVEL")) .level else if (eq(name, "LAMP")) .lamp else return;
+    const parts: []Part = switch (which) {
+        .off => &b.off,
+        .on => &b.on,
+        .title => &b.title,
+        .level => &b.level,
+        .lamp => &b.lamp,
+    };
+    if (v[1] < 0 or v[1] >= parts.len) return;
+    const part = &parts[@intCast(v[1])];
+    if (src) {
+        part.o = switch (which) {
+            .title => .{ .kind = .text, .align_ = v[4], .bitmap = fontOf(p, v[2]) },
+            .level => numberOf(v) orelse return,
+            else => .{ .kind = .image, .src = srcOf(v) },
+        };
+        return;
+    }
+    // As beatoraja, the list draws where the first bar is placed.
+    if (!b.listed and (which == .off or which == .on)) {
+        b.listed = true;
+        const prev = p.current;
+        try begin(p, .{ .kind = .songlist, .songlist = b.list });
+        p.current = prev;
+    }
+    try applyDst(p, &part.o, &part.d, v);
+    // LR2 reserves these columns on a title; WMIX fills them with 1, which reads as "a folder is picked".
+    if (which == .title) part.o.ops = &.{};
+}
+
+fn finishParts(a: std.mem.Allocator, parts: []const Part) ![]m.Object {
+    const out = try a.alloc(m.Object, parts.len);
+    for (out, parts) |*o, *part| {
+        o.* = part.o;
+        o.keys = part.d.keys.items;
+    }
+    return out;
+}
+
+fn finishBars(a: std.mem.Allocator, b: *Bars) !void {
+    const set = try a.alloc(m.Src, bar_bodies.len);
+    for (set, bar_bodies) |*s, i| s.* = b.bodies[i];
+    for (&b.on, &b.off) |*on, *off| {
+        on.o.src = .{ .set = set };
+        off.o.src = .{ .set = set };
+    }
+    b.list.on = try finishParts(a, &b.on);
+    b.list.off = try finishParts(a, &b.off);
+    b.list.text = try finishParts(a, &b.title);
+    b.list.level = try finishParts(a, &b.level);
+    const by_id = try finishParts(a, &b.lamp);
+    const lamps = try a.alloc(m.Object, lamp_clears.len);
+    @memset(lamps, .{});
+    for (lamp_clears, by_id) |clears, o| {
+        if (o.keys.len == 0) continue;
+        for (clears, 0..) |clear, i| if (i == 0 or lamps[clear].keys.len == 0) {
+            lamps[clear] = o;
+        };
+    }
+    b.list.lamp = lamps;
+}
+
 fn keyOf(v: [24]i32) m.Key {
     var x = v[3];
     var y = v[4];
@@ -209,7 +335,12 @@ fn applyDst(p: *Parser, o: *m.Object, dst: *Dst, v: [24]i32) !void {
         ops[2] = v[20];
         o.ops = ops;
         dst.offset_ids = v[21..24].*;
+        if (std.mem.indexOfScalar(i32, &dst.offset_ids, m.offset_lift) != null) o.lifted = true;
     }
+    // Skins for LR2's HD builds carry no #RESOLUTION; their full-screen backdrops tell the size.
+    if (v[3] == 0 and v[4] == 0) for (resolutions, &p.fills) |r, *n| {
+        if (v[5] == r[0] and v[6] == r[1]) n.* += 1;
+    };
     var k = keyOf(v);
     // As beatoraja's LR2 loader: the first line's fields from 21 name offsets for every key.
     for (dst.offset_ids) |id| {
@@ -302,15 +433,19 @@ fn line(p: *Parser, raw: []const u8) Error!void {
     } else if (eq(cmd, "CUSTOMOFFSET")) {
         // 0 fills the DST fields a line leaves empty, so it can never name an offset.
         if (str.len > 2 and int(str[2]) != 0) if (p.conf.offset.map.get(str[1])) |o| try p.offsets.put(p.a, int(str[2]), o);
+    } else if (eq(cmd, "STARTINPUT")) {
+        p.skin.input_ms = v[1];
+    } else if (eq(cmd, "SCENETIME")) {
+        p.skin.scene_ms = v[1];
+    } else if (eq(cmd, "FADEOUT")) {
+        p.skin.fadeout_ms = v[1];
+    } else if (eq(cmd, "LOADEND")) {
+        p.skin.loadend_ms = v[1];
     } else if (eq(cmd, "SETOPTION")) {
         if (str.len > 2 and int(str[2]) != 0) try p.skin.enabled.put(p.a, int(str[1]), {});
     } else if (eq(cmd, "RESOLUTION")) {
-        const res = [_][2]f32{ .{ 640, 480 }, .{ 1280, 720 }, .{ 1920, 1080 }, .{ 3840, 2160 } };
         const i = if (str.len > 1) int(str[1]) else -1;
-        if (i >= 0 and i < res.len) {
-            p.skin.w = res[@intCast(i)][0];
-            p.skin.h = res[@intCast(i)][1];
-        }
+        if (i >= 0 and i < resolutions.len) p.resolution = @intCast(i);
     } else if (eq(cmd, "INCLUDE")) {
         if (str.len < 2 or p.depth > 8) return;
         const path = resolve(p, str[1]) orelse return;
@@ -328,17 +463,11 @@ fn line(p: *Parser, raw: []const u8) Error!void {
         try begin(p, runtimeImage(v[2]) orelse .{ .kind = .image, .src = srcOf(v) });
     } else if (eq(cmd, "SRC_NUMBER")) {
         p.current = null;
-        const src = srcOf(v);
-        const n = src.divx * src.divy;
-        if (n < 10) return;
-        var o: m.Object = .{ .kind = .number, .src = src, .ref = v[11], .align_ = v[12], .digits = m.clampDigits(v[13]) };
-        if (@mod(n, 24) == 0) {
-            o.signed = true;
-            o.digits += 1;
-        } else if (@mod(n, 10) != 0) o.zero_pad = true;
-        try begin(p, o);
+        try begin(p, numberOf(v) orelse return);
     } else if (eq(cmd, "SRC_TEXT")) {
-        try begin(p, .{ .kind = .text, .ref = v[3], .align_ = v[4], .bitmap = if (v[2] >= 0 and v[2] < p.fonts.items.len) p.fonts.items[@intCast(v[2])] else null });
+        try begin(p, .{ .kind = .text, .ref = v[3], .align_ = v[4], .bitmap = fontOf(p, v[2]) });
+    } else if (eq(cmd, "BAR_CENTER") or std.ascii.startsWithIgnoreCase(cmd, "SRC_BAR_") or std.ascii.startsWithIgnoreCase(cmd, "DST_BAR_")) {
+        try barLine(p, cmd, v);
     } else if (eq(cmd, "SRC_BARGRAPH")) {
         try begin(p, .{ .kind = .graph, .src = srcOf(v), .ref = v[11] + 100, .dir = v[12] });
     } else if (eq(cmd, "SRC_SLIDER")) {
@@ -358,9 +487,16 @@ fn line(p: *Parser, raw: []const u8) Error!void {
         try begin(p, .{ .kind = .gauge, .nodes = nodes, .parts = parts_n, .dir = v[11] });
     } else if (eq(cmd, "SRC_BGA")) {
         try begin(p, .{ .kind = .bga });
+    } else if (eq(cmd, "SRC_JUDGELINE")) {
+        try begin(p, .{ .kind = .image, .src = srcOf(v), .lifted = true });
+    } else if (eq(cmd, "SRC_LIFT") or eq(cmd, "SRC_HIDDEN")) {
+        // Top-down until load knows the height.
+        // shortcut: field 12 (line follows lift) is ignored and drawCover links it for hidden only, read it if a skin sets it otherwise.
+        try begin(p, .{ .kind = if (eq(cmd, "SRC_LIFT")) .lift_cover else .hidden_cover, .src = srcOf(v), .lifted = true, .disappear_line = if (v[11] > 0) @floatFromInt(v[11]) else -1 });
     } else if (std.mem.startsWith(u8, cmd, "SRC_NOWJUDGE_1P")) {
         const idx: usize = @intCast(std.math.clamp(5 - v[1], 0, 5));
-        p.judge_imgs[idx] = .{ .kind = .image, .src = srcOf(v) };
+        // As LR2PlaySkinLoader, the judge always rides the lift.
+        p.judge_imgs[idx] = .{ .kind = .image, .src = srcOf(v), .lifted = true };
         p.has_judge = true;
         p.judge_shift = v[11] != 1;
     } else if (std.mem.startsWith(u8, cmd, "DST_NOWJUDGE_1P")) {
@@ -396,7 +532,7 @@ fn line(p: *Parser, raw: []const u8) Error!void {
         }
     } else if (std.mem.startsWith(u8, cmd, "DST_")) {
         const idx = p.current orelse return;
-        const known = eq(cmd, "DST_IMAGE") or eq(cmd, "DST_NUMBER") or eq(cmd, "DST_TEXT") or eq(cmd, "DST_BARGRAPH") or eq(cmd, "DST_SLIDER") or eq(cmd, "DST_GROOVEGAUGE") or eq(cmd, "DST_BGA");
+        const known = eq(cmd, "DST_IMAGE") or eq(cmd, "DST_NUMBER") or eq(cmd, "DST_TEXT") or eq(cmd, "DST_BARGRAPH") or eq(cmd, "DST_SLIDER") or eq(cmd, "DST_GROOVEGAUGE") or eq(cmd, "DST_BGA") or eq(cmd, "DST_JUDGELINE") or eq(cmd, "DST_LIFT") or eq(cmd, "DST_HIDDEN");
         if (!known) return;
         var kv = v;
         const o = &p.objects.items[idx];
@@ -483,8 +619,17 @@ pub fn skinRoot(path: []const u8) []const u8 {
 pub fn load(skin: *m.Skin, io: std.Io, path: []const u8, mode: core.types.Mode, resolver: *const fn (i32) bool, conf: jsonskin.Conf) ![]const ?[]const u8 {
     const a = skin.arena.allocator();
     var p: Parser = .{ .a = a, .io = io, .skin = skin, .mode = mode, .root = skinRoot(path), .resolver = resolver, .conf = conf };
+    // As beatoraja's Skin: without #SCENETIME the screen waits for a key.
+    skin.scene_ms = std.math.maxInt(i32);
     try runFile(&p, path);
-    for (p.objects.items, p.keys.items) |*o, d| o.keys = d.keys.items;
+    const res = resolutions[p.resolution orelse std.mem.indexOfMax(u32, &p.fills)];
+    skin.w = @floatFromInt(res[0]);
+    skin.h = @floatFromInt(res[1]);
+    for (p.objects.items, p.keys.items) |*o, d| {
+        o.keys = d.keys.items;
+        if (o.disappear_line >= 0) o.disappear_line = skin.h - o.disappear_line;
+    }
+    if (p.bar) |b| try finishBars(a, b);
     if (p.has_judge) {
         for (&p.judge_imgs, 0..) |*o, i| o.keys = p.judge_keys[i].keys.items;
         for (&p.judge_nums, 0..) |*o, i| o.keys = p.judge_keys[i + 6].keys.items;
@@ -709,6 +854,117 @@ test "hostile numbers in a CSV skin are bounded" {
     try std.testing.expectEqual(@as(i32, m.max_div), skin.objects[0].src.divx);
     try std.testing.expect(skin.objects[0].digits <= 33); // 32 and a sign
     try std.testing.expectEqual(@as(i32, m.max_parts), skin.objects[1].parts);
+}
+
+fn loadText(skin: *m.Skin, tmp: *const std.testing.TmpDir, text: []const u8) !void {
+    const path = try std.fmt.allocPrint(skin.arena.allocator(), ".zig-cache/tmp/{s}/s.lr2skin", .{tmp.sub_path});
+    try fs.write(std.testing.io, path, text);
+    _ = try load(skin, std.testing.io, path, .beat7, &noneEnabled, .{});
+}
+
+test "an LR2 HD skin without #RESOLUTION is read at the size its backdrop fills" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const body =
+        \\#SCENETIME,2600
+        \\#STARTINPUT,500
+        \\#FADEOUT,400
+        \\#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+        \\#DST_IMAGE,0,0,0,0,1280,720
+        \\#DST_IMAGE,0,100,781.5,0,1280,720
+    ;
+    var hd: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer hd.arena.deinit();
+    try loadText(&hd, &tmp, body);
+    try std.testing.expectEqual(@as(f32, 1280), hd.w);
+    try std.testing.expectEqual(@as(f32, 720), hd.h);
+    try std.testing.expectEqual(@as(i32, 2600), hd.scene_ms);
+    try std.testing.expectEqual(@as(i32, 500), hd.input_ms);
+    try std.testing.expectEqual(@as(i32, 400), hd.fadeout_ms);
+    try std.testing.expectEqual(@as(f32, 781), hd.objects[0].keys[1].x);
+
+    var declared: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer declared.arena.deinit();
+    try loadText(&declared, &tmp, "#RESOLUTION,0\n" ++ body);
+    try std.testing.expectEqual(@as(f32, 640), declared.w);
+
+    var plain: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer plain.arena.deinit();
+    try loadText(&plain, &tmp, "#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0\n#DST_IMAGE,0,0,0,0,1280,700\n");
+    try std.testing.expectEqual(@as(f32, 480), plain.h);
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), plain.scene_ms);
+}
+
+test "LR2 lift parts ride the lift, and the lift cover cuts at its line" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var skin: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer skin.arena.deinit();
+    try loadText(&skin, &tmp,
+        \\#RESOLUTION,1
+        \\#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+        \\#DST_IMAGE,0,0,50,446,288,30,0,255,255,255,255,2,1,0,0,0,0,0,0,0,3
+        \\#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+        \\#DST_IMAGE,0,0,50,446,288,30
+        \\#SRC_JUDGELINE,0,0,0,0,1,1,1,1,0,0
+        \\#DST_JUDGELINE,0,0,50,476,288,6
+        \\#SRC_LIFT,0,0,0,0,288,482,1,1,0,0,482,0
+        \\#DST_LIFT,0,0,50,482,288,482
+        \\#SRC_HIDDEN,0,0,0,0,288,482,1,1,0,0
+        \\#DST_HIDDEN,0,0,50,0,288,482
+        \\#SRC_NOWJUDGE_1P,0,0,0,0,10,10,1,1,0,0
+        \\#DST_NOWJUDGE_1P,0,0,50,300,100,30
+    );
+    const o = skin.objects;
+    try std.testing.expect(o[0].lifted and !o[1].lifted and o[2].lifted);
+    try std.testing.expectEqual(@as(f32, 476), o[2].keys[0].y);
+    try std.testing.expectEqual(m.Kind.lift_cover, o[3].kind);
+    try std.testing.expect(o[3].lifted);
+    try std.testing.expectEqual(@as(f32, 720 - 482), o[3].disappear_line);
+    try std.testing.expectEqual(m.Kind.hidden_cover, o[4].kind);
+    try std.testing.expectEqual(@as(f32, -1), o[4].disappear_line);
+    try std.testing.expect(o[5].judge_images[5].lifted);
+}
+
+test "LR2 song bars become the select list" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var skin: m.Skin = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer skin.arena.deinit();
+    try loadText(&skin, &tmp,
+        \\#SRC_BAR_BODY,0,0,0,0,10,10,1,1,0,0
+        \\#SRC_BAR_BODY,5,0,0,10,10,10,1,1,0,0
+        \\#SRC_BAR_BODY,10,0,0,20,10,10,1,1,0,0
+        \\#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+        \\#DST_IMAGE,0,0,0,0,10,10
+        \\#DST_BAR_BODY_OFF,3,0,100,200,300,40
+        \\#DST_BAR_BODY_ON,3,0,90,200,300,40
+        \\#DST_BAR_BODY_OFF,60,0,0,0,1,1
+        \\#DST_BAR_BODY_OFF,-1,0,0,0,1,1
+        \\#BAR_CENTER,3
+        \\#SRC_BAR_TITLE,1,0,0,0
+        \\#DST_BAR_TITLE,1,0,99,2,720,34,0,255,255,255,255,1,1,0,0,0,0,1,0,0
+        \\#SRC_BAR_LEVEL,2,0,0,0,100,10,10,1,0,0,0,2,2
+        \\#DST_BAR_LEVEL,2,0,21,8,30,24
+        \\#SRC_BAR_LAMP,4,0,0,0,10,10,1,1,0,0
+        \\#DST_BAR_LAMP,4,0,-5,-5,32,50
+    );
+    try std.testing.expectEqual(@as(usize, 2), skin.objects.len);
+    const list = skin.objects[1].songlist.?;
+    try std.testing.expect(list.from_top);
+    try std.testing.expectEqual(@as(usize, 3), list.center);
+    try std.testing.expectEqual(@as(usize, max_bar_places), list.off.len);
+    try std.testing.expectEqual(@as(f32, 100), list.off[3].keys[0].x);
+    try std.testing.expectEqual(@as(f32, 90), list.on[3].keys[0].x);
+    // A missing chart takes LR2's body 5.
+    try std.testing.expectEqual(@as(i32, 10), list.off[3].src.set[4].y);
+    try std.testing.expectEqual(@as(i32, 0), list.off[3].src.set[0].y);
+    try std.testing.expectEqual(@as(usize, 0), list.text[1].ops.len);
+    try std.testing.expectEqual(m.Kind.number, list.level[2].kind);
+    try std.testing.expectEqual(@as(f32, 21), list.level[2].keys[0].x);
+    // LR2's hard lamp also stands in for EX hard, which the skin left out.
+    try std.testing.expect(list.lamp[6].keys.len > 0 and list.lamp[7].keys.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), list.lamp[5].keys.len);
 }
 
 test "lane codes" {

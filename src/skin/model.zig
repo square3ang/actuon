@@ -51,6 +51,8 @@ pub const SongList = struct {
     label: []const Object = &.{},
     text: []const Object = &.{},
     lamp: []const Object = &.{},
+    /// LR2 places bar parts top-down from the bar's top-left; beatoraja up from its bottom-left.
+    from_top: bool = false,
 };
 
 pub const Object = struct {
@@ -87,7 +89,7 @@ pub const Object = struct {
     /// Overlap of each digit on the last, in skin pixels.
     digit_gap: f32 = 0,
     gauge_tint: bool = false,
-    /// beatoraja's offset 3: moves up with the judge line.
+    /// Named offset_lift: moves up with the judge line.
     lifted: bool = false,
     /// Skin y, bottom-up; negative never cuts.
     disappear_line: f32 = -1,
@@ -171,6 +173,8 @@ fn fontSize(px: f32) u16 {
 pub fn skinValue(v: i64) i32 {
     return @intCast(std.math.clamp(v, -10_000_000, 10_000_000));
 }
+/// beatoraja's OFFSET_LIFT id.
+pub const offset_lift = 3;
 pub const max_div = 4096;
 pub const max_parts = 4096;
 pub fn clampDigits(d: i32) i32 {

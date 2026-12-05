@@ -378,7 +378,7 @@ const Loader = struct {
         if (d.get("offset")) |one| try ids.append(l.a, one);
         try ids.appendSlice(l.a, arr(d.get("offsets")));
         for (ids.items) |id| {
-            if (int(id, 0) == 3) out.lifted = true;
+            if (int(id, 0) == m.offset_lift) out.lifted = true;
             const o = l.offsets.get(int(id, 0)) orelse continue;
             for (keys.items) |*k| o.apply(k);
         }

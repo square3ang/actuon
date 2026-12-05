@@ -855,7 +855,7 @@ pub fn drawPlay(g: *gfx.Gfx, skin: *m.Skin, st: *State, s: *Session, view: *play
 }
 
 /// `text` entries in ModernChic order (general, song, folder, table, grade, missing, command, search), else the first.
-fn barTextIndex(kind: @TypeOf(@as(Bar, undefined).kind), have: usize) usize {
+fn barTextIndex(kind: @TypeOf(@as(Bar, undefined).kind), texts: []const m.Object) usize {
     const at: usize = switch (kind) {
         .song => 2,
         .folder => 4,
@@ -865,7 +865,8 @@ fn barTextIndex(kind: @TypeOf(@as(Bar, undefined).kind), have: usize) usize {
         .command => 9,
         .search => 10,
     };
-    return if (at < have) at else 0;
+    // An entry with no place is one the skin left out, as LR2 numbers its titles with gaps.
+    return if (at < texts.len and texts[at].keys.len > 0) at else 0;
 }
 
 fn barRow(scroll_floor: i64, place: usize, center: usize, len: usize) usize {
@@ -893,32 +894,32 @@ fn drawBars(r: *const m.Renderer, list_obj: *const m.SongList, bars: BarList) ?u
         r.blit(src, r.frameOf(src), k, place.blend, place.center, null);
         if (r.g.clickIn(k.x * r.sx, k.y * r.sy, k.w * r.sx, k.h * r.sy)) clicked = row;
         const child = struct {
-            /// Parts are bottom-up from the bar's bottom; `fill` flipped them against the skin's height.
-            fn f(rr: *const m.Renderer, o: *const m.Object, bar: m.Key) ?m.Key {
+            /// JSON parts are bottom-up from the bar's bottom; `fill` flipped them against the skin's height.
+            fn f(rr: *const m.Renderer, list: *const m.SongList, o: *const m.Object, bar: m.Key) ?m.Key {
                 var x = rr.visible(o) orelse return null;
                 x.x += bar.x;
-                x.y += bar.y + bar.h - rr.s.h;
+                x.y += if (list.from_top) bar.y else bar.y + bar.h - rr.s.h;
                 return x;
             }
         }.f;
         if (list_obj.text.len > 0) {
-            const t = &list_obj.text[barTextIndex(b.kind, list_obj.text.len)];
-            if (child(r, t, k)) |x| r.drawBarText(t, x, b.label);
+            const t = &list_obj.text[barTextIndex(b.kind, list_obj.text)];
+            if (child(r, list_obj, t, k)) |x| r.drawBarText(t, x, b.label);
         }
         if (b.kind == .song or b.kind == .missing) {
             // level: unknown first, then the five difficulties.
             const li: usize = @intCast(std.math.clamp(b.difficulty, 0, 5));
             if (li < list_obj.level.len) {
                 const o = &list_obj.level[li];
-                if (child(r, o, k)) |x| r.drawValue(o, x, b.level);
+                if (child(r, list_obj, o, k)) |x| r.drawValue(o, x, b.level);
             }
             if (b.clear < list_obj.lamp.len) {
                 const o = &list_obj.lamp[b.clear];
-                if (child(r, o, k)) |x| r.blit(&o.src, r.frameOf(&o.src), x, o.blend, o.center, null);
+                if (child(r, list_obj, o, k)) |x| r.blit(&o.src, r.frameOf(&o.src), x, o.blend, o.center, null);
             }
             if (b.has_ln and list_obj.label.len > 0) {
                 const o = &list_obj.label[0];
-                if (child(r, o, k)) |x| r.blit(&o.src, r.frameOf(&o.src), x, o.blend, o.center, null);
+                if (child(r, list_obj, o, k)) |x| r.blit(&o.src, r.frameOf(&o.src), x, o.blend, o.center, null);
             }
         }
     }
@@ -950,9 +951,13 @@ test "a bar's row wraps around the list, the center showing the cursor" {
     try std.testing.expectEqual(@as(usize, 0), barRow(4, 9, 8, 5));
 }
 
-test "a short text list falls back on its first entry" {
-    try std.testing.expectEqual(@as(usize, 4), barTextIndex(.folder, 11));
-    try std.testing.expectEqual(@as(usize, 0), barTextIndex(.folder, 2));
+test "a short or gapped text list falls back on its first entry" {
+    const placed: m.Object = .{ .keys = &.{.{}} };
+    var texts: [11]m.Object = @splat(placed);
+    try std.testing.expectEqual(@as(usize, 4), barTextIndex(.folder, &texts));
+    try std.testing.expectEqual(@as(usize, 0), barTextIndex(.folder, texts[0..2]));
+    texts[4] = .{};
+    try std.testing.expectEqual(@as(usize, 0), barTextIndex(.folder, &texts));
 }
 
 pub fn drawStatic(g: *gfx.Gfx, skin: *m.Skin, st: *State, now_ms: i64) void {
