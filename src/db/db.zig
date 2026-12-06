@@ -320,8 +320,8 @@ fn scanWorker(ud: ?*anyopaque) callconv(.c) c_int {
         if (i >= w.jobs.len) return 0;
         if (canceled(w.cancel)) return 0;
         const job = &w.jobs[i];
-        job.bytes = fs.readAlloc(w.gpa, w.io, job.path, 1 << 26) catch continue;
-        job.chart = core.parse(w.gpa, .of(job.path), job.bytes, .{}) catch continue;
+        job.bytes = fs.readChart(w.gpa, w.io, job.path) catch continue;
+        job.chart = core.parse(w.gpa, .of(job.path), job.bytes, .{ .unlimited = true }) catch continue;
         if (w.progress) |p| _ = p.fetchAdd(1, .monotonic);
     }
 }

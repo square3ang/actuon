@@ -13,6 +13,8 @@ pub const Options = struct {
     /// Fixed #RANDOM results (replay/seek). Missing entries fall back to `seed`.
     selected_random: ?[]const i32 = null,
     seed: u64 = 0,
+    /// Lifts the memory cap, for charts the player chose to load; anything parsing uploads keeps it.
+    unlimited: bool = false,
 };
 
 pub const Error = error{ NoBpm, BadRandom, TooBig, OutOfMemory };
@@ -94,6 +96,7 @@ fn nodeAtOrBelow(tree: *Tree, section: f64) ?*Tree.Node {
 
 const Timelines = struct {
     arena: *std.heap.ArenaAllocator,
+    unlimited: bool = false,
     // Lines of one measure may give their points in any order, so points go in a tree, not a shifted list.
     tree: Tree = .{},
     len: usize = 0,
@@ -132,7 +135,7 @@ const Timelines = struct {
 
     fn get(self: *Timelines, section: f64) !*Tl {
         // Every note, LN, span and sound starts by getting its point, so this one check bounds all the arena holds.
-        if (self.arena.queryCapacity() >= max_bytes) return error.TooBig;
+        if (!self.unlimited and self.arena.queryCapacity() >= max_bytes) return error.TooBig;
         if (self.tree.getEntryFor(section).node) |node| return Tl.of(node);
         // The point at section 0 comes first, so a new point always has one below it.
         const lower = Tl.of(nodeBelow(std.math.order, &self.tree, section).?);
@@ -565,7 +568,7 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8, opts: Options) Error!Chart
     };
     if (chart.judgerank <= 0) chart.judgerank = 75;
 
-    try build(&d, maxsec);
+    try build(&d, maxsec, opts.unlimited);
     return chart;
 }
 
@@ -582,7 +585,7 @@ fn each(d: *Decoder, line: []const u8, ctx: anytype, f: anytype) !void {
     }
 }
 
-fn build(d: *Decoder, maxsec: usize) !void {
+fn build(d: *Decoder, maxsec: usize, unlimited: bool) !void {
     const a = d.a;
     const chart = d.chart;
 
@@ -609,7 +612,7 @@ fn build(d: *Decoder, maxsec: usize) !void {
 
     const base_tl = try a.create(Tl);
     base_tl.* = .{ .section = 0, .time = 0, .micro = 0, .bpm = chart.bpm };
-    var tls: Timelines = .{ .arena = &chart.arena };
+    var tls: Timelines = .{ .arena = &chart.arena, .unlimited = unlimited };
     tls.add(base_tl);
 
     const cassign: *const [18]i8 = switch (d.mode) {
@@ -1162,13 +1165,16 @@ test "the later of two BPM changes at one position wins" {
     try std.testing.expectEqual(@as(i64, 6_000_000), c.notes[0].time_us);
 }
 
-test "a chart that would fill the memory cap is refused" {
+test "a chart that would fill the memory cap is refused, unless unlimited" {
     const gpa = std.testing.allocator;
     var points: std.ArrayList(u8) = .empty;
     defer points.deinit(gpa);
     try points.appendSlice(gpa, "#BPM 120\n#WAV01 a.wav\n#00101:");
     try points.appendNTimes(gpa, '1', 2 * Timelines.max_bytes / 64);
     try std.testing.expectError(error.TooBig, parse(gpa, points.items, .{}));
+    var c = try parse(gpa, points.items, .{ .unlimited = true });
+    defer c.deinit();
+    try std.testing.expect(c.timelines.len > Timelines.max_bytes / 64);
 
     // Each line reuses the same two points and slots but still makes an LN and its span.
     var lns: std.ArrayList(u8) = .empty;

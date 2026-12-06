@@ -144,6 +144,19 @@ pub fn skipPastNotes(chart: *const core.types.Chart, first: usize, t: i64) usize
     return i;
 }
 
+/// Notes of one kind on one lane in the same pixel row overdraw each other, so only the first is drawn:
+/// a slow section of a dense chart would otherwise send more quads than the frame's GPU upload holds.
+pub const RowSkip = struct {
+    last: [core.types.max_lanes]i32 = @splat(std.math.minInt(i32)),
+
+    pub fn seen(s: *RowSkip, lane: u8, y_px: f32) bool {
+        const row = std.math.lossyCast(i32, @floor(y_px));
+        if (s.last[lane] == row) return true;
+        s.last[lane] = row;
+        return false;
+    }
+};
+
 pub fn laneOrder(mode: core.types.Mode, scratch_right: bool, out: *[core.types.max_lanes]u8) u8 {
     const n = mode.keys();
     switch (mode) {
@@ -335,6 +348,8 @@ fn drawNotes(g: *gfx.Gfx, v: *View, l: *const Lanes, chart: *const core.types.Ch
     const t = sc.t;
     v.first_note = skipPastNotes(chart, v.first_note, t);
     const nh: f32 = 11 * u;
+    var note_rows: RowSkip = .{};
+    var mine_rows: RowSkip = .{};
     for (chart.notes[v.first_note..], v.first_note..) |note, i| {
         const yy = l.judge_y - sc.share(note.time_us, note.y) * l.lane_h;
         if (yy < top_y - nh and note.kind != .ln_start) {
@@ -347,9 +362,10 @@ fn drawNotes(g: *gfx.Gfx, v: *View, l: *const Lanes, chart: *const core.types.Ch
         const col = noteColor(l.mode, lane);
         switch (note.kind) {
             .normal => if (v.render_state[i] == 0) {
+                if (note_rows.seen(lane, yy)) continue;
                 drawNote(g, l.xs[lane], yy - nh, l.ws[lane], nh, col);
             } else if (mark and yy < l.judge_y) g.rect(l.xs[lane] + 1, yy - nh, l.ws[lane] - 1, nh, col.alpha(70)),
-            .mine => if (v.render_state[i] == 0) {
+            .mine => if (v.render_state[i] == 0 and !mine_rows.seen(lane, yy)) {
                 g.rect(l.xs[lane] + 1, yy - nh * 0.7, l.ws[lane] - 1, nh * 0.5, gfx.danger);
             },
             .ln_start => {
@@ -713,6 +729,19 @@ fn drawDeck(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapsho
     drawNotesGraph(g, v, nx, graph_y, b_w, graph_h, frac);
     drawJudgeCounts(g, snap, nx + b_w + gap, graph_y, c_w, graph_h);
     drawTag(g, s, x, w, stage_y);
+}
+
+test "notes sharing a pixel row on a lane draw once, so a dense frame stays within the upload" {
+    var rows: RowSkip = .{};
+    // A million notes from y 600 down to 300 on one lane draw one quad per row, 301; another lane counts apart.
+    var drawn: usize = 0;
+    for (0..1_000_000) |i| {
+        if (!rows.seen(0, 600 - @as(f32, @floatFromInt(i)) * 0.0003)) drawn += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 301), drawn);
+    try std.testing.expect(!rows.seen(1, 300.2));
+    try std.testing.expect(rows.seen(1, 300.9));
+    try std.testing.expect(!rows.seen(0, std.math.nan(f32)));
 }
 
 test "a target's EX and the pace against it" {

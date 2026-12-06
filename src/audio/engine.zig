@@ -27,7 +27,8 @@ pub fn usToFrames(us: i64, rate: u32) i64 {
     return @intCast(std.math.clamp(f, std.math.minInt(i64), std.math.maxInt(i64)));
 }
 
-pub const Sched = struct { frame: i64, wav: i32, start: u32 = 0, len: u32 = 0, key: bool = false };
+/// `premixed` sounds already carry their key and BGM volume.
+pub const Sched = struct { frame: i64, wav: i32, start: u32 = 0, len: u32 = 0, key: bool = false, premixed: bool = false };
 
 const Voice = struct {
     data: []const f32 = &.{}, // stereo interleaved
@@ -564,7 +565,7 @@ pub const Engine = struct {
         while (e.sched_pos < e.schedule.len and e.schedule[e.sched_pos].frame < f1) : (e.sched_pos += 1) {
             const s = e.schedule[e.sched_pos];
             const delay: u32 = if (s.frame > f0) @intCast(s.frame - f0) else 0;
-            e.startVoice(s.wav, s.start, s.len, delay, if (s.key) key_gain else bg_gain);
+            e.startVoice(s.wav, s.start, s.len, delay, if (s.premixed) 1 else if (s.key) key_gain else bg_gain);
         }
         for (&e.voices) |*v| {
             if (v.data.len == 0) continue;
@@ -580,6 +581,29 @@ pub const Engine = struct {
             if (v.pos >= v.data.len) v.data = &.{};
         }
         e.frame.store(f1, .release);
+    }
+
+    /// Renders `schedule` offline under the live voice rules, for charts too dense to mix in real time.
+    pub fn premix(gpa: std.mem.Allocator, rate: u32, samples: []const decode.Sample, schedule: []const Sched, frames: usize, key_gain: f32, bg_gain: f32) ![]f32 {
+        const e = try Engine.create(gpa);
+        defer e.destroy();
+        e.rate = rate;
+        e.key_gain.store(key_gain, .monotonic);
+        e.bg_gain.store(bg_gain, .monotonic);
+        e.load(samples, schedule, 0);
+        const out = try gpa.alloc(f32, frames * 2);
+        var done: usize = 0;
+        while (done < frames) {
+            // A sound retriggered within one call would overwrite its earlier start, so each call stops at the next sound.
+            var n: usize = @min(frames - done, feed_max);
+            var k = e.sched_pos;
+            while (k < schedule.len and schedule[k].frame == @as(i64, @intCast(done))) k += 1;
+            if (k < schedule.len) n = @min(n, @as(usize, @intCast(schedule[k].frame - @as(i64, @intCast(done)))));
+            e.mixSong(n);
+            @memcpy(out[done * 2 ..][0 .. n * 2], e.song_buf[0 .. n * 2]);
+            done += n;
+        }
+        return out;
     }
 
     /// Stretches `n` frames to `frames` with ends aligned, so buffers join without resampler state.

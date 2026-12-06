@@ -9,6 +9,11 @@ pub fn readAlloc(gpa: std.mem.Allocator, io: Io, path: []const u8, limit: usize)
     return Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit));
 }
 
+/// Charts are read whole at any size: a dense one can run to hundreds of MiB.
+pub fn readChart(gpa: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+    return Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+}
+
 pub fn create(io: Io, path: []const u8) !Io.File {
     return Dir.cwd().createFile(io, path, .{});
 }

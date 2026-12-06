@@ -9,14 +9,12 @@ const session = @import("../game/session.zig");
 const clip_us = 12_000_000;
 const fade_in_us = 300_000;
 const fade_out_us = 1_500_000;
-/// Real charts are well under a megabyte; past this one is broken or hostile.
-const max_chart_bytes = 8 << 20;
 const max_sound_bytes = 64 << 20;
 
 const Hit = struct { time_us: i64, wav: i32, start_us: i64, dur_us: i64 };
 
 pub fn render(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rate: u32, cancel: *const std.atomic.Value(bool)) ![]f32 {
-    const bytes = try fs.readAlloc(gpa, io, path, max_chart_bytes);
+    const bytes = try fs.readChart(gpa, io, path);
     defer gpa.free(bytes);
     var chart = try session.Session.parseBytes(gpa, path, bytes, null, 0);
     defer chart.deinit();
@@ -237,11 +235,6 @@ test "a chart's sounds become a faded clip, and a huge or soundless chart is ref
     cancel.store(true, .release);
     try std.testing.expectError(error.Canceled, render(gpa, io, chart, 1000, &cancel));
 
-    const huge = try gpa.alloc(u8, max_chart_bytes + 1);
-    defer gpa.free(huge);
-    @memset(huge, '#');
-    try fs.write(io, chart, huge);
-    try std.testing.expectError(error.StreamTooLong, render(gpa, io, chart, 1000, &cancel));
     try fs.write(io, chart, "\x00\xff#WAVZZ\n#99999:ZZ\n#BPM -0\n");
     if (render(gpa, io, chart, 1000, &cancel)) |x| {
         gpa.free(x);

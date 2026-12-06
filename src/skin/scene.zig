@@ -608,6 +608,8 @@ fn drawNotes(r: *const m.Renderer, s: *Session, view: *play.View, snap: *const S
     drawAssistLines(r, chart, sc, cfg, aids);
     view.first_note = play.skipPastNotes(chart, view.first_note, t);
     const base: m.Key = .{};
+    var note_rows: play.RowSkip = .{};
+    var mine_rows: play.RowSkip = .{};
     for (chart.notes[view.first_note..], view.first_note..) |note, i| {
         const lane_rect = notes.lane[note.lane] orelse continue;
         const judge_y = lane_rect[1] - r.ctx.lift_px;
@@ -631,10 +633,11 @@ fn drawNotes(r: *const m.Renderer, s: *Session, view: *play.View, snap: *const S
             .normal => if (yy <= hidden_y) {
                 // MARK NOTE leaves a hit note's ghost until it reaches the line.
                 if (view.render_state[i] == 0) {
+                    if (note_rows.seen(note.lane, k.y * r.sy)) continue;
                     r.blit(&notes.note[note.lane], r.frameOf(&notes.note[note.lane]), k, 1, 0, null);
                 } else if (aids.mark_note) r.g.rect(k.x * r.sx, k.y * r.sy, k.w * r.sx, k.h * r.sy, gfx.white.alpha(70));
             },
-            .mine => if (view.render_state[i] == 0 and yy <= hidden_y) r.blit(&notes.mine[note.lane], r.frameOf(&notes.mine[note.lane]), k, 1, 0, null),
+            .mine => if (view.render_state[i] == 0 and yy <= hidden_y and !mine_rows.seen(note.lane, k.y * r.sy)) r.blit(&notes.mine[note.lane], r.frameOf(&notes.mine[note.lane]), k, 1, 0, null),
             .ln_start => {
                 if (note.pair < 0) continue;
                 const pair: usize = @intCast(note.pair);
