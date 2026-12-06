@@ -222,14 +222,14 @@ pub const Session = struct {
     }
 
     pub fn parseFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, selected: ?[]const i32, seed: u64) !Chart {
-        const data = try fs.readAlloc(gpa, io, path, 1 << 28);
+        const data = try fs.readChart(gpa, io, path);
         defer gpa.free(data);
         return parseBytes(gpa, path, data, selected, seed);
     }
 
     /// `path` only picks the format.
     pub fn parseBytes(gpa: std.mem.Allocator, path: []const u8, data: []const u8, selected: ?[]const i32, seed: u64) !Chart {
-        return core.parse(gpa, .of(path), data, .{ .selected_random = selected, .seed = seed });
+        return core.parse(gpa, .of(path), data, .{ .selected_random = selected, .seed = seed, .unlimited = true });
     }
 
     const LoadJob = struct {
