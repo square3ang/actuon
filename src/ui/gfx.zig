@@ -933,6 +933,14 @@ pub const Gfx = struct {
         if (label.len > 0) _ = g.text(label, x + 10 * u, y + 4 * u, g.scaled(12), dim);
     }
 
+    pub fn ghost(g: *Gfx, x: f32, y: f32, w: f32, h: f32, label: []const u8, size: u16, col: Color, hover_col: Color) bool {
+        const u = g.h / 720;
+        const hover = g.hit(x, y, w, h);
+        if (hover) g.round(x, y, w, h, 6 * u, rule.alpha(160));
+        g.textCentered(label, x + w / 2, y + (h - @as(f32, @floatFromInt(size)) * 1.3) / 2, size, if (hover) hover_col else col);
+        return g.clickIn(x, y, w, h);
+    }
+
     pub fn digits(g: *Gfx, right: f32, y: f32, size: u16, cells: u8, value: u64, col: Color) void {
         const cell = g.measure("0", size);
         var v = value;

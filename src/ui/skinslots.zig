@@ -223,13 +223,9 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
 
     _ = g.text(tr("Skin"), px + 18 * u, 28 * u, g.scaled(24), if (a.set.inside) gfx.white else gfx.dim);
     const open_label = tr("Open folder");
-    const open_w = g.measure(open_label, g.scaled(13)) + 22 * u;
-    const open_x = px + pw - 16 * u - open_w;
-    const open_y = 26 * u;
-    const open_h = 28 * u;
-    g.round(open_x, open_y, open_w, open_h, 6 * u, if (g.hit(open_x, open_y, open_w, open_h)) gfx.rule else gfx.well);
-    g.textCentered(open_label, open_x + open_w / 2, open_y + 6 * u, g.scaled(13), gfx.white);
-    if (g.clickIn(open_x, open_y, open_w, open_h)) {
+    const open_w = g.measure(open_label, g.scaled(13)) + 20 * u;
+    const open_x = px + pw - 14 * u - open_w;
+    if (g.ghost(open_x, 26 * u, open_w, 28 * u, open_label, g.scaled(13), gfx.sky, gfx.white)) {
         a.sfx(.confirm);
         settings.openSkinsFolder(a);
     }
@@ -275,13 +271,9 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     _ = g.text(tr("PER-SCREEN OVERRIDES & OPTIONS"), px + 18 * u, 146 * u, g.scaled(12), gfx.dim);
     if (hasOverrides(&a.cfg)) {
         const reset_label = tr("Reset all overrides");
-        const reset_w = g.measure(reset_label, g.scaled(12)) + 18 * u;
-        const reset_x = px + pw - 16 * u - reset_w;
-        const reset_y = 141 * u;
-        const reset_h = 24 * u;
-        g.round(reset_x, reset_y, reset_w, reset_h, 6 * u, if (g.hit(reset_x, reset_y, reset_w, reset_h)) gfx.rule else gfx.well);
-        g.textCentered(reset_label, reset_x + reset_w / 2, reset_y + 4 * u, g.scaled(12), gfx.white);
-        if (g.clickIn(reset_x, reset_y, reset_w, reset_h)) resetOverrides(a);
+        const reset_w = g.measure(reset_label, g.scaled(12)) + 16 * u;
+        const reset_x = px + pw - 14 * u - reset_w;
+        if (g.ghost(reset_x, 141 * u, reset_w, 24 * u, reset_label, g.scaled(12), gfx.amber, gfx.white)) resetOverrides(a);
     }
 
     var buf: [1024]u8 = undefined;
@@ -313,9 +305,18 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         } else if (hover) g.round(rx, y, rw, rh, 8 * u, gfx.rule);
 
         const ox = rx + rw - 8 * u - options_w;
-        g.round(ox, y + 4 * u, options_w, rh - 8 * u, 6 * u, if (g.hit(ox, y, options_w, rh)) gfx.rule else gfx.well);
-        g.textCentered(tr("Options"), ox + options_w / 2, y + (rh - 18 * u) / 2, g.scaled(13), gfx.white);
-        if (g.clickIn(ox, y, options_w, rh)) {
+        const oy = y + 4 * u;
+        const oh = rh - 8 * u;
+        const opt_hover = g.hit(ox, oy, options_w, oh);
+        if (on) {
+            g.round(ox, oy, options_w, oh, 6 * u, gfx.white.alpha(if (opt_hover) 58 else 28));
+            g.textCentered(tr("Options"), ox + options_w / 2, oy + (oh - @as(f32, @floatFromInt(g.scaled(13))) * 1.3) / 2, g.scaled(13), gfx.white);
+            if (g.clickIn(ox, oy, options_w, oh)) {
+                s.row = i + 1;
+                a.set.inside = true;
+                openOptions(a, i);
+            }
+        } else if (g.ghost(ox, oy, options_w, oh, tr("Options"), g.scaled(13), gfx.sky.alpha(190), gfx.white)) {
             s.row = i + 1;
             a.set.inside = true;
             openOptions(a, i);

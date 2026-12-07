@@ -310,8 +310,15 @@ test "a click does not reach the list under an overlay" {
     const a = try t.open();
     defer t.close(a);
     a.g.clicked = true;
+    try std.testing.expect(!overlayClick(&a.sel, a.g.clicked));
     blockClickUnderOverlay(a);
     try std.testing.expect(a.g.clicked);
+    a.sel.options_open = true;
+    try std.testing.expect(overlayClick(&a.sel, a.g.clicked));
+    blockClickUnderOverlay(a);
+    try std.testing.expect(!a.g.clicked);
+    a.sel.options_open = false;
+    a.g.clicked = true;
     a.practice.open = true;
     blockClickUnderOverlay(a);
     try std.testing.expect(!a.g.clicked);
@@ -1005,41 +1012,108 @@ fn clearSearch(a: *App) void {
     reload(a);
 }
 
-fn drawPill(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, label: []const u8, fill: gfx.Color, hover_fill: gfx.Color, text_col: gfx.Color) bool {
-    const u = g.h / 720;
-    const hover = g.hit(x, y, w, h);
-    g.round(x, y, w, h, 7 * u, if (hover) hover_fill else fill);
-    const sz = g.scaled(13);
-    g.textCentered(label, x + w / 2, centeredY(y, h, sz), sz, text_col);
-    return g.clickIn(x, y, w, h);
-}
-
 fn drawHeader(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    const by = 10 * u;
-    const bh = 30 * u;
+    const bar_h = 46 * u;
+    g.rect(0, 0, g.w, bar_h, gfx.well.alpha(185));
+    g.rect(0, bar_h, g.w, 1, gfx.white.alpha(16));
+
+    const by = 9 * u;
+    const bh = 28 * u;
+    const sz = g.scaled(13);
+
+    var rx = g.w - 14 * u;
+    const set_label = tr("Settings");
+    const set_w = g.measure(set_label, sz) + 18 * u;
+    rx -= set_w;
+    if (g.ghost(rx, by, set_w, bh, set_label, sz, gfx.dim, gfx.white)) {
+        a.sfxOr(a.sfx_option_open, .confirm);
+        a.scene = .settings;
+    }
+
+    const vs_label = tr("Versus");
+    const vs_w = g.measure(vs_label, sz) + 18 * u;
+    rx -= vs_w + 4 * u;
+    if (g.ghost(rx, by, vs_w, bh, vs_label, sz, gfx.dim, gfx.white)) {
+        a.sfx(.confirm);
+        versus.openScreen(a);
+    }
+
+    rx -= 10 * u;
+    g.rect(rx, by + 6 * u, 1, bh - 12 * u, gfx.white.alpha(26));
+    rx -= 10 * u;
+
+    var mode_buf: [64]u8 = undefined;
+    var mode_full: [72]u8 = undefined;
+    const mode_text = std.fmt.bufPrint(&mode_full, "{s} v", .{i18n.bufPrint(&mode_buf, "Mode: {s}", .{mode_filters[s.mode_filter].name}) catch ""}) catch "";
+    const mode_w = g.measure(mode_text, sz) + 18 * u;
+    rx -= mode_w;
+    if (s.drop.open and s.drop_kind == .mode) s.drop.anchor(by, bh + 4 * u, rx + mode_w);
+    if (g.ghost(rx, by, mode_w, bh, mode_text, sz, if (s.mode_filter != 0) gfx.sky else gfx.dim, gfx.white)) openModeDrop(a);
+
+    var sort_buf: [64]u8 = undefined;
+    var sort_full: [72]u8 = undefined;
+    const sort_text = std.fmt.bufPrint(&sort_full, "{s} v", .{i18n.bufPrint(&sort_buf, "Sort: {s}", .{sortName(s.sort)}) catch ""}) catch "";
+    const sort_w = g.measure(sort_text, sz) + 18 * u;
+    rx -= sort_w + 4 * u;
+    if (s.drop.open and s.drop_kind == .sort) s.drop.anchor(by, bh + 4 * u, rx + sort_w);
+    if (g.ghost(rx, by, sort_w, bh, sort_text, sz, if (s.sort != 0) gfx.sky else gfx.dim, gfx.white)) openSortDrop(a);
+
+    rx -= 10 * u;
+    g.rect(rx, by + 6 * u, 1, bh - 12 * u, gfx.white.alpha(26));
+    rx -= 10 * u;
+
+    const active_search = s.searching or s.search.len > 0;
+    if (active_search) {
+        const sw = 220 * u;
+        rx -= sw;
+        g.round(rx, by, sw, bh, 6 * u, gfx.plate.alpha(230));
+        if (s.searching) g.rect(rx + 4 * u, by + bh - 2 * u, sw - 8 * u, 2 * u, gfx.accent);
+        const clear_w = 24 * u;
+        const clear_x = rx + sw - clear_w;
+        if (g.ghost(clear_x, by + 2 * u, clear_w - 2 * u, bh - 4 * u, "x", sz, gfx.dim, gfx.white)) {
+            clearSearch(a);
+            a.sfx(.back);
+        }
+        if (g.clickIn(rx, by, sw - clear_w, bh)) {
+            startSearch(a);
+            a.sfx(.confirm);
+        }
+        var sbuf: [256]u8 = undefined;
+        const stext = if (s.searching)
+            std.fmt.bufPrint(&sbuf, "{s}_", .{a.text.items}) catch a.text.items
+        else
+            s.search;
+        g.textClip(stext, rx + 10 * u, centeredY(by, bh, sz), sw - clear_w - 14 * u, sz, if (s.searching) gfx.cyan else gfx.white);
+    } else {
+        const search_label = tr("/ Search");
+        const sw = g.measure(search_label, sz) + 18 * u;
+        rx -= sw;
+        if (g.ghost(rx, by, sw, bh, search_label, sz, gfx.dim, gfx.white)) {
+            startSearch(a);
+            a.sfx(.confirm);
+        }
+    }
 
     var bx: f32 = 16 * u;
     if (s.logo == null) s.logo = gfx.loadTexture(g, @embedFile("logo"));
     if (s.logo) |t| {
-        const lw = 26 * u * t.w / t.h;
-        if (g.clickIn(bx, by + 2 * u, lw, 26 * u) and (s.view != .root or s.search.len > 0)) {
+        const lw = 24 * u * t.w / t.h;
+        if (g.clickIn(bx, by + 2 * u, lw, 24 * u) and (s.view != .root or s.search.len > 0)) {
             clearSearch(a);
             back(a, .root);
             a.sfx(.back);
         }
-        g.sprite(t, null, .{ .x = bx, .y = by + 2 * u, .w = lw, .h = 26 * u }, .{});
-        bx += lw + 12 * u;
+        g.sprite(t, null, .{ .x = bx, .y = by + 2 * u, .w = lw, .h = 24 * u }, .{});
+        bx += lw + 14 * u;
     }
 
-    const sx = g.w * 0.36;
-    const sw = g.w * 0.34;
-    const bc_max = sx - 12 * u - bx;
+    const bc_max = rx - 16 * u - bx;
     if (bc_max > 40 * u) {
-        const sz = g.scaled(14);
-        const ty = centeredY(by, bh, sz);
+        const bsz = g.scaled(14);
+        const ty = centeredY(by, bh, bsz);
         var parent_label: []const u8 = "";
         var cur_label: []const u8 = tr("Library");
         var parent_view: ?@TypeOf(s.view) = null;
@@ -1082,80 +1156,30 @@ fn drawHeader(a: *App) void {
         }
         var cx = bx;
         if (parent_view) |pv| {
-            const pw = @min(g.measure(parent_label, sz) + 12 * u, bc_max * 0.48);
+            const pw = @min(g.measure(parent_label, bsz) + 12 * u, bc_max * 0.48);
             const hover = g.hit(cx, by, pw, bh);
-            if (hover) g.round(cx, by + 2 * u, pw, bh - 4 * u, 6 * u, gfx.rule);
-            g.textClip(parent_label, cx + 6 * u, ty, pw - 12 * u, sz, if (hover) gfx.white else gfx.sky);
+            if (hover) g.round(cx, by + 2 * u, pw, bh - 4 * u, 6 * u, gfx.rule.alpha(160));
+            g.textClip(parent_label, cx + 6 * u, ty, pw - 12 * u, bsz, if (hover) gfx.white else gfx.sky);
             if (g.clickIn(cx, by, pw, bh)) {
                 back(a, pv);
                 a.sfx(.back);
             }
             cx += pw;
             if (cur_label.len > 0) {
-                _ = g.text(">", cx + 2 * u, ty, sz, gfx.dim);
-                cx += g.measure(">", sz) + 8 * u;
+                _ = g.text(">", cx + 2 * u, ty, bsz, gfx.steel);
+                cx += g.measure(">", bsz) + 8 * u;
             }
         }
-        if (cur_label.len > 0 and cx < sx - 16 * u) {
-            g.textClip(cur_label, cx, ty, sx - 12 * u - cx, sz, gfx.white);
+        if (cur_label.len > 0 and cx < rx - 16 * u) {
+            g.textClip(cur_label, cx, ty, rx - 16 * u - cx, bsz, gfx.white);
         }
-    }
-
-    const active_search = s.searching or s.search.len > 0;
-    const s_hover = g.hit(sx, by, sw, bh);
-    if (s.searching) {
-        g.round(sx - 1, by - 1, sw + 2, bh + 2, 8 * u, gfx.accent);
-    } else if (s_hover) {
-        g.round(sx - 1, by - 1, sw + 2, bh + 2, 8 * u, gfx.rule);
-    }
-    g.round(sx, by, sw, bh, 7 * u, gfx.well.alpha(225));
-    const clear_w: f32 = if (active_search) 26 * u else 0;
-    const clear_x = sx + sw - clear_w;
-    if (active_search) {
-        const chover = g.hit(clear_x, by, clear_w, bh);
-        if (chover) g.round(clear_x + 2 * u, by + 3 * u, clear_w - 4 * u, bh - 6 * u, 5 * u, gfx.rule);
-        g.textCentered("x", clear_x + clear_w / 2, centeredY(by, bh, g.scaled(13)), g.scaled(13), if (chover) gfx.white else gfx.dim);
-        if (g.clickIn(clear_x, by, clear_w, bh)) {
-            clearSearch(a);
-            a.sfx(.back);
-        }
-    }
-    if (g.clickIn(sx, by, sw - clear_w, bh)) {
-        startSearch(a);
-        a.sfx(.confirm);
-    }
-    const s_sz = g.scaled(14);
-    const s_ty = centeredY(by, bh, s_sz);
-    var sbuf: [256]u8 = undefined;
-    const stext = if (s.searching)
-        std.fmt.bufPrint(&sbuf, "{s}_", .{a.text.items}) catch a.text.items
-    else if (s.search.len > 0)
-        s.search
-    else
-        tr("Search charts... (/)");
-    g.textClip(stext, sx + 10 * u, s_ty, sw - clear_w - 18 * u, s_sz, if (s.searching) gfx.cyan else if (s.search.len > 0) gfx.white else gfx.dim);
-
-    const set_label = tr("Settings");
-    const vs_label = tr("Versus");
-    const p_sz = g.scaled(13);
-    const set_w = g.measure(set_label, p_sz) + 24 * u;
-    const vs_w = g.measure(vs_label, p_sz) + 24 * u;
-    const set_x = g.w - 14 * u - set_w;
-    const vs_x = set_x - 8 * u - vs_w;
-    if (drawPill(g, vs_x, by, vs_w, bh, vs_label, gfx.plate.alpha(225), gfx.rule, gfx.white)) {
-        a.sfx(.confirm);
-        versus.openScreen(a);
-    }
-    if (drawPill(g, set_x, by, set_w, bh, set_label, gfx.plate.alpha(225), gfx.rule, gfx.white)) {
-        a.sfxOr(a.sfx_option_open, .confirm);
-        a.scene = .settings;
     }
 
     if (s.download) |j| {
         const total = j.progress.total.load(.acquire);
         if (total > 0 and !j.extracting.load(.acquire)) {
             const frac = @as(f32, @floatFromInt(@min(j.progress.done.load(.acquire), total))) / @as(f32, @floatFromInt(total));
-            g.rect(10 * u, 45 * u, (g.w - 20 * u) * frac, 2 * u, gfx.accent);
+            g.rect(0, bar_h - 2 * u, g.w * frac, 2 * u, gfx.accent);
         }
     }
 }
@@ -1177,9 +1201,8 @@ fn drawStatusPill(a: *App) void {
     const pw = @min(g.measure(msg, sz) + 28 * u, g.w * 0.5);
     const ph = 24 * u;
     const px = (g.w - pw) / 2;
-    const py = 46 * u;
-    g.round(px - 1, py - 1, pw + 2, ph + 2, 12 * u, gfx.rule);
-    g.round(px, py, pw, ph, 11 * u, gfx.well.alpha(235));
+    const py = 52 * u;
+    g.round(px, py, pw, ph, 12 * u, gfx.well.alpha(225));
     g.textClip(msg, px + 14 * u, centeredY(py, ph, sz), pw - 28 * u, sz, if (s.scan_thread != null) gfx.dim else gfx.sky);
 }
 
@@ -1187,23 +1210,7 @@ fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    const hy = 54 * u;
-    const hh = 28 * u;
-    const hx = wheel_x + 24 * u;
-    const hw = g.w - 14 * u - hx;
-    const gap = 8 * u;
-    const tw = (hw - gap) / 2;
-    var sort_buf: [64]u8 = undefined;
-    var mode_buf: [64]u8 = undefined;
-    var sort_full: [72]u8 = undefined;
-    var mode_full: [72]u8 = undefined;
-    const sort_text = std.fmt.bufPrint(&sort_full, "{s} v", .{i18n.bufPrint(&sort_buf, "Sort: {s}", .{sortName(s.sort)}) catch ""}) catch "";
-    const mode_text = std.fmt.bufPrint(&mode_full, "{s} v", .{i18n.bufPrint(&mode_buf, "Mode: {s}", .{mode_filters[s.mode_filter].name}) catch ""}) catch "";
-    if (s.drop.open and s.drop_kind == .sort) s.drop.anchor(hy, hh, hx + tw);
-    if (s.drop.open and s.drop_kind == .mode) s.drop.anchor(hy, hh, hx + tw + gap + tw);
-    if (drawPill(g, hx, hy, tw, hh, sort_text, gfx.plate.alpha(225), gfx.rule, gfx.white)) openSortDrop(a);
-    if (drawPill(g, hx + tw + gap, hy, tw, hh, mode_text, gfx.plate.alpha(225), gfx.rule, gfx.white)) openModeDrop(a);
-    const top = 92 * u;
+    const top = 52 * u;
     const mid = (top + dock_y) / 2;
     const row_h = 54 * u;
     const scroll_now = c.SDL_GetTicksNS();
@@ -1288,9 +1295,9 @@ fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
     const u = g.h / 720;
     const lx = 14 * u;
     const lw = wheel_x - 22 * u;
-    const jack_w = @min(lw, 310 * u);
+    const jack_w = @min(lw, 355 * u);
     const jack_h = jack_w * 0.75;
-    const jy = 54 * u;
+    const jy = 56 * u;
     g.round(lx, jy, jack_w, jack_h, 8 * u, gfx.plate);
     const jcx = lx + jack_w / 2;
     const jcy = jy + jack_h / 2;
@@ -1302,12 +1309,12 @@ fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
         g.textCentered(big, jcx, jcy - 44 * u, g.scaled(72), gfx.white.alpha(@intFromFloat(255 * level_alpha)));
     }
     drawJacketLayers(a, false, &jack_rect);
-    var iy = jy + jack_h + 6 * u;
+    var iy = jy + jack_h + 8 * u;
     if (s.rows.len > 0 and s.cursor < s.rows.len) {
         if (cur_song) |song| {
             iy = drawSongData(g, song, lx, iy, lw);
-            const strip_h = 68 * u;
-            const sh = @min(dock_y - iy - strip_h - 12 * u, 86 * u);
+            const strip_h = 34 * u;
+            const sh = @min(dock_y - iy - strip_h - 8 * u, 88 * u);
             if (sh > 56 * u) {
                 const lamp = clearColor(song.clear);
                 g.panel(lx, iy, lw, sh, "BEST");
@@ -1323,42 +1330,52 @@ fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
                 }
                 iy += sh + 6 * u;
             }
-            const bh = 30 * u;
-            const gap = 6 * u;
-            if (iy + bh * 2 + gap <= dock_y - 4 * u) {
-                const bw4 = (lw - gap * 3) / 4;
-                if (drawPill(g, lx, iy, bw4, bh, tr("Play"), gfx.accent, gfx.mix(gfx.accent, gfx.white, 0.15), gfx.white)) startSong(a, song);
-                if (drawPill(g, lx + (bw4 + gap), iy, bw4, bh, tr("Practice"), gfx.plate.alpha(230), gfx.rule, gfx.white)) {
+            const bh = 28 * u;
+            if (iy + bh <= dock_y - 4 * u) {
+                const bsz = g.scaled(13);
+                var ax = lx;
+                const gap = 4 * u;
+                const pr_label = tr("Practice");
+                const pr_w = g.measure(pr_label, bsz) + 18 * u;
+                if (g.ghost(ax, iy, pr_w, bh, pr_label, bsz, gfx.dim, gfx.white)) {
                     a.sfx(.confirm);
                     practice.open(a, song);
                 }
-                const fav_fill = if (song.favorite) gfx.amber.alpha(200) else gfx.plate.alpha(230);
-                const fav_hover = if (song.favorite) gfx.amber else gfx.rule;
-                if (drawPill(g, lx + (bw4 + gap) * 2, iy, bw4, bh, tr("Fav"), fav_fill, fav_hover, if (song.favorite) gfx.well else gfx.white)) {
+                ax += pr_w + gap;
+
+                const replays = replaysOf(a, song.sha256);
+                if (replays > 0) {
+                    var rep_buf: [32]u8 = undefined;
+                    var rep_full: [40]u8 = undefined;
+                    const rep_label = std.fmt.bufPrint(&rep_full, "{s} v", .{i18n.bufPrint(&rep_buf, "Replay: {d}/{d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch ""}) catch "";
+                    const rep_w = g.measure(rep_label, bsz) + 18 * u;
+                    if (s.drop.open and s.drop_kind == .replay) s.drop.anchor(iy, bh, ax + rep_w);
+                    if (g.ghost(ax, iy, rep_w, bh, rep_label, bsz, gfx.sky, gfx.white)) openReplayDrop(a, replays);
+                    ax += rep_w + gap;
+                }
+
+                const fav_label = tr("Favorite");
+                const fav_w = g.measure(fav_label, bsz) + 18 * u;
+                if (g.ghost(ax, iy, fav_w, bh, fav_label, bsz, if (song.favorite) gfx.amber else gfx.dim, if (song.favorite) gfx.amber else gfx.white)) {
                     a.sfx(.adjust);
                     toggleFavorite(a, song);
                 }
-                if (drawPill(g, lx + (bw4 + gap) * 3, iy, bw4, bh, "IR", gfx.plate.alpha(230), gfx.rule, gfx.white)) {
+                ax += fav_w + gap;
+
+                const ir_w = g.measure("IR", bsz) + 18 * u;
+                if (g.ghost(ax, iy, ir_w, bh, "IR", bsz, gfx.dim, gfx.white)) {
                     a.sfx(.confirm);
                     openRanking(a);
                 }
+                ax += ir_w + gap;
 
-                const ry = iy + bh + gap;
-                const bw2 = (lw - gap) / 2;
-                const replays = replaysOf(a, song.sha256);
-                var rep_buf: [32]u8 = undefined;
-                var rep_full: [40]u8 = undefined;
-                const rep_label = if (replays > 0)
-                    std.fmt.bufPrint(&rep_full, "{s} v", .{i18n.bufPrint(&rep_buf, "Replay: {d}/{d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch ""}) catch ""
-                else
-                    tr("No replay");
-                if (s.drop.open and s.drop_kind == .replay) s.drop.anchor(ry, bh, lx + bw2);
-                if (drawPill(g, lx, ry, bw2, bh, rep_label, gfx.plate.alpha(if (replays > 0) 230 else 140), if (replays > 0) gfx.rule else gfx.plate.alpha(140), if (replays > 0) gfx.white else gfx.dim) and replays > 0) {
-                    openReplayDrop(a, replays);
-                }
-                if (drawPill(g, lx + bw2 + gap, ry, bw2, bh, tr("Folder"), gfx.plate.alpha(230), gfx.rule, gfx.white)) {
-                    a.sfx(.confirm);
-                    setFolder(a, song.folder);
+                const fl_label = tr("Folder");
+                const fl_w = g.measure(fl_label, bsz) + 18 * u;
+                if (ax + fl_w <= lx + lw + 4 * u) {
+                    if (g.ghost(ax, iy, fl_w, bh, fl_label, bsz, gfx.dim, gfx.white)) {
+                        a.sfx(.confirm);
+                        setFolder(a, song.folder);
+                    }
                 }
             }
         } else {
@@ -1427,23 +1444,59 @@ fn drawDock(a: *App, dock_y: f32) void {
         return;
     }
 
+    const bar_h = g.h - dock_y;
+    g.rect(0, dock_y, g.w, bar_h, gfx.well.alpha(205));
+    g.rect(0, dock_y, g.w, 1, gfx.white.alpha(16));
+
+    const opt_label = tr("Options");
+    const opt_sz = g.scaled(14);
+    const opt_w = g.measure(opt_label, opt_sz) + 32 * u;
+    const opt_h = 34 * u;
+    const opt_x = g.w - 16 * u - opt_w;
+    const opt_y = dock_y + (bar_h - opt_h) / 2;
+    const opt_hover = g.hit(opt_x, opt_y, opt_w, opt_h);
+    g.round(opt_x, opt_y, opt_w, opt_h, 7 * u, if (opt_hover) gfx.mix(gfx.accent, gfx.white, 0.14) else gfx.accent);
+    g.textCentered(opt_label, opt_x + opt_w / 2, centeredY(opt_y, opt_h, opt_sz), opt_sz, gfx.white);
+    if (g.clickIn(opt_x, opt_y, opt_w, opt_h)) {
+        s.options_open = true;
+        s.options_row = 0;
+        a.sfxOr(a.sfx_option_open, .confirm);
+    }
+
+    var hint_rx = opt_x - 14 * u;
+    const hsz = g.scaled(12);
+    const hy = dock_y + (bar_h - 26 * u) / 2;
+    const esc_label = tr("Esc Back");
+    const esc_w = g.measure(esc_label, hsz) + 16 * u;
+    hint_rx -= esc_w;
+    if (g.ghost(hint_rx, hy, esc_w, 26 * u, esc_label, hsz, gfx.steel, gfx.white)) a.click_key = c.SDL_SCANCODE_ESCAPE;
+    if (selectedSong(s) != null) {
+        const tab_label = tr("Tab Actions");
+        const tab_w = g.measure(tab_label, hsz) + 16 * u;
+        hint_rx -= tab_w + 4 * u;
+        if (g.ghost(hint_rx, hy, tab_w, 26 * u, tab_label, hsz, gfx.steel, gfx.white)) a.click_key = c.SDL_SCANCODE_TAB;
+    }
+
     var green_buf: [16]u8 = undefined;
-    const OptCard = struct { label: []const u8, value: []const u8, row: ?u8 };
-    const cards = [_]OptCard{
+    const OptSeg = struct { label: []const u8, value: []const u8, row: ?u8 };
+    const segs = [_]OptSeg{
         .{ .label = "RANDOM", .value = random_names[cfg.random], .row = 0 },
         .{ .label = "GAUGE", .value = gauge_names[cfg.gauge_type], .row = 1 },
         .{ .label = "LN MODE", .value = ln_names[cfg.ln_mode], .row = 4 },
         .{ .label = "GREEN", .value = std.fmt.bufPrint(&green_buf, "{d} ms", .{cfg.green_ms}) catch "", .row = 5 },
         .{ .label = tr("AUTOPLAY"), .value = if (s.autoplay) "ON" else "OFF", .row = null },
-        .{ .label = "", .value = tr("Options >"), .row = 0 },
     };
-    const n: f32 = @floatFromInt(cards.len);
-    const tw = (g.w - 28 * u - 6 * u * (n - 1)) / n;
-    for (cards, 0..) |card, i| {
-        const x = 14 * u + (tw + 6 * u) * @as(f32, @floatFromInt(i));
-        const hover = g.hit(x, dock_y, tw, 44 * u);
-        if (g.clickIn(x, dock_y, tw, 44 * u)) {
-            if (card.row) |row| {
+    const left_max = @max(hint_rx - 24 * u, 300 * u);
+    const seg_w = @min(left_max / @as(f32, @floatFromInt(segs.len)), 164 * u);
+    const seg_y = dock_y + 6 * u;
+    const seg_h = bar_h - 12 * u;
+    for (segs, 0..) |seg, i| {
+        const x = 14 * u + seg_w * @as(f32, @floatFromInt(i));
+        if (i > 0) g.rect(x, dock_y + 12 * u, 1, bar_h - 24 * u, gfx.white.alpha(18));
+        const hover = g.hit(x + 2 * u, seg_y, seg_w - 4 * u, seg_h);
+        if (hover) g.round(x + 2 * u, seg_y, seg_w - 4 * u, seg_h, 6 * u, gfx.plate.alpha(200));
+        if (g.clickIn(x + 2 * u, seg_y, seg_w - 4 * u, seg_h)) {
+            if (seg.row) |row| {
                 s.options_open = true;
                 s.options_row = row;
                 a.sfxOr(a.sfx_option_open, .confirm);
@@ -1452,33 +1505,10 @@ fn drawDock(a: *App, dock_y: f32) void {
                 a.sfx(.adjust);
             }
         }
-        const auto_on = card.row == null and s.autoplay;
-        const fill = if (hover) gfx.rule else if (auto_on) gfx.accent.alpha(170) else gfx.plate.alpha(225);
-        g.round(x, dock_y, tw, 44 * u, 8 * u, fill);
-        if (card.label.len == 0) {
-            g.textCentered(card.value, x + tw / 2, centeredY(dock_y, 44 * u, g.scaled(15)), g.scaled(15), gfx.sky);
-        } else {
-            _ = g.text(card.label, x + 12 * u, dock_y + 5 * u, g.scaled(11), gfx.dim);
-            g.textClip(card.value, x + 12 * u, dock_y + 20 * u, tw - 20 * u, g.scaled(15), gfx.white);
-        }
+        const auto_on = seg.row == null and s.autoplay;
+        _ = g.text(seg.label, x + 12 * u, seg_y + 2 * u, g.scaled(11), if (auto_on) gfx.cyan else gfx.dim);
+        g.textClip(seg.value, x + 12 * u, seg_y + 17 * u, seg_w - 20 * u, g.scaled(14), if (auto_on) gfx.cyan else gfx.white);
     }
-
-    const on_song = selectedSong(s) != null;
-    var cmds: [5]Cmd = undefined;
-    var count: usize = 0;
-    cmds[count] = .{ .sc = c.SDL_SCANCODE_RETURN, .label = if (on_song) tr("Enter Play") else tr("Enter Open") };
-    count += 1;
-    if (on_song) {
-        cmds[count] = .{ .sc = c.SDL_SCANCODE_TAB, .label = tr("Tab Actions") };
-        count += 1;
-    }
-    cmds[count] = .{ .sc = c.SDL_SCANCODE_O, .label = tr("O Options") };
-    count += 1;
-    cmds[count] = .{ .sc = c.SDL_SCANCODE_SLASH, .label = tr("/ Search") };
-    count += 1;
-    cmds[count] = .{ .sc = c.SDL_SCANCODE_ESCAPE, .label = tr("Esc Back") };
-    count += 1;
-    drawCommands(a, cmds[0..count]);
 }
 
 pub const Cmd = struct { sc: u32, label: []const u8 };
@@ -1530,6 +1560,10 @@ fn tickBoard(a: *App, now_ms: u64) void {
     a.select_state.ir_board = s.board;
 }
 
+fn overlayClick(s: *const State, clicked: bool) bool {
+    return (s.actions_open or s.options_open) and clicked;
+}
+
 fn blockClickUnderOverlay(a: *App) void {
     if (a.practice.open or a.sel.actions_open or a.sel.options_open or a.sel.query != null) a.g.clicked = false;
 }
@@ -1537,7 +1571,7 @@ fn blockClickUnderOverlay(a: *App) void {
 pub fn draw(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
-    const overlay_click = g.clicked;
+    const overlay_click = overlayClick(s, g.clicked);
     blockClickUnderOverlay(a);
     const drop_click = s.drop.open and g.clicked;
     if (drop_click) g.clicked = false;
@@ -1566,7 +1600,7 @@ pub fn draw(a: *App) void {
 
     drawHeader(a);
     const wheel_x = g.w * 0.46;
-    const dock_y = g.h - 74 * u;
+    const dock_y = g.h - (if (a.cfg.beatoraja_select) @as(f32, 74) else 54) * u;
     drawWheel(a, wheel_x, dock_y);
     drawChartInfo(a, wheel_x, dock_y);
     drawDock(a, dock_y);

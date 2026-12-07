@@ -110,13 +110,9 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     g.panel(px, 18 * u, pw, help_y - 26 * u, "");
 
     const back_label = tr("< Back");
-    const back_w = g.measure(back_label, g.scaled(13)) + 20 * u;
-    const back_x = px + 16 * u;
-    const back_y = 26 * u;
-    const back_h = 28 * u;
-    g.round(back_x, back_y, back_w, back_h, 6 * u, if (g.hit(back_x, back_y, back_w, back_h)) gfx.rule else gfx.well);
-    g.textCentered(back_label, back_x + back_w / 2, back_y + 6 * u, g.scaled(13), gfx.white);
-    if (g.clickIn(back_x, back_y, back_w, back_h)) {
+    const back_w = g.measure(back_label, g.scaled(13)) + 16 * u;
+    const back_x = px + 14 * u;
+    if (g.ghost(back_x, 26 * u, back_w, 28 * u, back_label, g.scaled(13), gfx.sky, gfx.white)) {
         a.sfx(.back);
         close(a);
         return;

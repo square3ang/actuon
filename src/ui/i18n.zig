@@ -473,12 +473,10 @@ const rows = [_]Row{
     .{ "< Back", "< 뒤로", "< 戻る", "< 返回" },
     .{ "Enter or click: pick a skin   Left/Right: step   O: its options   Esc: back", "Enter·클릭: 스킨 고르기   좌우: 넘기기   O: 옵션   Esc: 뒤로", "Enter・クリック: スキン選択   左右: 切替   O: オプション   Esc: 戻る", "Enter/点击：选择皮肤   左右：切换   O：选项   Esc：返回" },
 
-    .{ "Search charts... (/)", "채보 검색... (/)", "譜面を検索... (/)", "搜索谱面... (/)" },
     .{ "Table", "난이도표", "難易度表", "难度表" },
     .{ "Sort: {s}", "정렬: {s}", "並び替え: {s}", "排序: {s}" },
     .{ "Mode: {s}", "모드: {s}", "モード: {s}", "模式: {s}" },
     .{ "Practice", "연습", "プラクティス", "练习" },
-    .{ "Fav", "즐겨찾기", "お気に入り", "收藏" },
     .{ "Replay: {d}/{d}", "리플레이: {d}/{d}", "リプレイ: {d}/{d}", "回放: {d}/{d}" },
     .{ "No replay", "리플레이 없음", "リプレイなし", "无回放" },
     .{ "Folder", "폴더", "フォルダ", "文件夹" },
@@ -493,10 +491,7 @@ const rows = [_]Row{
     .{ "Autoplay", "오토플레이", "オートプレイ", "自动演奏" },
     .{ "Assist options...", "어시스트 옵션...", "アシストオプション...", "辅助选项..." },
     .{ "All settings...", "전체 설정...", "すべての設定...", "全部设置..." },
-    .{ "Options >", "옵션 >", "オプション >", "选项 >" },
-    .{ "Enter Play", "Enter 플레이", "Enter プレイ", "Enter 游玩" },
     .{ "Tab Actions", "Tab 메뉴", "Tab メニュー", "Tab 操作" },
-    .{ "O Options", "O 옵션", "O オプション", "O 选项" },
     .{ "/ Search", "/ 검색", "/ 検索", "/ 搜索" },
     .{ "Left/Right changes values. Enter selects. Esc closes.", "좌우로 값을 바꾸고 Enter로 선택해요. Esc로 닫아요.", "左右で変更、Enterで決定、Escで閉じます。", "左右键调整，Enter 确认，Esc 关闭。" },
 };
