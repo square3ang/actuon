@@ -21,6 +21,7 @@ const session_mod = @import("../game/session.zig");
 const preview_mod = @import("../audio/preview.zig");
 const testing = @import("testing.zig");
 const settings = @import("settings.zig");
+const Drop = @import("dropdown.zig").Drop;
 const input = @import("../input/input.zig");
 const App = app_mod.App;
 
@@ -41,6 +42,8 @@ pub const State = struct {
     view: enum { root, library, folder, table, level, courses, favorites } = .root,
     table_url: []const u8 = "",
     table_buf: [1024]u8 = undefined,
+    table_name: []const u8 = "",
+    table_name_buf: [128]u8 = undefined,
     level: []const u8 = "",
     level_buf: [64]u8 = undefined,
     /// Empty means the root. Lives in folder_buf, because rows are rebuilt under it.
@@ -115,6 +118,14 @@ pub const State = struct {
     panel_seen: u8 = 0,
     pad_scroll: i8 = 0,
     pad_scroll_at_ms: u64 = 0,
+    drop: Drop = .{},
+    drop_kind: enum { none, sort, mode, replay } = .none,
+    drop_labels: [@max(sort_count, @max(mode_filters.len, max_replays))][]const u8 = @splat(""),
+    replay_label_bufs: [max_replays][32]u8 = undefined,
+    actions_open: bool = false,
+    actions_row: u8 = 0,
+    options_open: bool = false,
+    options_row: u8 = 0,
 };
 
 // Option names in the order of their config values, which are beatoraja's but for HS FIX.
@@ -912,32 +923,287 @@ fn updatePreview(a: *App) void {
     a.preview.tick(if (s.preview_len > 0) s.preview_buf[0..s.preview_len] else null, s.preview_from_chart, now);
 }
 
+fn sortName(i: u8) []const u8 {
+    return ([sort_count][]const u8{ tr("TITLE"), tr("ARTIST"), "BPM", tr("LENGTH"), tr("LEVEL"), "CLEAR", "EX", "MISS" })[i];
+}
+
+fn openSortDrop(a: *App) void {
+    const s = &a.sel;
+    if (s.drop.open and s.drop_kind == .sort) {
+        s.drop.open = false;
+        s.drop_kind = .none;
+        return;
+    }
+    for (0..sort_count) |i| s.drop_labels[i] = sortName(@intCast(i));
+    s.drop_kind = .sort;
+    s.drop.show(&a.g, s.drop_labels[0..sort_count], s.sort);
+    a.sfx(.confirm);
+}
+
+fn openModeDrop(a: *App) void {
+    const s = &a.sel;
+    if (s.drop.open and s.drop_kind == .mode) {
+        s.drop.open = false;
+        s.drop_kind = .none;
+        return;
+    }
+    for (mode_filters, 0..) |m, i| s.drop_labels[i] = m.name;
+    s.drop_kind = .mode;
+    s.drop.show(&a.g, s.drop_labels[0..mode_filters.len], s.mode_filter);
+    a.sfx(.confirm);
+}
+
+fn openReplayDrop(a: *App, replays: u8) void {
+    const s = &a.sel;
+    if (replays == 0) return;
+    if (s.drop.open and s.drop_kind == .replay) {
+        s.drop.open = false;
+        s.drop_kind = .none;
+        return;
+    }
+    const n: usize = @min(replays, max_replays);
+    for (0..n) |i| s.drop_labels[i] = i18n.bufPrint(&s.replay_label_bufs[i], "Replay: {d}/{d}", .{ i + 1, n }) catch "";
+    s.drop_kind = .replay;
+    s.drop.show(&a.g, s.drop_labels[0..n], replaySlot(s.replay_slot, replays));
+    a.sfx(.confirm);
+}
+
+fn chooseDrop(a: *App, i: usize) void {
+    const s = &a.sel;
+    const kind = s.drop_kind;
+    s.drop_kind = .none;
+    switch (kind) {
+        .sort => {
+            s.sort = @intCast(i);
+            reload(a);
+        },
+        .mode => {
+            s.mode_filter = @intCast(i);
+            s.cursor = 0;
+            reload(a);
+        },
+        .replay => {
+            s.replay_slot = @intCast(i);
+            if (selectedSong(s)) |song| playReplay(a, song);
+        },
+        .none => {},
+    }
+}
+
+fn startSearch(a: *App) void {
+    a.sel.searching = true;
+    a.startText(a.sel.search);
+}
+
+fn clearSearch(a: *App) void {
+    const s = &a.sel;
+    s.searching = false;
+    a.stopText();
+    a.text.clearRetainingCapacity();
+    if (s.search.len > 0) a.gpa.free(s.search);
+    s.search = "";
+    reload(a);
+}
+
+fn drawPill(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, label: []const u8, fill: gfx.Color, hover_fill: gfx.Color, text_col: gfx.Color) bool {
+    const u = g.h / 720;
+    const hover = g.hit(x, y, w, h);
+    g.round(x, y, w, h, 7 * u, if (hover) hover_fill else fill);
+    const sz = g.scaled(13);
+    g.textCentered(label, x + w / 2, centeredY(y, h, sz), sz, text_col);
+    return g.clickIn(x, y, w, h);
+}
+
 fn drawHeader(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
+    const by = 10 * u;
+    const bh = 30 * u;
+
+    var bx: f32 = 16 * u;
     if (s.logo == null) s.logo = gfx.loadTexture(g, @embedFile("logo"));
-    if (s.logo) |t| g.sprite(t, null, .{ .x = 26 * u, .y = 12 * u, .w = 32 * u * t.w / t.h, .h = 32 * u }, .{});
+    if (s.logo) |t| {
+        const lw = 26 * u * t.w / t.h;
+        if (g.clickIn(bx, by + 2 * u, lw, 26 * u) and (s.view != .root or s.search.len > 0)) {
+            clearSearch(a);
+            back(a, .root);
+            a.sfx(.back);
+        }
+        g.sprite(t, null, .{ .x = bx, .y = by + 2 * u, .w = lw, .h = 26 * u }, .{});
+        bx += lw + 12 * u;
+    }
+
+    const sx = g.w * 0.36;
+    const sw = g.w * 0.34;
+    const bc_max = sx - 12 * u - bx;
+    if (bc_max > 40 * u) {
+        const sz = g.scaled(14);
+        const ty = centeredY(by, bh, sz);
+        var parent_label: []const u8 = "";
+        var cur_label: []const u8 = tr("Library");
+        var parent_view: ?@TypeOf(s.view) = null;
+        switch (s.view) {
+            .root => {},
+            .library => if (s.library_root.len > 0) {
+                parent_label = tr("Library");
+                parent_view = .root;
+                cur_label = rootName(s.library_root);
+            } else {
+                parent_label = tr("Library");
+                parent_view = .root;
+                cur_label = "";
+            },
+            .folder => {
+                parent_label = if (s.library_root.len > 0) rootName(s.library_root) else tr("Library");
+                parent_view = .library;
+                cur_label = std.fs.path.basename(s.folder);
+            },
+            .table => {
+                parent_label = tr("Library");
+                parent_view = .root;
+                cur_label = if (s.table_name.len > 0) s.table_name else tr("Table");
+            },
+            .level => {
+                parent_label = if (s.table_name.len > 0) s.table_name else tr("Table");
+                parent_view = .table;
+                cur_label = s.level;
+            },
+            .favorites => {
+                parent_label = tr("Library");
+                parent_view = .root;
+                cur_label = tr("Favorites");
+            },
+            .courses => {
+                parent_label = tr("Library");
+                parent_view = .root;
+                cur_label = tr("Courses");
+            },
+        }
+        var cx = bx;
+        if (parent_view) |pv| {
+            const pw = @min(g.measure(parent_label, sz) + 12 * u, bc_max * 0.48);
+            const hover = g.hit(cx, by, pw, bh);
+            if (hover) g.round(cx, by + 2 * u, pw, bh - 4 * u, 6 * u, gfx.rule);
+            g.textClip(parent_label, cx + 6 * u, ty, pw - 12 * u, sz, if (hover) gfx.white else gfx.sky);
+            if (g.clickIn(cx, by, pw, bh)) {
+                back(a, pv);
+                a.sfx(.back);
+            }
+            cx += pw;
+            if (cur_label.len > 0) {
+                _ = g.text(">", cx + 2 * u, ty, sz, gfx.dim);
+                cx += g.measure(">", sz) + 8 * u;
+            }
+        }
+        if (cur_label.len > 0 and cx < sx - 16 * u) {
+            g.textClip(cur_label, cx, ty, sx - 12 * u - cx, sz, gfx.white);
+        }
+    }
+
+    const active_search = s.searching or s.search.len > 0;
+    const s_hover = g.hit(sx, by, sw, bh);
     if (s.searching) {
-        g.fmtTr(290 * u, 18 * u, g.scaled(16), gfx.cyan, "SEARCH: {s}_", .{a.text.items});
-    } else if (s.scan_thread != null) {
-        g.fmtTr(290 * u, 19 * u, g.scaled(14), gfx.dim, "Scanning... {d}", .{s.scan_progress.load(.monotonic)});
-    } else if (s.status.len > 0) g.textClip(s.status, 290 * u, 19 * u, g.w - 310 * u, g.scaled(14), gfx.sky);
+        g.round(sx - 1, by - 1, sw + 2, bh + 2, 8 * u, gfx.accent);
+    } else if (s_hover) {
+        g.round(sx - 1, by - 1, sw + 2, bh + 2, 8 * u, gfx.rule);
+    }
+    g.round(sx, by, sw, bh, 7 * u, gfx.well.alpha(225));
+    const clear_w: f32 = if (active_search) 26 * u else 0;
+    const clear_x = sx + sw - clear_w;
+    if (active_search) {
+        const chover = g.hit(clear_x, by, clear_w, bh);
+        if (chover) g.round(clear_x + 2 * u, by + 3 * u, clear_w - 4 * u, bh - 6 * u, 5 * u, gfx.rule);
+        g.textCentered("x", clear_x + clear_w / 2, centeredY(by, bh, g.scaled(13)), g.scaled(13), if (chover) gfx.white else gfx.dim);
+        if (g.clickIn(clear_x, by, clear_w, bh)) {
+            clearSearch(a);
+            a.sfx(.back);
+        }
+    }
+    if (g.clickIn(sx, by, sw - clear_w, bh)) {
+        startSearch(a);
+        a.sfx(.confirm);
+    }
+    const s_sz = g.scaled(14);
+    const s_ty = centeredY(by, bh, s_sz);
+    var sbuf: [256]u8 = undefined;
+    const stext = if (s.searching)
+        std.fmt.bufPrint(&sbuf, "{s}_", .{a.text.items}) catch a.text.items
+    else if (s.search.len > 0)
+        s.search
+    else
+        tr("Search charts... (/)");
+    g.textClip(stext, sx + 10 * u, s_ty, sw - clear_w - 18 * u, s_sz, if (s.searching) gfx.cyan else if (s.search.len > 0) gfx.white else gfx.dim);
+
+    const set_label = tr("Settings");
+    const vs_label = tr("Versus");
+    const p_sz = g.scaled(13);
+    const set_w = g.measure(set_label, p_sz) + 24 * u;
+    const vs_w = g.measure(vs_label, p_sz) + 24 * u;
+    const set_x = g.w - 14 * u - set_w;
+    const vs_x = set_x - 8 * u - vs_w;
+    if (drawPill(g, vs_x, by, vs_w, bh, vs_label, gfx.plate.alpha(225), gfx.rule, gfx.white)) {
+        a.sfx(.confirm);
+        versus.openScreen(a);
+    }
+    if (drawPill(g, set_x, by, set_w, bh, set_label, gfx.plate.alpha(225), gfx.rule, gfx.white)) {
+        a.sfxOr(a.sfx_option_open, .confirm);
+        a.scene = .settings;
+    }
 
     if (s.download) |j| {
         const total = j.progress.total.load(.acquire);
         if (total > 0 and !j.extracting.load(.acquire)) {
             const frac = @as(f32, @floatFromInt(@min(j.progress.done.load(.acquire), total))) / @as(f32, @floatFromInt(total));
-            g.rect(10 * u, 46 * u, (g.w - 20 * u) * frac, 2 * u, gfx.accent);
+            g.rect(10 * u, 45 * u, (g.w - 20 * u) * frac, 2 * u, gfx.accent);
         }
     }
+}
+
+fn drawStatusPill(a: *App) void {
+    const g = &a.g;
+    const s = &a.sel;
+    if (s.searching) return;
+    var buf: [160]u8 = undefined;
+    const msg: []const u8 = if (s.scan_thread != null)
+        i18n.bufPrint(&buf, "Scanning... {d}", .{s.scan_progress.load(.monotonic)}) catch ""
+    else if (s.status.len > 0)
+        s.status
+    else
+        return;
+    if (msg.len == 0) return;
+    const u = g.h / 720;
+    const sz = g.scaled(13);
+    const pw = @min(g.measure(msg, sz) + 28 * u, g.w * 0.5);
+    const ph = 24 * u;
+    const px = (g.w - pw) / 2;
+    const py = 46 * u;
+    g.round(px - 1, py - 1, pw + 2, ph + 2, 12 * u, gfx.rule);
+    g.round(px, py, pw, ph, 11 * u, gfx.well.alpha(235));
+    g.textClip(msg, px + 14 * u, centeredY(py, ph, sz), pw - 28 * u, sz, if (s.scan_thread != null) gfx.dim else gfx.sky);
 }
 
 fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    const top = 54 * u;
+    const hy = 54 * u;
+    const hh = 28 * u;
+    const hx = wheel_x + 24 * u;
+    const hw = g.w - 14 * u - hx;
+    const gap = 8 * u;
+    const tw = (hw - gap) / 2;
+    var sort_buf: [64]u8 = undefined;
+    var mode_buf: [64]u8 = undefined;
+    var sort_full: [72]u8 = undefined;
+    var mode_full: [72]u8 = undefined;
+    const sort_text = std.fmt.bufPrint(&sort_full, "{s} v", .{i18n.bufPrint(&sort_buf, "Sort: {s}", .{sortName(s.sort)}) catch ""}) catch "";
+    const mode_text = std.fmt.bufPrint(&mode_full, "{s} v", .{i18n.bufPrint(&mode_buf, "Mode: {s}", .{mode_filters[s.mode_filter].name}) catch ""}) catch "";
+    if (s.drop.open and s.drop_kind == .sort) s.drop.anchor(hy, hh, hx + tw);
+    if (s.drop.open and s.drop_kind == .mode) s.drop.anchor(hy, hh, hx + tw + gap + tw);
+    if (drawPill(g, hx, hy, tw, hh, sort_text, gfx.plate.alpha(225), gfx.rule, gfx.white)) openSortDrop(a);
+    if (drawPill(g, hx + tw + gap, hy, tw, hh, mode_text, gfx.plate.alpha(225), gfx.rule, gfx.white)) openModeDrop(a);
+    const top = 92 * u;
     const mid = (top + dock_y) / 2;
     const row_h = 54 * u;
     const scroll_now = c.SDL_GetTicksNS();
@@ -1022,9 +1288,9 @@ fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
     const u = g.h / 720;
     const lx = 14 * u;
     const lw = wheel_x - 22 * u;
-    const jack_w = @min(lw, 370 * u);
+    const jack_w = @min(lw, 310 * u);
     const jack_h = jack_w * 0.75;
-    const jy = 56 * u;
+    const jy = 54 * u;
     g.round(lx, jy, jack_w, jack_h, 8 * u, gfx.plate);
     const jcx = lx + jack_w / 2;
     const jcy = jy + jack_h / 2;
@@ -1036,23 +1302,63 @@ fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
         g.textCentered(big, jcx, jcy - 44 * u, g.scaled(72), gfx.white.alpha(@intFromFloat(255 * level_alpha)));
     }
     drawJacketLayers(a, false, &jack_rect);
-    var iy = jy + jack_h + 8 * u;
+    var iy = jy + jack_h + 6 * u;
     if (s.rows.len > 0 and s.cursor < s.rows.len) {
         if (cur_song) |song| {
             iy = drawSongData(g, song, lx, iy, lw);
-            const sh = @min(dock_y - iy - 6 * u, 92 * u);
-            if (sh > 60 * u) {
+            const strip_h = 68 * u;
+            const sh = @min(dock_y - iy - strip_h - 12 * u, 86 * u);
+            if (sh > 56 * u) {
                 const lamp = clearColor(song.clear);
                 g.panel(lx, iy, lw, sh, "BEST");
-                if (song.clear > 0) g.round(lx + 6 * u, iy + 18 * u, 5 * u, sh - 26 * u, 3 * u, lamp);
-                _ = g.text(result.clear_names[song.clear], lx + 18 * u, iy + 18 * u, g.scaled(16), if (song.clear == 0) gfx.dim else lamp);
-                if (song.miss >= 0 and song.played > 0) g.fmt(lx + 18 * u, iy + 40 * u, g.scaled(12), gfx.dim, "BP {d}   PLAYS {d}", .{ song.miss, song.played });
-                g.digits(lx + lw * 0.74, iy + 14 * u, g.scaled(48), 5, song.ex, gfx.white);
+                if (song.clear > 0) g.round(lx + 6 * u, iy + 16 * u, 5 * u, sh - 22 * u, 3 * u, lamp);
+                _ = g.text(result.clear_names[song.clear], lx + 18 * u, iy + 16 * u, g.scaled(16), if (song.clear == 0) gfx.dim else lamp);
+                if (song.miss >= 0 and song.played > 0) g.fmt(lx + 18 * u, iy + 38 * u, g.scaled(12), gfx.dim, "BP {d}   PLAYS {d}", .{ song.miss, song.played });
+                g.digits(lx + lw * 0.74, iy + 12 * u, g.scaled(48), 5, song.ex, gfx.white);
                 // An assist lamp alone has no score to rank.
-                if (song.ex > 0) g.textRight(result.rankOf(song.ex, song.notes), lx + lw - 10 * u, iy + 14 * u, g.scaled(48), gfx.cyan);
+                if (song.ex > 0) g.textRight(result.rankOf(song.ex, song.notes), lx + lw - 10 * u, iy + 12 * u, g.scaled(48), gfx.cyan);
                 if (s.board) |b| {
                     var place: [64]u8 = undefined;
-                    _ = g.text(b.placeText(&place), lx + 18 * u, iy + sh - 20 * u, g.scaled(12), gfx.sky);
+                    _ = g.text(b.placeText(&place), lx + 18 * u, iy + sh - 18 * u, g.scaled(12), gfx.sky);
+                }
+                iy += sh + 6 * u;
+            }
+            const bh = 30 * u;
+            const gap = 6 * u;
+            if (iy + bh * 2 + gap <= dock_y - 4 * u) {
+                const bw4 = (lw - gap * 3) / 4;
+                if (drawPill(g, lx, iy, bw4, bh, tr("Play"), gfx.accent, gfx.mix(gfx.accent, gfx.white, 0.15), gfx.white)) startSong(a, song);
+                if (drawPill(g, lx + (bw4 + gap), iy, bw4, bh, tr("Practice"), gfx.plate.alpha(230), gfx.rule, gfx.white)) {
+                    a.sfx(.confirm);
+                    practice.open(a, song);
+                }
+                const fav_fill = if (song.favorite) gfx.amber.alpha(200) else gfx.plate.alpha(230);
+                const fav_hover = if (song.favorite) gfx.amber else gfx.rule;
+                if (drawPill(g, lx + (bw4 + gap) * 2, iy, bw4, bh, tr("Fav"), fav_fill, fav_hover, if (song.favorite) gfx.well else gfx.white)) {
+                    a.sfx(.adjust);
+                    toggleFavorite(a, song);
+                }
+                if (drawPill(g, lx + (bw4 + gap) * 3, iy, bw4, bh, "IR", gfx.plate.alpha(230), gfx.rule, gfx.white)) {
+                    a.sfx(.confirm);
+                    openRanking(a);
+                }
+
+                const ry = iy + bh + gap;
+                const bw2 = (lw - gap) / 2;
+                const replays = replaysOf(a, song.sha256);
+                var rep_buf: [32]u8 = undefined;
+                var rep_full: [40]u8 = undefined;
+                const rep_label = if (replays > 0)
+                    std.fmt.bufPrint(&rep_full, "{s} v", .{i18n.bufPrint(&rep_buf, "Replay: {d}/{d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch ""}) catch ""
+                else
+                    tr("No replay");
+                if (s.drop.open and s.drop_kind == .replay) s.drop.anchor(ry, bh, lx + bw2);
+                if (drawPill(g, lx, ry, bw2, bh, rep_label, gfx.plate.alpha(if (replays > 0) 230 else 140), if (replays > 0) gfx.rule else gfx.plate.alpha(140), if (replays > 0) gfx.white else gfx.dim) and replays > 0) {
+                    openReplayDrop(a, replays);
+                }
+                if (drawPill(g, lx + bw2 + gap, ry, bw2, bh, tr("Folder"), gfx.plate.alpha(230), gfx.rule, gfx.white)) {
+                    a.sfx(.confirm);
+                    setFolder(a, song.folder);
                 }
             }
         } else {
@@ -1069,75 +1375,110 @@ fn drawDock(a: *App, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    // Only what a key changes here, as in beatoraja; LN mode too, as it picks which scores show, and keyless it opens settings.
-    const Tab = struct { sc: ?u32, key: []const u8, label: []const u8, value: []const u8 };
-    const on = a.cfg.beatoraja_select;
-    var replay_buf: [16]u8 = undefined;
-    const replays = if (selectedSong(s)) |song| replaysOf(a, song.sha256) else 0;
-    const all = [_]Tab{
-        .{ .sc = c.SDL_SCANCODE_F4, .key = if (on) "2" else "F4", .label = tr("SORT"), .value = ([sort_count][]const u8{ tr("TITLE"), tr("ARTIST"), "BPM", tr("LENGTH"), tr("LEVEL"), "CLEAR", "EX", "MISS" })[s.sort] },
-        .{ .sc = c.SDL_SCANCODE_1, .key = "1", .label = tr("KEY MODE"), .value = mode_filters[s.mode_filter].name },
-        .{ .sc = if (on) c.SDL_SCANCODE_3 else null, .key = if (on) "3" else "", .label = "LN MODE", .value = ln_names[a.cfg.ln_mode] },
-        .{ .sc = c.SDL_SCANCODE_4, .key = "4", .label = tr("REPLAY"), .value = if (replays == 0) tr("NONE") else std.fmt.bufPrint(&replay_buf, "{d} / {d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch "" },
-        .{ .sc = c.SDL_SCANCODE_F5, .key = "F5", .label = tr("AUTOPLAY"), .value = if (s.autoplay) "ON" else "OFF" },
-    };
-    const n: f32 = @floatFromInt(all.len);
-    const tw = (g.w - 28 * u - 6 * u * (n - 1)) / n;
-    for (all, 0..) |t, i| {
-        const x = 14 * u + (tw + 6 * u) * @as(f32, @floatFromInt(i));
-        if (g.clickIn(x, dock_y, tw, 44 * u)) {
-            if (t.sc) |sc| a.click_key = sc else {
-                a.sfxOr(a.sfx_option_open, .confirm);
-                settings.openItem(a, .ln_mode);
+    const cfg = &a.cfg;
+    if (cfg.beatoraja_select) {
+        const Tab = struct { sc: ?u32, key: []const u8, label: []const u8, value: []const u8 };
+        var replay_buf: [16]u8 = undefined;
+        const replays = if (selectedSong(s)) |song| replaysOf(a, song.sha256) else 0;
+        const all = [_]Tab{
+            .{ .sc = c.SDL_SCANCODE_F4, .key = "2", .label = tr("SORT"), .value = sortName(s.sort) },
+            .{ .sc = c.SDL_SCANCODE_1, .key = "1", .label = tr("KEY MODE"), .value = mode_filters[s.mode_filter].name },
+            .{ .sc = c.SDL_SCANCODE_3, .key = "3", .label = "LN MODE", .value = ln_names[cfg.ln_mode] },
+            .{ .sc = c.SDL_SCANCODE_4, .key = "4", .label = tr("REPLAY"), .value = if (replays == 0) tr("NONE") else std.fmt.bufPrint(&replay_buf, "{d} / {d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch "" },
+            .{ .sc = c.SDL_SCANCODE_F5, .key = "F5", .label = tr("AUTOPLAY"), .value = if (s.autoplay) "ON" else "OFF" },
+        };
+        const n: f32 = @floatFromInt(all.len);
+        const tw = (g.w - 28 * u - 6 * u * (n - 1)) / n;
+        for (all, 0..) |t, i| {
+            const x = 14 * u + (tw + 6 * u) * @as(f32, @floatFromInt(i));
+            if (g.clickIn(x, dock_y, tw, 44 * u)) {
+                if (t.sc) |sc| a.click_key = sc;
             }
-        }
-        g.round(x, dock_y, tw, 44 * u, 8 * u, if (g.hit(x, dock_y, tw, 44 * u)) gfx.rule else gfx.plate.alpha(225));
-        const text_x = if (t.key.len > 0) x + 46 * u else x + 12 * u;
-        if (t.key.len > 0) {
+            g.round(x, dock_y, tw, 44 * u, 8 * u, if (g.hit(x, dock_y, tw, 44 * u)) gfx.rule else gfx.plate.alpha(225));
+            const text_x = x + 46 * u;
             g.round(x + 8 * u, dock_y + 6 * u, 30 * u, 18 * u, 4 * u, gfx.accent);
             _ = g.text(t.key, x + 14 * u, dock_y + 6 * u, g.scaled(12), gfx.white);
+            _ = g.text(t.label, text_x, dock_y + 5 * u, g.scaled(12), gfx.dim);
+            g.textClip(t.value, text_x, dock_y + 20 * u, x + tw - 10 * u - text_x, g.scaled(16), gfx.white);
         }
-        _ = g.text(t.label, text_x, dock_y + 5 * u, g.scaled(12), gfx.dim);
-        g.textClip(t.value, text_x, dock_y + 20 * u, x + tw - 10 * u - text_x, g.scaled(16), gfx.white);
+        var name_buf: [4][32]u8 = undefined;
+        const start = settings.keyName(cfg.start_select[0], &name_buf[0]);
+        const scratch_a = settings.keyName(cfg.p1[7], &name_buf[1]);
+        const scratch_b = settings.keyName(cfg.p1[8], &name_buf[2]);
+        const select_key = settings.keyName(cfg.start_select[1], &name_buf[3]);
+        var key_buf: [4][32]u8 = undefined;
+        var label_buf: [7][80]u8 = undefined;
+        const beatoraja_cmds = [_]Cmd{
+            .{ .sc = c.SDL_SCANCODE_RETURN, .label = i18n.bufPrint(&label_buf[0], "{s} Open", .{settings.keyName(cfg.p1[0], &key_buf[0])}) catch "" },
+            .{ .sc = 0, .label = i18n.bufPrint(&label_buf[1], "{s} Auto", .{settings.keyName(cfg.p1[4], &key_buf[1])}) catch "" },
+            .{ .sc = 0, .label = i18n.bufPrint(&label_buf[6], "{s} Replay", .{settings.keyName(cfg.p1[6], &key_buf[3])}) catch "" },
+            .{ .sc = c.SDL_SCANCODE_ESCAPE, .label = i18n.bufPrint(&label_buf[2], "{s} Back", .{settings.keyName(cfg.p1[1], &key_buf[2])}) catch "" },
+            .{ .sc = 0, .label = i18n.bufPrint(&label_buf[3], "{s}, {s} Scroll", .{ scratch_a, scratch_b }) catch "" },
+            .{ .sc = 0, .label = i18n.bufPrint(&label_buf[4], "Hold {s} Options", .{start}) catch "" },
+            .{ .sc = 0, .label = i18n.bufPrint(&label_buf[5], "Hold {s}+{s} or 5 Detail", .{ start, select_key }) catch "" },
+            .{ .sc = c.SDL_SCANCODE_0, .label = tr("0 Search") },
+            .{ .sc = c.SDL_SCANCODE_7, .label = tr("7 IR page") },
+            .{ .sc = c.SDL_SCANCODE_V, .label = tr("V Versus") },
+            .{ .sc = c.SDL_SCANCODE_8, .label = tr("8 Folder") },
+            .{ .sc = c.SDL_SCANCODE_9, .label = tr("9 Target") },
+            .{ .sc = c.SDL_SCANCODE_6, .label = tr("6 Key config") },
+        };
+        drawCommands(a, &beatoraja_cmds);
+        return;
     }
 
-    const keyboard_cmds = [_]Cmd{
-        .{ .sc = c.SDL_SCANCODE_F6, .label = tr("F6 Search") },
-        .{ .sc = c.SDL_SCANCODE_F7, .label = tr("F7 Rescan") },
-        .{ .sc = c.SDL_SCANCODE_F8, .label = tr("F8 Tables") },
-        .{ .sc = c.SDL_SCANCODE_F9, .label = "F9 IR" },
-        .{ .sc = c.SDL_SCANCODE_F10, .label = tr("F10 Settings") },
-        .{ .sc = c.SDL_SCANCODE_R, .label = tr("R Replay") },
-        .{ .sc = c.SDL_SCANCODE_V, .label = tr("V Versus") },
-        .{ .sc = c.SDL_SCANCODE_P, .label = tr("P Practice") },
-        .{ .sc = c.SDL_SCANCODE_F, .label = tr("F Favorite") },
-        .{ .sc = c.SDL_SCANCODE_8, .label = tr("8 Folder") },
-        .{ .sc = c.SDL_SCANCODE_ESCAPE, .label = tr("Esc Back") },
+    var green_buf: [16]u8 = undefined;
+    const OptCard = struct { label: []const u8, value: []const u8, row: ?u8 };
+    const cards = [_]OptCard{
+        .{ .label = "RANDOM", .value = random_names[cfg.random], .row = 0 },
+        .{ .label = "GAUGE", .value = gauge_names[cfg.gauge_type], .row = 1 },
+        .{ .label = "LN MODE", .value = ln_names[cfg.ln_mode], .row = 4 },
+        .{ .label = "GREEN", .value = std.fmt.bufPrint(&green_buf, "{d} ms", .{cfg.green_ms}) catch "", .row = 5 },
+        .{ .label = tr("AUTOPLAY"), .value = if (s.autoplay) "ON" else "OFF", .row = null },
+        .{ .label = "", .value = tr("Options >"), .row = 0 },
     };
-    var name_buf: [4][32]u8 = undefined;
-    const cfg = &a.cfg;
-    const start = settings.keyName(cfg.start_select[0], &name_buf[0]);
-    const scratch_a = settings.keyName(cfg.p1[7], &name_buf[1]);
-    const scratch_b = settings.keyName(cfg.p1[8], &name_buf[2]);
-    const select_key = settings.keyName(cfg.start_select[1], &name_buf[3]);
-    var key_buf: [4][32]u8 = undefined;
-    var label_buf: [7][80]u8 = undefined;
-    const beatoraja_cmds = [_]Cmd{
-        .{ .sc = c.SDL_SCANCODE_RETURN, .label = i18n.bufPrint(&label_buf[0], "{s} Open", .{settings.keyName(cfg.p1[0], &key_buf[0])}) catch "" },
-        .{ .sc = 0, .label = i18n.bufPrint(&label_buf[1], "{s} Auto", .{settings.keyName(cfg.p1[4], &key_buf[1])}) catch "" },
-        .{ .sc = 0, .label = i18n.bufPrint(&label_buf[6], "{s} Replay", .{settings.keyName(cfg.p1[6], &key_buf[3])}) catch "" },
-        .{ .sc = c.SDL_SCANCODE_ESCAPE, .label = i18n.bufPrint(&label_buf[2], "{s} Back", .{settings.keyName(cfg.p1[1], &key_buf[2])}) catch "" },
-        .{ .sc = 0, .label = i18n.bufPrint(&label_buf[3], "{s}, {s} Scroll", .{ scratch_a, scratch_b }) catch "" },
-        .{ .sc = 0, .label = i18n.bufPrint(&label_buf[4], "Hold {s} Options", .{start}) catch "" },
-        .{ .sc = 0, .label = i18n.bufPrint(&label_buf[5], "Hold {s}+{s} or 5 Detail", .{ start, select_key }) catch "" },
-        .{ .sc = c.SDL_SCANCODE_0, .label = tr("0 Search") },
-        .{ .sc = c.SDL_SCANCODE_7, .label = tr("7 IR page") },
-        .{ .sc = c.SDL_SCANCODE_V, .label = tr("V Versus") },
-        .{ .sc = c.SDL_SCANCODE_8, .label = tr("8 Folder") },
-        .{ .sc = c.SDL_SCANCODE_9, .label = tr("9 Target") },
-        .{ .sc = c.SDL_SCANCODE_6, .label = tr("6 Key config") },
-    };
-    drawCommands(a, if (cfg.beatoraja_select) &beatoraja_cmds else &keyboard_cmds);
+    const n: f32 = @floatFromInt(cards.len);
+    const tw = (g.w - 28 * u - 6 * u * (n - 1)) / n;
+    for (cards, 0..) |card, i| {
+        const x = 14 * u + (tw + 6 * u) * @as(f32, @floatFromInt(i));
+        const hover = g.hit(x, dock_y, tw, 44 * u);
+        if (g.clickIn(x, dock_y, tw, 44 * u)) {
+            if (card.row) |row| {
+                s.options_open = true;
+                s.options_row = row;
+                a.sfxOr(a.sfx_option_open, .confirm);
+            } else {
+                s.autoplay = !s.autoplay;
+                a.sfx(.adjust);
+            }
+        }
+        const auto_on = card.row == null and s.autoplay;
+        const fill = if (hover) gfx.rule else if (auto_on) gfx.accent.alpha(170) else gfx.plate.alpha(225);
+        g.round(x, dock_y, tw, 44 * u, 8 * u, fill);
+        if (card.label.len == 0) {
+            g.textCentered(card.value, x + tw / 2, centeredY(dock_y, 44 * u, g.scaled(15)), g.scaled(15), gfx.sky);
+        } else {
+            _ = g.text(card.label, x + 12 * u, dock_y + 5 * u, g.scaled(11), gfx.dim);
+            g.textClip(card.value, x + 12 * u, dock_y + 20 * u, tw - 20 * u, g.scaled(15), gfx.white);
+        }
+    }
+
+    const on_song = selectedSong(s) != null;
+    var cmds: [5]Cmd = undefined;
+    var count: usize = 0;
+    cmds[count] = .{ .sc = c.SDL_SCANCODE_RETURN, .label = if (on_song) tr("Enter Play") else tr("Enter Open") };
+    count += 1;
+    if (on_song) {
+        cmds[count] = .{ .sc = c.SDL_SCANCODE_TAB, .label = tr("Tab Actions") };
+        count += 1;
+    }
+    cmds[count] = .{ .sc = c.SDL_SCANCODE_O, .label = tr("O Options") };
+    count += 1;
+    cmds[count] = .{ .sc = c.SDL_SCANCODE_SLASH, .label = tr("/ Search") };
+    count += 1;
+    cmds[count] = .{ .sc = c.SDL_SCANCODE_ESCAPE, .label = tr("Esc Back") };
+    count += 1;
+    drawCommands(a, cmds[0..count]);
 }
 
 pub const Cmd = struct { sc: u32, label: []const u8 };
@@ -1190,18 +1531,21 @@ fn tickBoard(a: *App, now_ms: u64) void {
 }
 
 fn blockClickUnderOverlay(a: *App) void {
-    if (a.practice.open) a.g.clicked = false;
+    if (a.practice.open or a.sel.actions_open or a.sel.options_open or a.sel.query != null) a.g.clicked = false;
 }
 
 pub fn draw(a: *App) void {
-    blockClickUnderOverlay(a);
-    tickBoard(a, c.SDL_GetTicks());
-    tickScan(a);
-    a.sel.status_fade.tick(&a.sel.status, c.SDL_GetTicks());
-    updatePreview(a);
-    tickDownload(a);
     const g = &a.g;
     const s = &a.sel;
+    const overlay_click = g.clicked;
+    blockClickUnderOverlay(a);
+    const drop_click = s.drop.open and g.clicked;
+    if (drop_click) g.clicked = false;
+    tickBoard(a, c.SDL_GetTicks());
+    tickScan(a);
+    s.status_fade.tick(&s.status, c.SDL_GetTicks());
+    updatePreview(a);
+    tickDownload(a);
     if (s.searching) {
         if (!std.mem.eql(u8, s.search, a.text.items)) {
             const al = a.gpa;
@@ -1212,7 +1556,7 @@ pub fn draw(a: *App) void {
         }
     }
     a.syncSelectSkin();
-    if (a.select_skin != null) return drawSkinned(a);
+    if (a.select_skin != null) return drawSkinned(a, overlay_click);
     const u = g.h / 720;
     updateJacket(a);
     g.backdrop();
@@ -1226,8 +1570,263 @@ pub fn draw(a: *App) void {
     drawWheel(a, wheel_x, dock_y);
     drawChartInfo(a, wheel_x, dock_y);
     drawDock(a, dock_y);
+    drawStatusPill(a);
     drawPanel(a);
+    drawActions(a, overlay_click);
+    drawQuickOptions(a, overlay_click);
     drawQuery(a);
+    if (s.drop.open) {
+        if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
+        if (!s.drop.open) s.drop_kind = .none;
+    }
+}
+
+const actions_count = 7;
+
+fn runAction(a: *App, row: u8) void {
+    const s = &a.sel;
+    const song = selectedSong(s) orelse {
+        s.actions_open = false;
+        return;
+    };
+    s.actions_open = false;
+    switch (row) {
+        0 => startSong(a, song),
+        1 => {
+            a.sfx(.confirm);
+            practice.open(a, song);
+        },
+        2 => playReplay(a, song),
+        3 => {
+            a.sfx(.adjust);
+            toggleFavorite(a, song);
+        },
+        4 => {
+            a.sfx(.confirm);
+            openRanking(a);
+        },
+        5 => {
+            a.sfx(.confirm);
+            openChartPage(a);
+        },
+        else => {
+            a.sfx(.confirm);
+            setFolder(a, song.folder);
+        },
+    }
+}
+
+fn keyActions(a: *App, sc: u32) void {
+    const s = &a.sel;
+    switch (sc) {
+        c.SDL_SCANCODE_ESCAPE, c.SDL_SCANCODE_TAB => {
+            s.actions_open = false;
+            a.sfx(.back);
+        },
+        c.SDL_SCANCODE_UP => {
+            s.actions_row = (s.actions_row + actions_count - 1) % actions_count;
+            a.sfx(.move);
+        },
+        c.SDL_SCANCODE_DOWN => {
+            s.actions_row = (s.actions_row + 1) % actions_count;
+            a.sfx(.move);
+        },
+        c.SDL_SCANCODE_LEFT, c.SDL_SCANCODE_RIGHT => if (s.actions_row == 2) {
+            if (selectedSong(s)) |song| {
+                const replays = replaysOf(a, song.sha256);
+                if (replays > 0) {
+                    const dir: i32 = if (sc == c.SDL_SCANCODE_LEFT) -1 else 1;
+                    s.replay_slot = cycle(replaySlot(s.replay_slot, replays), replays, dir);
+                    a.sfx(.adjust);
+                }
+            }
+        },
+        c.SDL_SCANCODE_RETURN => runAction(a, s.actions_row),
+        else => {},
+    }
+}
+
+fn drawActions(a: *App, click: bool) void {
+    const s = &a.sel;
+    if (!s.actions_open) return;
+    const song = selectedSong(s) orelse {
+        s.actions_open = false;
+        return;
+    };
+    const g = &a.g;
+    const u = g.h / 720;
+    const w = 400 * u;
+    const row_h = 38 * u;
+    const h = 76 * u + row_h * actions_count;
+    const x = (g.w - w) / 2;
+    const y = (g.h - h) / 2;
+    g.rect(0, 0, g.w, g.h, gfx.bg.alpha(170));
+    g.panel(x, y, w, h, "");
+    _ = g.text(tr("Song Actions"), x + 20 * u, y + 14 * u, g.scaled(22), gfx.white);
+    const replays = replaysOf(a, song.sha256);
+    var rep_buf: [48]u8 = undefined;
+    var fav_buf: [48]u8 = undefined;
+    const labels = [actions_count][]const u8{
+        tr("Play"),
+        tr("Practice"),
+        if (replays > 0) (i18n.bufPrint(&rep_buf, "Play Replay ({d}/{d})", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch "") else tr("No replay"),
+        std.fmt.bufPrint(&fav_buf, "{s} ({s})", .{ tr("Favorite"), if (song.favorite) "ON" else "OFF" }) catch tr("Favorite"),
+        tr("IR Ranking"),
+        tr("Open IR Page"),
+        tr("Open Folder"),
+    };
+    if (click and !g.hit(x, y, w, h)) {
+        s.actions_open = false;
+        a.sfx(.back);
+        return;
+    }
+    for (labels, 0..) |label, i| {
+        const ry = y + 54 * u + @as(f32, @floatFromInt(i)) * row_h;
+        const hover = g.hit(x + 10 * u, ry, w - 20 * u, row_h - 4 * u);
+        if (i == s.actions_row) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.accent) else if (hover) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.rule);
+        const dim = i == 2 and replays == 0;
+        g.textClip(label, x + 24 * u, ry + 7 * u, w - 48 * u, g.scaled(16), if (dim) gfx.dim else gfx.white);
+        if (click and hover) {
+            s.actions_row = @intCast(i);
+            runAction(a, @intCast(i));
+            return;
+        }
+    }
+}
+
+const options_count = 9;
+
+fn adjustQuickOption(a: *App, dir: i32) void {
+    const s = &a.sel;
+    const cfg = &a.cfg;
+    switch (s.options_row) {
+        0 => cfg.random = cycle(cfg.random, random_names.len, dir),
+        1 => cfg.gauge_type = cycle(cfg.gauge_type, gauge_names.len, dir),
+        2 => cfg.gauge_auto_shift = cycle(cfg.gauge_auto_shift, gas_names.len, dir),
+        3 => cfg.hs_fix = cycle(cfg.hs_fix, hs_names.len, dir),
+        4 => setLnMode(a, cycle(cfg.ln_mode, ln_names.len, dir)),
+        5 => cfg.green_ms = @intCast(std.math.clamp(@as(i32, @intCast(cfg.green_ms)) + dir * 25, 50, 2000)),
+        6 => s.autoplay = !s.autoplay,
+        else => return,
+    }
+    if (s.options_row <= 5) a.saveConfig();
+    a.sfx(.adjust);
+}
+
+fn keyQuickOptions(a: *App, sc: u32) void {
+    const s = &a.sel;
+    switch (sc) {
+        c.SDL_SCANCODE_ESCAPE, c.SDL_SCANCODE_O => {
+            s.options_open = false;
+            a.sfxOr(a.sfx_option_close, .back);
+        },
+        c.SDL_SCANCODE_UP => {
+            s.options_row = (s.options_row + options_count - 1) % options_count;
+            a.sfx(.move);
+        },
+        c.SDL_SCANCODE_DOWN => {
+            s.options_row = (s.options_row + 1) % options_count;
+            a.sfx(.move);
+        },
+        c.SDL_SCANCODE_LEFT => adjustQuickOption(a, -1),
+        c.SDL_SCANCODE_RIGHT => adjustQuickOption(a, 1),
+        c.SDL_SCANCODE_RETURN => switch (s.options_row) {
+            0...6 => adjustQuickOption(a, 1),
+            7 => {
+                s.options_open = false;
+                a.sfxOr(a.sfx_option_open, .confirm);
+                settings.openItem(a, .assist_expand_judge);
+            },
+            else => {
+                s.options_open = false;
+                a.sfxOr(a.sfx_option_open, .confirm);
+                a.scene = .settings;
+            },
+        },
+        else => {},
+    }
+}
+
+fn drawQuickOptions(a: *App, click: bool) void {
+    const s = &a.sel;
+    if (!s.options_open) return;
+    const g = &a.g;
+    const cfg = &a.cfg;
+    const u = g.h / 720;
+    const w = 560 * u;
+    const row_h = 38 * u;
+    const h = 94 * u + row_h * options_count;
+    const x = (g.w - w) / 2;
+    const y = (g.h - h) / 2;
+    g.rect(0, 0, g.w, g.h, gfx.bg.alpha(170));
+    g.panel(x, y, w, h, "");
+    _ = g.text(tr("Play Options"), x + 20 * u, y + 14 * u, g.scaled(22), gfx.white);
+    if (click and !g.hit(x, y, w, h)) {
+        s.options_open = false;
+        a.sfxOr(a.sfx_option_close, .back);
+        return;
+    }
+    var green_buf: [16]u8 = undefined;
+    const labels = [options_count][]const u8{
+        tr("Random"),
+        tr("Gauge"),
+        tr("Gauge auto shift"),
+        tr("Hi-speed fix"),
+        tr("LN mode"),
+        tr("Green number"),
+        tr("Autoplay"),
+        tr("Assist options..."),
+        tr("All settings..."),
+    };
+    const values = [options_count][]const u8{
+        random_names[cfg.random],
+        gauge_names[cfg.gauge_type],
+        gas_names[cfg.gauge_auto_shift],
+        hs_names[cfg.hs_fix],
+        ln_names[cfg.ln_mode],
+        std.fmt.bufPrint(&green_buf, "{d} ms", .{cfg.green_ms}) catch "",
+        if (s.autoplay) "ON" else "OFF",
+        ">",
+        ">",
+    };
+    const rx = x + w - 24 * u;
+    const lw = 22 * u;
+    const left_x = x + w - 250 * u;
+    const right_x = rx - lw;
+    for (labels, values, 0..) |label, value, i| {
+        const ry = y + 54 * u + @as(f32, @floatFromInt(i)) * row_h;
+        const hover = g.hit(x + 10 * u, ry, w - 20 * u, row_h - 4 * u);
+        const sel = i == s.options_row;
+        if (sel) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.accent) else if (hover) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.rule);
+        g.textClip(label, x + 24 * u, ry + 7 * u, (if (i <= 6) left_x else rx - 20 * u) - (x + 32 * u), g.scaled(16), gfx.white);
+        if (i <= 6) {
+            const arrow_col = if (sel) gfx.white else gfx.dim;
+            g.textCentered("<", left_x + lw / 2, ry + 7 * u, g.scaled(16), arrow_col);
+            g.textCentered(">", right_x + lw / 2, ry + 7 * u, g.scaled(16), arrow_col);
+            const vw = right_x - (left_x + lw) - 8 * u;
+            const vsz = g.scaled(15);
+            const tw = g.measure(value, vsz);
+            const vx = if (tw < vw) left_x + lw + 4 * u + (vw - tw) / 2 else left_x + lw + 4 * u;
+            g.textClip(value, vx, ry + 7 * u, vw, vsz, gfx.white);
+            if (click and hover) {
+                s.options_row = @intCast(i);
+                if (g.hit(left_x, ry, lw, row_h - 4 * u)) {
+                    adjustQuickOption(a, -1);
+                } else {
+                    adjustQuickOption(a, 1);
+                }
+                return;
+            }
+        } else {
+            g.textRight(value, rx, ry + 7 * u, g.scaled(16), gfx.sky);
+            if (click and hover) {
+                s.options_row = @intCast(i);
+                keyQuickOptions(a, c.SDL_SCANCODE_RETURN);
+                return;
+            }
+        }
+    }
+    g.textCentered(tr("Left/Right changes values. Enter selects. Esc closes."), x + w / 2, y + h - 28 * u, g.scaled(12), gfx.dim);
 }
 
 fn drawPanel(a: *App) void {
@@ -1366,7 +1965,7 @@ fn fillSkinState(a: *App) void {
 }
 
 /// Search, status and the IR ranking have no place in a skin, so they are drawn here.
-fn drawSkinned(a: *App) void {
+fn drawSkinned(a: *App, overlay_click: bool) void {
     const g = &a.g;
     const s = &a.sel;
     updateJacket(a);
@@ -1422,6 +2021,8 @@ fn drawSkinned(a: *App) void {
         g.textClip(s.status, 26 * u, 19 * u, g.w - 52 * u, g.scaled(14), gfx.sky);
     }
     if (s.rows.len == 0) g.textCentered(if (a.cfg.roots.len == 0) (if (a.cfg.beatoraja_select) tr("No library folders yet. Press 6 to add one.") else tr("No library folders yet. Press F10 to add one.")) else if (s.search.len > 0) tr("No charts match.") else tr("Nothing here."), g.w * 0.72, g.h * 0.48, g.scaled(16), gfx.white);
+    drawActions(a, overlay_click);
+    drawQuickOptions(a, overlay_click);
     drawQuery(a);
 }
 
@@ -1873,8 +2474,9 @@ fn keySound(a: *App, sc: u32) void {
         c.SDL_SCANCODE_UP, c.SDL_SCANCODE_DOWN, c.SDL_SCANCODE_PAGEUP, c.SDL_SCANCODE_PAGEDOWN => a.sfx(.move),
         c.SDL_SCANCODE_F4, c.SDL_SCANCODE_F5, c.SDL_SCANCODE_1 => a.sfx(.adjust),
         c.SDL_SCANCODE_3 => if (a.cfg.beatoraja_select) a.sfx(.adjust),
-        c.SDL_SCANCODE_F6, c.SDL_SCANCODE_F7, c.SDL_SCANCODE_F8, c.SDL_SCANCODE_F9, c.SDL_SCANCODE_7 => a.sfx(.confirm),
-        c.SDL_SCANCODE_F10, c.SDL_SCANCODE_6 => a.sfxOr(a.sfx_option_open, .confirm),
+        c.SDL_SCANCODE_F6, c.SDL_SCANCODE_SLASH, c.SDL_SCANCODE_F7, c.SDL_SCANCODE_F8, c.SDL_SCANCODE_F9, c.SDL_SCANCODE_7 => a.sfx(.confirm),
+        c.SDL_SCANCODE_TAB => if (selectedSong(s) != null) a.sfx(.confirm),
+        c.SDL_SCANCODE_F10, c.SDL_SCANCODE_6, c.SDL_SCANCODE_O => a.sfxOr(a.sfx_option_open, .confirm),
         c.SDL_SCANCODE_8 => if (selectedSong(s) != null) a.sfx(.confirm),
         c.SDL_SCANCODE_ESCAPE => a.sfx(.back),
         c.SDL_SCANCODE_RETURN => if (s.cursor < s.rows.len and s.rows[s.cursor].song == null and s.rows[s.cursor].kind != .course) a.sfx(.confirm),
@@ -1902,6 +2504,9 @@ fn openRow(a: *App) void {
             const n = @min(row.target.len, s.table_buf.len);
             @memcpy(s.table_buf[0..n], row.target[0..n]);
             s.table_url = s.table_buf[0..n];
+            const tn = @min(row.label.len, s.table_name_buf.len);
+            @memcpy(s.table_name_buf[0..tn], row.label[0..tn]);
+            s.table_name = s.table_name_buf[0..tn];
             go(a, .table);
         },
         .level => {
@@ -2074,7 +2679,7 @@ fn menuIndex(cfg: *const config.Config, code: u16) ?usize {
 /// A keyboard key a menu screen reads itself, so another layout binding it must not take it; keep in step with select, result and versus keys.
 fn screenKey(code: u16) bool {
     return switch (code) {
-        c.SDL_SCANCODE_L, c.SDL_SCANCODE_T, c.SDL_SCANCODE_F, c.SDL_SCANCODE_R, c.SDL_SCANCODE_V, c.SDL_SCANCODE_P => true,
+        c.SDL_SCANCODE_L, c.SDL_SCANCODE_T, c.SDL_SCANCODE_F, c.SDL_SCANCODE_R, c.SDL_SCANCODE_V, c.SDL_SCANCODE_P, c.SDL_SCANCODE_O, c.SDL_SCANCODE_SLASH => true,
         c.SDL_SCANCODE_1...c.SDL_SCANCODE_SPACE, c.SDL_SCANCODE_F1...c.SDL_SCANCODE_UP => true,
         else => false,
     };
@@ -2208,6 +2813,13 @@ pub fn key(a: *App, sc: u32) void {
     const s = &a.sel;
     if (a.practice.open) return practice.key(a, sc);
     if (s.query != null) return keyQuery(a, sc);
+    if (s.drop.open) {
+        if (s.drop.key(a, sc)) |i| chooseDrop(a, i);
+        if (!s.drop.open) s.drop_kind = .none;
+        return;
+    }
+    if (s.actions_open) return keyActions(a, sc);
+    if (s.options_open) return keyQuickOptions(a, sc);
     if (s.searching and keySearching(a, sc)) return;
     keySound(a, sc);
     switch (sc) {
@@ -2226,9 +2838,14 @@ pub fn key(a: *App, sc: u32) void {
             reload(a);
         },
         c.SDL_SCANCODE_F5 => s.autoplay = !s.autoplay,
-        c.SDL_SCANCODE_F6 => {
-            s.searching = true;
-            a.startText(s.search);
+        c.SDL_SCANCODE_F6, c.SDL_SCANCODE_SLASH => startSearch(a),
+        c.SDL_SCANCODE_TAB => if (selectedSong(s) != null) {
+            s.actions_open = true;
+            s.actions_row = 0;
+        },
+        c.SDL_SCANCODE_O => {
+            s.options_open = true;
+            s.options_row = 0;
         },
         c.SDL_SCANCODE_F7 => startScan(a),
         c.SDL_SCANCODE_F8 => startTableFetch(a, null),
@@ -2902,4 +3519,87 @@ test "replay slot clamps when moving to a chart with fewer replays" {
     try std.testing.expectEqual(@as(u8, 0), replaySlot(3, 1));
     try std.testing.expectEqual(@as(u8, 1), replaySlot(3, 2));
     try std.testing.expectEqual(@as(u8, 2), replaySlot(2, 4));
+}
+
+test "slash starts search and escape clears it" {
+    const a = try testing.open();
+    defer testing.close(a);
+    key(a, c.SDL_SCANCODE_SLASH);
+    try std.testing.expect(a.sel.searching);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expect(!a.sel.searching);
+}
+
+test "Tab opens song actions only on a song row and toggles favorite" {
+    const a = try testing.open();
+    defer testing.close(a);
+    // On root (non-song row), Tab does not open actions.
+    key(a, c.SDL_SCANCODE_TAB);
+    try std.testing.expect(!a.sel.actions_open);
+    a.sel.view = .folder;
+    a.sel.folder = "/a";
+    reload(a);
+    key(a, c.SDL_SCANCODE_TAB);
+    try std.testing.expect(a.sel.actions_open);
+    try std.testing.expectEqual(@as(u8, 0), a.sel.actions_row);
+    // Navigate to Favorite (row 3) and toggle it.
+    key(a, c.SDL_SCANCODE_DOWN);
+    key(a, c.SDL_SCANCODE_DOWN);
+    key(a, c.SDL_SCANCODE_DOWN);
+    try std.testing.expectEqual(@as(u8, 3), a.sel.actions_row);
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expect(!a.sel.actions_open);
+    try std.testing.expect(a.sel.rows[a.sel.cursor].song.?.favorite);
+}
+
+test "O opens quick play options and adjusts values" {
+    const a = try testing.open();
+    defer testing.close(a);
+    key(a, c.SDL_SCANCODE_O);
+    try std.testing.expect(a.sel.options_open);
+    const old_random = a.cfg.random;
+    key(a, c.SDL_SCANCODE_RIGHT);
+    try std.testing.expectEqual(cycle(old_random, random_names.len, 1), a.cfg.random);
+    // Move to Autoplay (row 6) and toggle.
+    a.sel.options_row = 6;
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expect(a.sel.autoplay);
+    key(a, c.SDL_SCANCODE_O);
+    try std.testing.expect(!a.sel.options_open);
+}
+
+test "Sort and Mode dropdowns handle keyboard selection" {
+    const a = try testing.open();
+    defer testing.close(a);
+    for (0..sort_count) |i| a.sel.drop_labels[i] = sortName(@intCast(i));
+    a.sel.drop_kind = .sort;
+    a.sel.drop = .{ .open = true, .labels = a.sel.drop_labels[0..sort_count], .cursor = a.sel.sort };
+    key(a, c.SDL_SCANCODE_DOWN);
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expect(!a.sel.drop.open);
+    try std.testing.expectEqual(@as(u8, 1), a.sel.sort);
+
+    for (mode_filters, 0..) |m, i| a.sel.drop_labels[i] = m.name;
+    a.sel.drop_kind = .mode;
+    a.sel.drop = .{ .open = true, .labels = a.sel.drop_labels[0..mode_filters.len], .cursor = a.sel.mode_filter };
+    key(a, c.SDL_SCANCODE_DOWN);
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expect(!a.sel.drop.open);
+    try std.testing.expectEqual(@as(u8, 1), a.sel.mode_filter);
+}
+
+test "blockClickUnderOverlay blocks clicks under actions and quick options" {
+    const a = try testing.open();
+    defer testing.close(a);
+    a.sel.actions_open = true;
+    a.g.clicked = true;
+    blockClickUnderOverlay(a);
+    try std.testing.expect(!a.g.clicked);
+    a.sel.actions_open = false;
+
+    a.sel.options_open = true;
+    a.g.clicked = true;
+    blockClickUnderOverlay(a);
+    try std.testing.expect(!a.g.clicked);
+    a.sel.options_open = false;
 }

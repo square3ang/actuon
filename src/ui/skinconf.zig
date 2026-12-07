@@ -5,7 +5,9 @@ const gfx = @import("gfx.zig");
 const i18n = @import("i18n.zig");
 const tr = i18n.tr;
 const app_mod = @import("app.zig");
+const config = @import("../game/config.zig");
 const settings = @import("settings.zig");
+const skinslots = @import("skinslots.zig");
 const skin_mod = @import("../skin/skin.zig");
 const jsonskin = @import("../skin/jsonskin.zig");
 const testing = @import("testing.zig");
@@ -20,22 +22,26 @@ pub const State = struct {
     first: usize = 0,
     root: []const u8 = "",
     want: i32 = 0,
-    back: app_mod.Scene = .settings,
+    slot: config.SkinSlot = .select,
 };
 
-pub fn open(a: *App, root_in: []const u8, want: i32, back: app_mod.Scene) void {
+pub fn isOpen(a: *const App) bool {
+    return a.skinconf.rows.len > 0;
+}
+
+pub fn open(a: *App, slot: config.SkinSlot) void {
     close(a);
+    const root_in = a.cfg.skinFor(slot);
+    const want = skin_mod.slotType(slot);
     var arena = std.heap.ArenaAllocator.init(a.gpa);
     const al = arena.allocator();
     const root = al.dupe(u8, root_in) catch return;
     const rows = skin_mod.options(al, a.io, root, want) catch &.{};
     if (rows.len == 0) {
         arena.deinit();
-        if (back == .settings) return settings.say(a, "This skin has no settings.", .{});
-        return a.showNotice(tr("This skin has no settings."));
+        return settings.say(a, "This skin has no settings.", .{});
     }
-    a.skinconf = .{ .arena = arena, .rows = rows, .conf = skin_mod.loadConf(al, a.io, root, want), .root = root, .want = want, .back = back };
-    a.scene = .skinconf;
+    a.skinconf = .{ .arena = arena, .rows = rows, .conf = skin_mod.loadConf(al, a.io, root, want), .root = root, .want = want, .slot = slot };
 }
 
 pub fn close(a: *App) void {
@@ -76,6 +82,7 @@ fn change(a: *App, row: usize, dir: i32) void {
 
 pub fn key(a: *App, sc: c.SDL_Scancode) void {
     const s = &a.skinconf;
+    if (s.rows.len == 0) return;
     switch (sc) {
         c.SDL_SCANCODE_UP => {
             a.sfx(.move);
@@ -89,33 +96,48 @@ pub fn key(a: *App, sc: c.SDL_Scancode) void {
         c.SDL_SCANCODE_RIGHT, c.SDL_SCANCODE_RETURN => change(a, s.cursor, 1),
         c.SDL_SCANCODE_ESCAPE => {
             a.sfx(.back);
-            const back = s.back;
             close(a);
-            a.scene = back;
         },
         else => {},
     }
 }
 
-pub fn draw(a: *App) void {
+pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     const g = &a.g;
     const s = &a.skinconf;
     const u = g.h / 720;
-    if (s.arena == null) {
-        a.scene = .settings;
+    if (!isOpen(a)) return;
+    g.panel(px, 18 * u, pw, help_y - 26 * u, "");
+
+    const back_label = tr("< Back");
+    const back_w = g.measure(back_label, g.scaled(13)) + 20 * u;
+    const back_x = px + 16 * u;
+    const back_y = 26 * u;
+    const back_h = 28 * u;
+    g.round(back_x, back_y, back_w, back_h, 6 * u, if (g.hit(back_x, back_y, back_w, back_h)) gfx.rule else gfx.well);
+    g.textCentered(back_label, back_x + back_w / 2, back_y + 6 * u, g.scaled(13), gfx.white);
+    if (g.clickIn(back_x, back_y, back_w, back_h)) {
+        a.sfx(.back);
+        close(a);
         return;
     }
-    _ = g.text(tr("Skin settings"), 22 * u, 18 * u, g.scaled(32), gfx.white);
-    g.textRight(if (s.root.len == 0) tr("Built-in") else std.fs.path.basename(s.root), g.w - 22 * u, 28 * u, g.scaled(16), gfx.dim);
 
-    const top = 76 * u;
-    const help_y = g.h - 44 * u;
-    const row_h = 44 * u;
-    const fit: usize = @max(@as(usize, @intFromFloat((help_y - top) / row_h)), 1);
+    var title_buf: [128]u8 = undefined;
+    const title = std.fmt.bufPrint(&title_buf, "{s} > {s}", .{ tr("Skin"), skinslots.slotName(s.slot) }) catch tr("Skin");
+    const skin_name = if (s.root.len == 0) tr("Built-in") else std.fs.path.basename(s.root);
+    const name_w = g.measure(skin_name, g.scaled(14));
+    const title_x = back_x + back_w + 12 * u;
+    g.textClip(title, title_x, 28 * u, @max(pw - (title_x - px) - name_w - 32 * u, 40 * u), g.scaled(22), gfx.white);
+    g.textRight(skin_name, px + pw - 16 * u, 33 * u, g.scaled(14), gfx.dim);
+
+    const top = 72 * u;
+    const bottom = help_y - 12 * u;
+    const row_h = 42 * u;
+    const fit: usize = @max(@as(usize, @intFromFloat((bottom - top) / row_h)), 1);
     s.first = @max(@min(s.first, s.cursor), (s.cursor + 1) -| fit);
-    const rx = 14 * u;
-    const rw = g.w - 28 * u;
-    const value_w = 340 * u;
+    const rx = px + 8 * u;
+    const rw = pw - 16 * u;
+    const value_w = @min(340 * u, rw * 0.45);
     const right = rx + rw - 14 * u;
     for (s.rows[s.first..@min(s.first + fit, s.rows.len)], s.first..) |o, i| {
         const y = top + @as(f32, @floatFromInt(i - s.first)) * row_h;
@@ -131,12 +153,12 @@ pub fn draw(a: *App) void {
             std.fmt.bufPrint(&label_buf, "{s}: {s}", .{ o.name, jsonskin.Offset.axes[o.field] }) catch o.name
         else
             o.name;
-        g.textClip(label, rx + 12 * u, ty, rw - value_w - 40 * u, g.scaled(16), gfx.white);
+        g.textClip(label, rx + 12 * u, ty, @max(rw - value_w - 40 * u, 40 * u), g.scaled(16), gfx.white);
         const value = if (o.kind == .offset) blk: {
             var v = s.conf.offset.map.get(o.name) orelse jsonskin.Offset{};
             break :blk std.fmt.bufPrint(&buf, "{d}", .{v.axis(o.field).*}) catch "";
         } else picked(s, o);
-        const w = @min(g.measure(value, g.scaled(16)), value_w - 60 * u);
+        const w = @min(g.measure(value, g.scaled(16)), @max(value_w - 60 * u, 40 * u));
         const col = if (on) gfx.white else gfx.dim;
         g.textRight(">", right, ty, g.scaled(16), col);
         g.textClip(value, right - 30 * u - w, ty, w, g.scaled(16), gfx.white);
@@ -154,20 +176,20 @@ pub fn draw(a: *App) void {
             s.cursor = i;
         }
     }
-    _ = g.text(tr("Left/Right changes the value. Changes show on song select and from the next play. Esc goes back."), 22 * u, help_y + 10 * u, g.scaled(14), gfx.dim);
 }
 
-test "the cursor wraps and escape returns where it came from" {
+test "inline skin options wrap cursor and escape closes back to settings" {
     const a = try testing.open();
     defer testing.close(a);
     const rows = [_]Option{ undefined, undefined, undefined };
-    a.skinconf = .{ .rows = &rows, .back = .skinslots };
-    a.scene = .skinconf;
+    a.skinconf = .{ .rows = &rows, .slot = .beat7 };
+    a.scene = .settings;
+    try std.testing.expect(isOpen(a));
     key(a, c.SDL_SCANCODE_UP);
     try std.testing.expectEqual(@as(usize, 2), a.skinconf.cursor);
     key(a, c.SDL_SCANCODE_DOWN);
     try std.testing.expectEqual(@as(usize, 0), a.skinconf.cursor);
     key(a, c.SDL_SCANCODE_ESCAPE);
-    try std.testing.expectEqual(.skinslots, a.scene);
-    try std.testing.expectEqual(@as(usize, 0), a.skinconf.rows.len);
+    try std.testing.expectEqual(.settings, a.scene);
+    try std.testing.expect(!isOpen(a));
 }

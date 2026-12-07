@@ -32,7 +32,7 @@ const skin_mod = @import("../skin/skin.zig");
 const skin_scene = @import("../skin/scene.zig");
 const Session = session_mod.Session;
 
-pub const Scene = enum { select, loading, play, result, settings, skinconf, skinslots, versus };
+pub const Scene = enum { select, loading, play, result, settings, versus };
 
 pub const Pending = struct {
     params: session_mod.Params,
@@ -333,7 +333,7 @@ pub const App = struct {
             a.engine.uiStop(s);
             a.res.music_slot = null;
         };
-        const want = a.scene == .select or a.scene == .settings or a.scene == .skinconf or a.scene == .skinslots or a.scene == .versus;
+        const want = a.scene == .select or a.scene == .settings or a.scene == .versus;
         if (a.decide_bgm_on and a.decide_at == 0) {
             a.engine.uiStop(engine_mod.decide_slot);
             a.decide_bgm_on = false;
@@ -864,8 +864,6 @@ pub const App = struct {
             .select => select.key(a, sc),
             .result => result.key(a, sc),
             .settings => settings.key(a, sc),
-            .skinconf => skinconf.key(a, sc),
-            .skinslots => skinslots.key(a, sc),
             .versus => versus.key(a, sc),
             .loading => if (!repeat) a.decideKey(sc),
             else => {},
@@ -1107,14 +1105,6 @@ pub const App = struct {
                 .settings => {
                     a.g.backdrop();
                     settings.draw(a);
-                },
-                .skinconf => {
-                    a.g.backdrop();
-                    skinconf.draw(a);
-                },
-                .skinslots => {
-                    a.g.backdrop();
-                    skinslots.draw(a);
                 },
                 .versus => {
                     a.g.backdrop();

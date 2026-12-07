@@ -4,6 +4,7 @@ const c = @import("c");
 const config = @import("../game/config.zig");
 const fs = @import("../platform/fs.zig");
 const skin_mod = @import("../skin/skin.zig");
+const skinconf = @import("skinconf.zig");
 const skinslots = @import("skinslots.zig");
 const Drop = @import("dropdown.zig").Drop;
 const skin_sound = @import("../audio/skin_sound.zig");
@@ -98,8 +99,6 @@ pub const Item = enum {
     bga_upscale,
     language,
     skin,
-    skin_slots,
-    open_skins,
     green,
     lane_cover,
     lane_cover_on,
@@ -139,7 +138,7 @@ pub const Item = enum {
             .assist_expand_judge, .assist_constant, .assist_judge_area, .assist_legacy, .assist_mark_note, .assist_bpm_guide, .assist_no_mine => .assist,
             .volume, .key_volume, .bg_volume, .bgm_volume, .bgm_set, .sfx_volume, .sound_set, .audio_rate, .audio_frames, .audio_device => .audio,
             .resolution, .fullscreen, .vsync, .fps_limit, .reflex, .bga, .bga_upscale, .language => .display,
-            .skin, .skin_slots, .open_skins => .skin,
+            .skin => .skin,
             .green, .lane_cover, .lane_cover_on, .lift, .lift_on, .hidden, .hidden_on, .judge_offset, .visual_offset => .timing,
             .import_beatoraja, .import_lr2 => .scores,
             .ir_url, .ir_signup, .ir_signin, .ir_rename, .ir_send_failed, .ir_upload, .ir_download, .download_url, .update => .online,
@@ -195,9 +194,7 @@ pub const Item = enum {
             .bga => tr("BGA"),
             .fps_limit => tr("FPS limit"),
             .bga_upscale => tr("BGA movie upscaling (FSRCNNX)"),
-            .skin => tr("Skin"),
-            .skin_slots => tr("Skins per screen"),
-            .open_skins => tr("Open skin folder"),
+            .skin => tr("Default skin"),
             .open_data => tr("Open data folder"),
             .language => tr("Language"),
             .green => tr("Green number"),
@@ -271,9 +268,7 @@ pub const Item = enum {
             .fps_limit => tr("Applies at once. Off leaves the frame rate to VSync. Judging does not depend on it."),
             .bga_upscale => tr("Cleaner, sharper movies when they are enlarged, for a little CPU and GPU time per movie frame. Applies to the next chart for deblocking."),
             .reflex => tr("NVIDIA GPUs only. Boost holds GPU clocks high and uses more power."),
-            .open_skins => tr("Put each skin in its own folder here, then pick it under Skin."),
             .open_data => tr("Settings, scores, replays and skins live here."),
-            .skin_slots => tr("Enter picks a skin and its settings for each screen and key mode. The rest use the skin above."),
             .language => tr("The game's language. Applies at once."),
             .skin => tr("Enter or click lists the skins folder. Left/Right steps through them."),
             .green => tr("How long notes stay visible: higher is slower. Enter to type a number, 30 to 2000."),
@@ -975,6 +970,8 @@ fn drawNav(a: *App, current: Section, nav_w: f32) void {
         const hover = g.hit(14 * u, sy, nav_w, 38 * u);
         if (g.clickIn(14 * u, sy, nav_w, 38 * u)) {
             a.sfx(.confirm);
+            if (sec != .skin) skinconf.close(a);
+            a.skinslots.drop.open = false;
             s.cursor = firstOf(a, sec);
             s.inside = true;
             s.dragging = null;
@@ -1040,6 +1037,10 @@ fn drawHelp(a: *App, px: f32, pw: f32, help_y: f32, help_h: f32) void {
         tr("Waiting for the file dialog...")
     else if (s.capture_slot) |slot|
         i18n.bufPrint(&s.capture_buf, "Press the input for button {d} of {d}. Esc cancels.", .{ slot + 1, bindsOf(a, s.capture_group).len }) catch ""
+    else if (items[s.cursor] == .skin and skinconf.isOpen(a))
+        tr("Left/Right changes the value. Changes show on song select and from the next play. Esc goes back.")
+    else if (s.inside and items[s.cursor] == .skin and a.skinslots.row > 0)
+        tr("Enter or click: pick a skin   Left/Right: step   O: its options   Esc: back")
     else if (s.inside)
         items[s.cursor].help()
     else
@@ -1059,7 +1060,7 @@ pub fn draw(a: *App) void {
     if (select.tickTables(a)) say(a, "{s}", .{a.sel.status});
     if (!g.down or s.drop.open or s.editing != null or s.capture_slot != null) s.dragging = null;
     const current = items[s.cursor].section();
-    const drop_click = s.drop.open and g.clicked;
+    const drop_click = (s.drop.open or a.skinslots.drop.open) and g.clicked;
     if (drop_click) g.clicked = false;
     const nav_w = 196 * u;
     drawNav(a, current, nav_w);
@@ -1067,10 +1068,15 @@ pub fn draw(a: *App) void {
     const pw = g.w - px - 14 * u;
     const help_h = 56 * u;
     const help_y = g.h - 34 * u - help_h;
-    drawRows(a, current, px, pw, help_y);
+    if (current == .skin) {
+        if (skinconf.isOpen(a)) skinconf.drawInline(a, px, pw, help_y) else skinslots.drawInline(a, px, pw, help_y);
+    } else drawRows(a, current, px, pw, help_y);
     drawHelp(a, px, pw, help_y, help_h);
     if (s.drop.open) {
         if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
+    }
+    if (a.skinslots.drop.open) {
+        if (a.skinslots.drop.draw(a, drop_click)) |i| skinslots.choose(a, i);
     }
 }
 
@@ -1242,7 +1248,18 @@ fn pickSetRoot(a: *App, path: *[]const u8, root: *[]const u8, v: []const u8, lis
     say(a, "No sets in that folder", .{});
 }
 
-fn cycleSkin(a: *App, dir: i32) void {
+pub fn openSkinDrop(a: *App) void {
+    openDrop(a, .skin);
+}
+
+pub fn openSkinsFolder(a: *App) void {
+    var tmp = std.heap.ArenaAllocator.init(a.gpa);
+    defer tmp.deinit();
+    const dir = skin_mod.skinsDir(tmp.allocator()) catch |e| return say(a, "Could not open the folder: {t}", .{e});
+    fs.openFolder(tmp.allocator(), a.io, dir) catch |e| say(a, "Could not open the folder: {t}", .{e});
+}
+
+pub fn cycleSkin(a: *App, dir: i32) void {
     var tmp = std.heap.ArenaAllocator.init(a.gpa);
     defer tmp.deinit();
     const al = tmp.allocator();
@@ -1563,6 +1580,8 @@ fn keyTabs(a: *App, it: Item, sc: u32) void {
             a.saveConfig();
             // Left/Right steps the buffer without reopening the driver on every press.
             a.engine.reopen(a.cfg.audio_frames, a.cfg.audio_device);
+            skinconf.close(a);
+            skinslots.close(a);
             freeDrop(s);
             s.dragging = null;
             a.scene = .select;
@@ -1590,11 +1609,10 @@ fn activate(a: *App, it: Item) void {
         .ir_upload => startSync(a, true),
         .ir_download => startSync(a, false),
         .update => activateUpdate(a),
-        .skin_slots => skinslots.open(a),
-        .open_skins, .open_data => {
+        .open_data => {
             var tmp = std.heap.ArenaAllocator.init(a.gpa);
             defer tmp.deinit();
-            const dir = (if (it == .open_skins) skin_mod.skinsDir(tmp.allocator()) else fs.dataDir(tmp.allocator())) catch |e| return say(a, "Could not open the folder: {t}", .{e});
+            const dir = fs.dataDir(tmp.allocator()) catch |e| return say(a, "Could not open the folder: {t}", .{e});
             fs.openFolder(tmp.allocator(), a.io, dir) catch |e| say(a, "Could not open the folder: {t}", .{e});
         },
         .bind_4k, .bind_5k, .bind_6k, .bind_7k, .bind_10k, .bind_14k, .bind_9k, .bind_start => {
@@ -1657,7 +1675,13 @@ pub fn key(a: *App, sc: u32) void {
         if (s.drop.key(a, sc)) |i| chooseDrop(a, i);
         return;
     }
+    if (a.skinslots.drop.open) {
+        if (a.skinslots.drop.key(a, sc)) |i| skinslots.choose(a, i);
+        return;
+    }
+    if (skinconf.isOpen(a)) return skinconf.key(a, sc);
     const it = items[s.cursor];
+    if (s.inside and it == .skin) return skinslots.key(a, sc);
     if (s.inside) keyItems(a, it, sc) else keyTabs(a, it, sc);
 }
 
@@ -2013,4 +2037,42 @@ test "muting menu music keeps the setting across tab switches and steps back up"
     openItem(a, .bgm_volume);
     key(a, c.SDL_SCANCODE_RIGHT);
     try std.testing.expectApproxEqAbs(@as(f32, 0.05), a.cfg.bgm_volume, 0.001);
+}
+
+test "skin tab walks from default skin through all slots and cleans up on leave" {
+    const a = try testing.open();
+    defer testing.close(a);
+    openItem(a, .skin);
+    skinslots.ensureStarted(a);
+    try std.testing.expectEqual(@as(usize, 0), a.skinslots.row);
+    key(a, c.SDL_SCANCODE_DOWN);
+    try std.testing.expectEqual(@as(usize, 1), a.skinslots.row);
+    key(a, c.SDL_SCANCODE_UP);
+    try std.testing.expectEqual(@as(usize, 0), a.skinslots.row);
+    key(a, c.SDL_SCANCODE_UP);
+    try std.testing.expectEqual(skinslots.slots.len, a.skinslots.row);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expect(!a.set.inside);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expectEqual(.select, a.scene);
+    try std.testing.expect(a.skinslots.arena == null);
+}
+
+test "inline skin options return to the same slot on escape and close when switching tabs" {
+    const a = try testing.open();
+    defer testing.close(a);
+    openItem(a, .skin);
+    a.skinslots.row = 4;
+    const rows = [_]skin_mod.Option{ undefined, undefined };
+    a.skinconf = .{ .rows = &rows, .slot = .beat7 };
+    key(a, c.SDL_SCANCODE_DOWN);
+    try std.testing.expectEqual(@as(usize, 1), a.skinconf.cursor);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expect(!skinconf.isOpen(a));
+    try std.testing.expectEqual(.settings, a.scene);
+    try std.testing.expectEqual(@as(usize, 4), a.skinslots.row);
+
+    a.skinconf = .{ .rows = &rows, .slot = .beat7 };
+    skinconf.close(a);
+    try std.testing.expect(!skinconf.isOpen(a));
 }
