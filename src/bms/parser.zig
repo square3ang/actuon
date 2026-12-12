@@ -40,6 +40,7 @@ const assign_popn = [18]i8{ 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, 5, 6, 7, 8, -1, -
 const Ln = struct {
     wav: i32,
     section: f64 = 0,
+    tl: ?*Tl = null,
     orphan: bool = false,
     end: bool = false,
     pair: ?*Ln = null,
@@ -70,6 +71,11 @@ const Tl = struct {
     }
 };
 
+const LaneEntry = struct {
+    tl: *Tl,
+    slot: Slot,
+};
+
 const Held = struct {
     node: Tree.Node = undefined,
     tl: *Tl,
@@ -82,8 +88,7 @@ const Held = struct {
 
 const Tree = std.Treap(f64, std.math.order);
 
-// `order` must be the one the treap was built with, as std.Treap keeps its own private.
-pub fn nodeBelow(comptime order: anytype, tree: anytype, key: anytype) ?*@TypeOf(tree.*).Node {
+fn nodeBelow(comptime order: anytype, tree: anytype, key: anytype) ?*@TypeOf(tree.*).Node {
     const entry = tree.getEntryFor(key);
     if (entry.node) |node| return node.prev();
     const parent = entry.context.inserted_under orelse return null;
@@ -91,57 +96,345 @@ pub fn nodeBelow(comptime order: anytype, tree: anytype, key: anytype) ?*@TypeOf
 }
 
 fn nodeAtOrBelow(tree: *Tree, section: f64) ?*Tree.Node {
-    return tree.getEntryFor(section).node orelse nodeBelow(std.math.order, tree, section);
+    const entry = tree.getEntryFor(section);
+    if (entry.node) |node| return node;
+    const parent = entry.context.inserted_under orelse return null;
+    return if (parent.key < section) parent else parent.prev();
 }
 
 const Timelines = struct {
-    arena: *std.heap.ArenaAllocator,
+    scratch: *std.heap.ArenaAllocator,
+    chart_arena: *std.heap.ArenaAllocator,
     unlimited: bool = false,
-    // Lines of one measure may give their points in any order, so points go in a tree, not a shifted list.
-    tree: Tree = .{},
+    // Measures arrive in ascending order, so completed points live flat in `done` and the active measure stays flat unless hostile out-of-order lines spill it to `cur`.
+    done: std.ArrayList(*Tl) = .empty,
+    cur_list: std.ArrayList(*Tl) = .empty,
+    cur: Tree = .{},
+    cur_is_tree: bool = false,
+    prev_tail: ?*Tl = null,
+    last: ?*Tl = null,
     len: usize = 0,
-    // Most points hold a note on one lane or none, so each lane keeps a tree of only the points that do.
+    // Lanes append flat in the common monotonic case and spill to a Treap only on deep out-of-order inserts.
+    lane_list: [types.max_lanes]std.ArrayList(LaneEntry) = @splat(.empty),
     lanes: [types.max_lanes]Tree = @splat(.{}),
+    lane_is_tree: [types.max_lanes]bool = @splat(false),
+    held_count: usize = 0,
 
     /// Real charts stay under 192k points and a note or two on each, about 30 MiB; past this one is hostile.
     const max_bytes = 96 << 20;
 
-    fn add(self: *Timelines, tl: *Tl) void {
-        var entry = self.tree.getEntryFor(tl.section);
-        entry.set(&tl.node);
+    fn add(self: *Timelines, tl: *Tl) !void {
+        try self.cur_list.append(self.scratch.allocator(), tl);
+        self.last = tl;
         self.len += 1;
     }
 
+    fn lowerCur(items: []const *Tl, section: f64) usize {
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (items[mid].section < section) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    fn lowerLane(items: []const LaneEntry, section: f64) usize {
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (items[mid].tl.section < section) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    fn spillCur(self: *Timelines) void {
+        for (self.cur_list.items) |tl| {
+            var e = self.cur.getEntryFor(tl.section);
+            e.set(&tl.node);
+        }
+        self.cur_list.clearRetainingCapacity();
+        self.cur_is_tree = true;
+    }
+
+    fn spillLane(self: *Timelines, lane: usize) !void {
+        const sa = self.scratch.allocator();
+        for (self.lane_list[lane].items) |item| {
+            if (item.slot == .none) continue;
+            const held = try sa.create(Held);
+            held.* = .{ .tl = item.tl, .slot = item.slot };
+            var e = self.lanes[lane].getEntryFor(item.tl.section);
+            e.set(&held.node);
+        }
+        self.lane_list[lane].clearRetainingCapacity();
+        self.lane_is_tree[lane] = true;
+    }
+
+    fn flushBefore(self: *Timelines, section: f64) !void {
+        const sa = self.scratch.allocator();
+        if (!self.cur_is_tree) {
+            const items = self.cur_list.items;
+            if (items.len == 0) return;
+            if (items[items.len - 1].section < section) {
+                try self.done.appendSlice(sa, items);
+                self.prev_tail = items[items.len - 1];
+                self.cur_list.clearRetainingCapacity();
+                self.last = null;
+                return;
+            }
+            const cut = lowerCur(items, section);
+            if (cut > 0) {
+                try self.done.appendSlice(sa, items[0..cut]);
+                self.prev_tail = items[cut - 1];
+                const rem = items.len - cut;
+                std.mem.copyForwards(*Tl, items[0..rem], items[cut..]);
+                self.cur_list.items.len = rem;
+                if (self.last) |l| if (l.section < section) {
+                    self.last = null;
+                };
+            }
+            return;
+        }
+        const max_node = self.cur.getMax() orelse {
+            self.cur_is_tree = false;
+            return;
+        };
+        if (max_node.key < section) {
+            var it = self.cur.inorderIterator();
+            while (it.next()) |node| {
+                const tl = Tl.of(node);
+                try self.done.append(sa, tl);
+                self.prev_tail = tl;
+            }
+            self.cur = .{};
+            self.cur_is_tree = false;
+            self.last = null;
+            return;
+        }
+        while (self.cur.getMin()) |node| {
+            if (!(node.key < section)) break;
+            var e = self.cur.getEntryForExisting(node);
+            e.set(null);
+            const tl = Tl.of(node);
+            try self.done.append(sa, tl);
+            self.prev_tail = tl;
+            if (self.last == tl) self.last = null;
+        }
+        if (self.cur.getMin() == null) self.cur_is_tree = false;
+    }
+
+    fn flushAll(self: *Timelines) !void {
+        const sa = self.scratch.allocator();
+        try self.done.ensureTotalCapacity(sa, self.len);
+        if (!self.cur_is_tree) {
+            self.done.appendSliceAssumeCapacity(self.cur_list.items);
+            if (self.cur_list.items.len > 0) self.prev_tail = self.cur_list.items[self.cur_list.items.len - 1];
+            self.cur_list.clearRetainingCapacity();
+        } else {
+            var it = self.cur.inorderIterator();
+            while (it.next()) |node| {
+                const tl = Tl.of(node);
+                self.done.appendAssumeCapacity(tl);
+                self.prev_tail = tl;
+            }
+            self.cur = .{};
+            self.cur_is_tree = false;
+        }
+        self.last = null;
+    }
+
     fn slot(self: *Timelines, tl: *Tl, lane: usize) Slot {
+        if (!self.lane_is_tree[lane]) {
+            const items = self.lane_list[lane].items;
+            if (items.len == 0) return .none;
+            const tail = items[items.len - 1];
+            if (tl.section > tail.tl.section) return .none;
+            if (tl.section == tail.tl.section) return tail.slot;
+            const pos = lowerLane(items, tl.section);
+            if (pos < items.len and items[pos].tl.section == tl.section) return items[pos].slot;
+            return .none;
+        }
         const node = self.lanes[lane].getEntryFor(tl.section).node orelse return .none;
         return Held.of(node).slot;
     }
 
-    fn heldBelow(self: *Timelines, tl: *Tl, lane: usize) ?*Held {
-        return Held.of(nodeBelow(std.math.order, &self.lanes[lane], tl.section) orelse return null);
+    fn heldBelow(self: *Timelines, tl: *Tl, lane: usize) ?LaneEntry {
+        if (!self.lane_is_tree[lane]) {
+            const items = self.lane_list[lane].items;
+            var i: usize = if (items.len > 0 and tl.section > items[items.len - 1].tl.section)
+                items.len
+            else
+                lowerLane(items, tl.section);
+            while (i > 0) {
+                i -= 1;
+                if (items[i].slot != .none) return items[i];
+            }
+            return null;
+        }
+        const node = nodeBelow(std.math.order, &self.lanes[lane], tl.section) orelse return null;
+        const h = Held.of(node);
+        return .{ .tl = h.tl, .slot = h.slot };
+    }
+
+    fn clearBetweenToBg(self: *Timelines, lane: usize, start_section: f64, end_section: f64, d: *Decoder) !void {
+        const sa = self.scratch.allocator();
+        if (!self.lane_is_tree[lane]) {
+            const items = self.lane_list[lane].items;
+            var i = lowerLane(items, end_section);
+            while (i > 0) {
+                i -= 1;
+                if (!(items[i].tl.section > start_section)) break;
+                if (items[i].slot == .none) continue;
+                if (items[i].slot == .normal) try d.bg.append(sa, .{ .tl = items[i].tl, .wav = items[i].slot.normal });
+                items[i].slot = .none;
+                self.held_count -= 1;
+            }
+            while (self.lane_list[lane].items.len > 0 and self.lane_list[lane].items[self.lane_list[lane].items.len - 1].slot == .none) {
+                self.lane_list[lane].items.len -= 1;
+            }
+            return;
+        }
+        var below: ?*Held = if (nodeBelow(std.math.order, &self.lanes[lane], end_section)) |n| Held.of(n) else null;
+        while (below) |held| {
+            if (!(held.tl.section > start_section)) break;
+            below = if (held.node.prev()) |p| Held.of(p) else null;
+            if (held.slot == .normal) try d.bg.append(sa, .{ .tl = held.tl, .wav = held.slot.normal });
+            var gone = self.lanes[lane].getEntryForExisting(&held.node);
+            gone.set(null);
+            self.held_count -= 1;
+        }
     }
 
     fn setSlot(self: *Timelines, tl: *Tl, lane: usize, s: Slot) !void {
+        const sa = self.scratch.allocator();
+        if (!self.lane_is_tree[lane]) {
+            const list = &self.lane_list[lane];
+            const items = list.items;
+            if (items.len == 0 or tl.section > items[items.len - 1].tl.section) {
+                if (s == .none) return;
+                try list.append(sa, .{ .tl = tl, .slot = s });
+                self.held_count += 1;
+                return;
+            }
+            if (tl.section == items[items.len - 1].tl.section) {
+                const was_none = items[items.len - 1].slot == .none;
+                if (s == .none) {
+                    if (!was_none) self.held_count -= 1;
+                    list.items.len -= 1;
+                    while (list.items.len > 0 and list.items[list.items.len - 1].slot == .none) list.items.len -= 1;
+                } else {
+                    if (was_none) self.held_count += 1;
+                    items[items.len - 1].slot = s;
+                }
+                return;
+            }
+            const pos = lowerLane(items, tl.section);
+            if (pos < items.len and items[pos].tl.section == tl.section) {
+                const was_none = items[pos].slot == .none;
+                if (s == .none) {
+                    if (!was_none) {
+                        items[pos].slot = .none;
+                        self.held_count -= 1;
+                    }
+                } else {
+                    if (was_none) self.held_count += 1;
+                    items[pos].slot = s;
+                }
+                return;
+            }
+            if (s == .none) return;
+            if (items.len - pos <= 64) {
+                try list.insert(sa, pos, .{ .tl = tl, .slot = s });
+                self.held_count += 1;
+                return;
+            }
+            try self.spillLane(lane);
+        }
         var entry = self.lanes[lane].getEntryFor(tl.section);
         if (entry.node) |node| {
-            if (s == .none) entry.set(null) else Held.of(node).slot = s;
+            if (s == .none) {
+                entry.set(null);
+                self.held_count -= 1;
+            } else {
+                Held.of(node).slot = s;
+            }
             return;
         }
         if (s == .none) return;
-        const held = try self.arena.allocator().create(Held);
+        const held = try sa.create(Held);
         held.* = .{ .tl = tl, .slot = s };
         entry.set(&held.node);
+        self.held_count += 1;
     }
 
     fn get(self: *Timelines, section: f64) !*Tl {
-        // Every note, LN, span and sound starts by getting its point, so this one check bounds all the arena holds.
-        if (!self.unlimited and self.arena.queryCapacity() >= max_bytes) return error.TooBig;
-        if (self.tree.getEntryFor(section).node) |node| return Tl.of(node);
+        if (self.last) |l| if (l.section == section) return l;
+        // Every note, LN, span and sound starts by getting its point, so this one check bounds all the arenas hold.
+        if (!self.unlimited and self.scratch.queryCapacity() + self.chart_arena.queryCapacity() >= max_bytes) return error.TooBig;
+        const sa = self.scratch.allocator();
+        if (!self.cur_is_tree) {
+            const items = self.cur_list.items;
+            if (items.len == 0 or section > items[items.len - 1].section) {
+                const lower = if (items.len > 0) items[items.len - 1] else self.prev_tail.?;
+                const stop_part: f64 = @floatFromInt(lower.stop);
+                const time = lower.time + stop_part + (240000.0 * 1000.0 * (section - lower.section)) / lower.bpm;
+                const tl = try sa.create(Tl);
+                tl.* = .{
+                    .section = section,
+                    .time = time,
+                    .micro = truncMicro(time),
+                    .bpm = lower.bpm,
+                    .scroll = lower.scroll,
+                    .speed = lower.speed,
+                };
+                try self.cur_list.append(sa, tl);
+                self.len += 1;
+                self.last = tl;
+                return tl;
+            }
+            const pos = lowerCur(items, section);
+            if (pos < items.len and items[pos].section == section) {
+                self.last = items[pos];
+                return items[pos];
+            }
+            if (items.len < 256) {
+                const lower = if (pos > 0) items[pos - 1] else self.prev_tail.?;
+                const stop_part: f64 = @floatFromInt(lower.stop);
+                const time = lower.time + stop_part + (240000.0 * 1000.0 * (section - lower.section)) / lower.bpm;
+                const tl = try sa.create(Tl);
+                tl.* = .{
+                    .section = section,
+                    .time = time,
+                    .micro = truncMicro(time),
+                    .bpm = lower.bpm,
+                    .scroll = lower.scroll,
+                    .speed = lower.speed,
+                };
+                try self.cur_list.insert(sa, pos, tl);
+                self.len += 1;
+                self.last = tl;
+                return tl;
+            }
+            self.spillCur();
+        }
+        var entry = self.cur.getEntryFor(section);
+        if (entry.node) |node| {
+            const tl = Tl.of(node);
+            self.last = tl;
+            return tl;
+        }
         // The point at section 0 comes first, so a new point always has one below it.
-        const lower = Tl.of(nodeBelow(std.math.order, &self.tree, section).?);
+        const lower: *Tl = blk: {
+            if (entry.context.inserted_under) |parent| {
+                if (parent.key < section) break :blk Tl.of(parent);
+                if (parent.prev()) |p| break :blk Tl.of(p);
+            }
+            break :blk self.prev_tail.?;
+        };
         const stop_part: f64 = @floatFromInt(lower.stop);
         const time = lower.time + stop_part + (240000.0 * 1000.0 * (section - lower.section)) / lower.bpm;
-        const tl = try self.arena.allocator().create(Tl);
+        const tl = try sa.create(Tl);
         tl.* = .{
             .section = section,
             .time = time,
@@ -150,7 +443,9 @@ const Timelines = struct {
             .scroll = lower.scroll,
             .speed = lower.speed,
         };
-        self.add(tl);
+        entry.set(&tl.node);
+        self.len += 1;
+        self.last = tl;
         return tl;
     }
 };
@@ -162,38 +457,34 @@ pub fn truncMicro(t: f64) i64 {
     return @intFromFloat(t);
 }
 
-fn int36(a: u8, b: u8) i32 {
-    const d = struct {
-        fn f(c: u8) i32 {
-            return switch (c) {
-                '0'...'9' => c - '0',
-                'a'...'z' => c - 'a' + 10,
-                'A'...'Z' => c - 'A' + 10,
-                else => -1,
-            };
-        }
-    }.f;
-    const x = d(a);
-    const y = d(b);
-    if (x < 0 or y < 0) return -1;
-    return x * 36 + y;
+const lut36: [256]i16 = blk: {
+    var t: [256]i16 = @splat(-1);
+    for ('0'..'9' + 1) |c| t[c] = @intCast(c - '0');
+    for ('a'..'z' + 1) |c| t[c] = @intCast(c - 'a' + 10);
+    for ('A'..'Z' + 1) |c| t[c] = @intCast(c - 'A' + 10);
+    break :blk t;
+};
+
+const lut62: [256]i16 = blk: {
+    var t: [256]i16 = @splat(-1);
+    for ('0'..'9' + 1) |c| t[c] = @intCast(c - '0');
+    for ('A'..'Z' + 1) |c| t[c] = @intCast(c - 'A' + 10);
+    for ('a'..'z' + 1) |c| t[c] = @intCast(c - 'a' + 36);
+    break :blk t;
+};
+
+inline fn int36(a: u8, b: u8) i32 {
+    const x = lut36[a];
+    const y = lut36[b];
+    if ((x | y) < 0) return -1;
+    return @as(i32, x) * 36 + y;
 }
 
-fn int62(a: u8, b: u8) i32 {
-    const d = struct {
-        fn f(c: u8) i32 {
-            return switch (c) {
-                '0'...'9' => c - '0',
-                'A'...'Z' => c - 'A' + 10,
-                'a'...'z' => c - 'a' + 36,
-                else => -1,
-            };
-        }
-    }.f;
-    const x = d(a);
-    const y = d(b);
-    if (x < 0 or y < 0) return -1;
-    return x * 62 + y;
+inline fn int62(a: u8, b: u8) i32 {
+    const x = lut62[a];
+    const y = lut62[b];
+    if ((x | y) < 0) return -1;
+    return @as(i32, x) * 62 + y;
 }
 
 fn digit62(v: i32) u8 {
@@ -235,6 +526,18 @@ const LineIter = struct {
     fn next(it: *LineIter) ?[]const u8 {
         if (it.i >= it.data.len) return null;
         const start = it.i;
+        const V = @Vector(16, u8);
+        const v_lf: V = @splat('\n');
+        const v_cr: V = @splat('\r');
+        while (it.i + 16 <= it.data.len) {
+            const chunk: V = it.data[it.i..][0..16].*;
+            const mask: u16 = @bitCast((chunk == v_lf) | (chunk == v_cr));
+            if (mask != 0) {
+                it.i += @ctz(mask);
+                break;
+            }
+            it.i += 16;
+        }
         while (it.i < it.data.len and it.data[it.i] != '\n' and it.data[it.i] != '\r') it.i += 1;
         const line = it.data[start..it.i];
         if (it.i < it.data.len) {
@@ -261,8 +564,12 @@ const Rng = struct {
     }
 };
 
+const BarLine = struct { ch: i16, line: []const u8 };
+
 const Decoder = struct {
     a: std.mem.Allocator,
+    sa: std.mem.Allocator,
+    scratch: *std.heap.ArenaAllocator,
     chart: *Chart,
     enc: encoding.Encoding,
     base: i32 = 36,
@@ -276,7 +583,8 @@ const Decoder = struct {
     bm: []i32,
     wavlist: std.ArrayList([]const u8) = .empty,
     bgalist: std.ArrayList([]const u8) = .empty,
-    bars: []std.ArrayList([]const u8),
+    bars: []std.ArrayList(BarLine),
+    bar_has_tempo: *[1000]bool,
     mode: Mode = .beat5,
     bg: std.ArrayList(struct { tl: *Tl, wav: i32 }) = .empty,
     hidden: std.ArrayList(struct { tl: *Tl, wav: i32, lane: u8 }) = .empty,
@@ -320,31 +628,33 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8, opts: Options) Error!Chart
     var chart: Chart = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer chart.arena.deinit();
     const a = chart.arena.allocator();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
     chart.is_pms = opts.is_pms;
     hash.fill(&chart, raw);
     // Lines are split on bytes, so UTF-16 becomes UTF-8 first and UTF-8 BOM is stripped after hashing.
     const raw_enc = encoding.detect(raw);
     const data = switch (raw_enc) {
-        .utf16le, .utf16be => try encoding.toUtf8(a, raw, raw_enc),
+        .utf16le, .utf16be => try encoding.toUtf8(sa, raw, raw_enc),
         .utf8 => if (std.mem.startsWith(u8, raw, "\xEF\xBB\xBF")) raw[3..] else raw,
         else => raw,
     };
 
-    const bars = try a.alloc(std.ArrayList([]const u8), 1000);
+    const bars = try sa.alloc(std.ArrayList(BarLine), 1000);
     for (bars) |*b| b.* = .empty;
-    const wm = try a.alloc(i32, 62 * 62);
-    const bm = try a.alloc(i32, 62 * 62);
-    @memset(wm, -2);
-    @memset(bm, -2);
+    var bar_has_tempo: [1000]bool = @splat(false);
+    var wm: [62 * 62]i32 = @splat(-2);
+    var bm: [62 * 62]i32 = @splat(-2);
 
     const enc: encoding.Encoding = if (raw_enc == .utf16le or raw_enc == .utf16be) .utf8 else raw_enc;
-    var d: Decoder = .{ .a = a, .chart = &chart, .enc = enc, .wm = wm, .bm = bm, .bars = bars };
+    var d: Decoder = .{ .a = a, .sa = sa, .scratch = &scratch, .chart = &chart, .enc = enc, .wm = &wm, .bm = &bm, .bars = bars, .bar_has_tempo = &bar_has_tempo };
     d.mode = if (opts.is_pms) .popn9 else .beat5;
 
     // #BASE must be known before any table is read.
     var it: LineIter = .{ .data = data };
     while (it.next()) |line| {
-        if (line.len >= 2 and line[0] == '#' and reserve(line, "BASE") and line.len > 5 and line[5] == ' ') {
+        if (line.len > 5 and line[0] == '#' and (line[1] | 0x20) == 'b' and line[5] == ' ' and reserve(line, "BASE")) {
             const v = parseI(line[6..]) orelse 36;
             d.base = if (v == 62) 62 else 36;
         }
@@ -372,77 +682,114 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8, opts: Options) Error!Chart
 
     it = .{ .data = data };
     while (it.next()) |line| {
-        if (line.len < 2) continue;
-        if (line[0] != '#') continue;
+        if (line.len < 2 or line[0] != '#') continue;
 
-        if (reserve(line, "RANDOM") or reserve(line, "SETRANDOM")) {
-            const is_set = reserve(line, "SETRANDOM");
-            const v = (try pickBranch(a, line, is_set, opts, &rng, &random_values)) orelse continue;
-            try rnd_stack.append(a, v);
-            chart.has_random = true;
-            continue;
-        }
-        if (reserve(line, "ENDRANDOM")) {
-            _ = rnd_stack.pop();
-            continue;
-        }
-        if (reserve(line, "ENDSW")) {
-            _ = sw_stack.pop();
-            continue;
-        }
-        if (reserve(line, "ELSEIF") or reserve(line, "ELSE") or reserve(line, "IF") or reserve(line, "ENDIF") or reserve(line, "END")) {
-            if (reserve(line, "ELSEIF")) {
-                if (if_stack.items.len > 0) {
-                    const f = &if_stack.items[if_stack.items.len - 1];
-                    const cond = if (line.len > 8) parseI(line[7..]) else null;
-                    f.active = !f.matched and cond != null and cond.? == f.value;
-                    if (f.active) f.matched = true;
-                }
-                continue;
-            }
-            if (reserve(line, "ELSE")) {
-                if (if_stack.items.len > 0) {
-                    const f = &if_stack.items[if_stack.items.len - 1];
-                    f.active = !f.matched;
-                    f.matched = true;
-                }
-                continue;
-            }
-            if (reserve(line, "ENDIF") or reserve(line, "END")) {
-                _ = if_stack.pop();
-                continue;
-            }
-            const cur = if (rnd_stack.items.len > 0) rnd_stack.items[rnd_stack.items.len - 1] else null;
-            if (cur) |value| {
-                const cond = if (line.len > 4) parseI(line[3..]) else null;
-                const hit = cond != null and cond.? == value;
-                try if_stack.append(a, .{ .value = value, .matched = hit, .active = hit, .outer = Frame.live(if_stack.items) });
-            } else {
-                try if_stack.append(a, .{ .value = 0, .matched = false, .active = false, .outer = Frame.live(if_stack.items) });
-            }
-            continue;
-        }
-        if (reserve(line, "SWITCH") or reserve(line, "SETSWITCH")) {
-            const is_set = reserve(line, "SETSWITCH");
-            const v = (try pickBranch(a, line, is_set, opts, &rng, &random_values)) orelse continue;
-            try sw_stack.append(a, .{ .value = v, .matched = false, .active = false, .outer = Frame.live(sw_stack.items) });
-            chart.has_random = true;
-            continue;
-        }
-        if (reserve(line, "CASE")) {
-            if (sw_stack.items.len > 0) {
-                const f = &sw_stack.items[sw_stack.items.len - 1];
-                const cond = if (line.len > 6) parseI(line[5..]) else null;
-                // fallthrough: an active case stays active until #SKIP
-                if (!f.active and !f.matched and cond != null and cond.? == f.value) {
-                    f.active = true;
-                    f.matched = true;
+        const c = line[1];
+        if (c >= '0' and c <= '9') {
+            if (!Frame.live(if_stack.items) or !Frame.live(sw_stack.items)) continue;
+            if (line.len > 6) {
+                const c2 = line[2];
+                const c3 = line[3];
+                if (c2 >= '0' and c2 <= '9' and c3 >= '0' and c3 <= '9') {
+                    const bar: usize = @as(usize, c - '0') * 100 + @as(usize, c2 - '0') * 10 + (c3 - '0');
+                    const ch = int36(line[4], line[5]);
+                    try bars[bar].append(sa, .{ .ch = @intCast(ch), .line = line });
+                    if (ch == 3 or ch == 8 or ch == 9 or ch == CH_SCROLL or ch == CH_SPEED) bar_has_tempo[bar] = true;
+                    maxsec = @max(maxsec, bar);
+                    continue;
                 }
             }
+            if (!opts.is_pms and c == '4' and std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), "#4K")) {
+                // Qwilight's own header. It takes no value, and 4K wins over 6K.
+                d.mode = .beat4;
+            } else if (!opts.is_pms and d.mode != .beat4 and c == '6' and std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), "#6K")) {
+                d.mode = .beat6;
+            }
             continue;
         }
-        if (reserve(line, "DEF")) {
-            if (std.ascii.startsWithIgnoreCase(line, "#DEFEXRANK")) {} else {
+
+        const cl = c | 0x20;
+        switch (cl) {
+            'r' => if (reserve(line, "RANDOM")) {
+                const v = (try pickBranch(a, line, false, opts, &rng, &random_values)) orelse continue;
+                try rnd_stack.append(a, v);
+                chart.has_random = true;
+                continue;
+            },
+            's' => {
+                if (reserve(line, "SETRANDOM")) {
+                    const v = (try pickBranch(a, line, true, opts, &rng, &random_values)) orelse continue;
+                    try rnd_stack.append(a, v);
+                    chart.has_random = true;
+                    continue;
+                }
+                if (reserve(line, "SWITCH") or reserve(line, "SETSWITCH")) {
+                    const is_set = reserve(line, "SETSWITCH");
+                    const v = (try pickBranch(a, line, is_set, opts, &rng, &random_values)) orelse continue;
+                    try sw_stack.append(a, .{ .value = v, .matched = false, .active = false, .outer = Frame.live(sw_stack.items) });
+                    chart.has_random = true;
+                    continue;
+                }
+                if (reserve(line, "SKIP")) {
+                    if (sw_stack.items.len > 0) sw_stack.items[sw_stack.items.len - 1].active = false;
+                    continue;
+                }
+            },
+            'e' => {
+                if (reserve(line, "ENDRANDOM")) {
+                    _ = rnd_stack.pop();
+                    continue;
+                }
+                if (reserve(line, "ENDSW")) {
+                    _ = sw_stack.pop();
+                    continue;
+                }
+                if (reserve(line, "ELSEIF")) {
+                    if (if_stack.items.len > 0) {
+                        const f = &if_stack.items[if_stack.items.len - 1];
+                        const cond = if (line.len > 8) parseI(line[7..]) else null;
+                        f.active = !f.matched and cond != null and cond.? == f.value;
+                        if (f.active) f.matched = true;
+                    }
+                    continue;
+                }
+                if (reserve(line, "ELSE")) {
+                    if (if_stack.items.len > 0) {
+                        const f = &if_stack.items[if_stack.items.len - 1];
+                        f.active = !f.matched;
+                        f.matched = true;
+                    }
+                    continue;
+                }
+                if (reserve(line, "ENDIF") or reserve(line, "END")) {
+                    _ = if_stack.pop();
+                    continue;
+                }
+            },
+            'i' => if (reserve(line, "IF")) {
+                const cur = if (rnd_stack.items.len > 0) rnd_stack.items[rnd_stack.items.len - 1] else null;
+                if (cur) |value| {
+                    const cond = if (line.len > 4) parseI(line[3..]) else null;
+                    const hit = cond != null and cond.? == value;
+                    try if_stack.append(a, .{ .value = value, .matched = hit, .active = hit, .outer = Frame.live(if_stack.items) });
+                } else {
+                    try if_stack.append(a, .{ .value = 0, .matched = false, .active = false, .outer = Frame.live(if_stack.items) });
+                }
+                continue;
+            },
+            'c' => if (reserve(line, "CASE")) {
+                if (sw_stack.items.len > 0) {
+                    const f = &sw_stack.items[sw_stack.items.len - 1];
+                    const cond = if (line.len > 6) parseI(line[5..]) else null;
+                    // fallthrough: an active case stays active until #SKIP
+                    if (!f.active and !f.matched and cond != null and cond.? == f.value) {
+                        f.active = true;
+                        f.matched = true;
+                    }
+                }
+                continue;
+            },
+            'd' => if (reserve(line, "DEF") and !std.ascii.startsWithIgnoreCase(line, "#DEFEXRANK")) {
                 if (sw_stack.items.len > 0) {
                     const f = &sw_stack.items[sw_stack.items.len - 1];
                     if (!f.active and !f.matched) {
@@ -451,113 +798,110 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8, opts: Options) Error!Chart
                     }
                 }
                 continue;
-            }
-        }
-        if (reserve(line, "SKIP")) {
-            if (sw_stack.items.len > 0) sw_stack.items[sw_stack.items.len - 1].active = false;
-            continue;
+            },
+            else => {},
         }
 
         if (!Frame.live(if_stack.items) or !Frame.live(sw_stack.items)) continue;
 
-        const c = line[1];
-        if (c >= '0' and c <= '9' and line.len > 6) {
-            const c2 = line[2];
-            const c3 = line[3];
-            if (c2 >= '0' and c2 <= '9' and c3 >= '0' and c3 <= '9') {
-                const bar: usize = @as(usize, c - '0') * 100 + @as(usize, c2 - '0') * 10 + (c3 - '0');
-                try bars[bar].append(a, line);
-                maxsec = @max(maxsec, bar);
-            }
-        } else if (reserve(line, "BPM")) {
-            if (line.len > 4 and line[4] == ' ') {
-                if (parseF(line[5..])) |bpm| if (validBpm(bpm)) {
-                    chart.bpm = bpm;
-                };
-            } else if (line.len > 7) {
-                const key = d.idx(line, 4);
-                if (key >= 0) if (parseF(line[7..])) |bpm| if (validBpm(bpm)) try d.bpm_table.put(a, key, bpm);
-            }
-        } else if (reserve(line, "WAV")) {
-            if (line.len >= 8) {
+        switch (cl) {
+            'w' => if (reserve(line, "WAV") and line.len >= 8) {
                 const key = d.idx(line, 4);
                 if (key >= 0) {
                     wm[@intCast(key)] = @intCast(d.wavlist.items.len);
                     try d.wavlist.append(a, try d.path(line[7..]));
                 }
-            }
-        } else if (reserve(line, "BMP")) {
-            if (line.len >= 8) {
-                const key = d.idx(line, 4);
-                if (key >= 0) {
-                    bm[@intCast(key)] = @intCast(d.bgalist.items.len);
-                    try d.bgalist.append(a, try d.path(line[7..]));
+            },
+            'b' => {
+                if (reserve(line, "BPM")) {
+                    if (line.len > 4 and line[4] == ' ') {
+                        if (parseF(line[5..])) |bpm| if (validBpm(bpm)) {
+                            chart.bpm = bpm;
+                        };
+                    } else if (line.len > 7) {
+                        const key = d.idx(line, 4);
+                        if (key >= 0) if (parseF(line[7..])) |bpm| if (validBpm(bpm)) try d.bpm_table.put(sa, key, bpm);
+                    }
+                } else if (reserve(line, "BMP") and line.len >= 8) {
+                    const key = d.idx(line, 4);
+                    if (key >= 0) {
+                        bm[@intCast(key)] = @intCast(d.bgalist.items.len);
+                        try d.bgalist.append(a, try d.path(line[7..]));
+                    }
+                } else if (reserve(line, "BACKBMP") and line.len > 9) {
+                    chart.backbmp = try d.path(line[9..]);
+                } else if (reserve(line, "BANNER") and line.len > 8) {
+                    chart.banner = try d.path(line[8..]);
                 }
-            }
-        } else if (reserve(line, "STOP")) {
-            if (line.len >= 9) {
-                const key = d.idx(line, 5);
-                if (key >= 0) if (parseF(line[8..])) |v| try d.stop_table.put(a, key, @abs(v) / 192.0);
-            }
-        } else if (reserve(line, "SCROLL")) {
-            if (line.len >= 11) {
-                const key = d.idx(line, 7);
-                if (key >= 0) if (parseF(line[10..])) |v| try d.scroll_table.put(a, key, v);
-            }
-        } else if (reserve(line, "SPEED")) {
-            if (line.len >= 10) {
-                const key = d.idx(line, 6);
-                if (key >= 0) if (parseF(line[9..])) |v| try d.speed_table.put(a, key, v);
-            }
-        } else if (reserve(line, "SUBTITLE") and line.len > 10) {
-            chart.subtitle = try d.text(line[10..]);
-        } else if (reserve(line, "SUBARTIST") and line.len > 11) {
-            chart.subartist = try d.text(line[11..]);
-        } else if (reserve(line, "GENRE") and line.len > 7) {
-            chart.genre = try d.text(line[7..]);
-        } else if (reserve(line, "TITLE") and line.len > 7) {
-            chart.title = try d.text(line[7..]);
-        } else if (reserve(line, "ARTIST") and line.len > 8) {
-            chart.artist = try d.text(line[8..]);
-        } else if (reserve(line, "PLAYLEVEL") and line.len > 11) {
-            chart.playlevel = try d.text(line[11..]);
-        } else if (reserve(line, "RANK") and line.len > 6) {
-            if (parseI(line[6..])) |r| if (r >= 0 and r < 5) {
-                rank = r;
-                rank_type = .rank;
-            };
-        } else if (reserve(line, "DEFEXRANK") and line.len > 11) {
-            if (parseI(line[11..])) |r| if (r >= 1 and r <= 1_000_000) {
-                rank = r;
-                rank_type = .defex;
-            };
-        } else if (reserve(line, "TOTAL") and line.len > 7) {
-            if (parseF(line[7..])) |t| if (t > 0) {
-                chart.total = t;
-                chart.total_defined = true;
-            };
-        } else if (reserve(line, "STAGEFILE") and line.len > 11) {
-            chart.stagefile = try d.path(line[11..]);
-        } else if (reserve(line, "BACKBMP") and line.len > 9) {
-            chart.backbmp = try d.path(line[9..]);
-        } else if (reserve(line, "PREVIEW") and line.len > 9) {
-            chart.preview = try d.path(line[9..]);
-        } else if (reserve(line, "BANNER") and line.len > 8) {
-            chart.banner = try d.path(line[8..]);
-        } else if (reserve(line, "LNOBJ") and line.len > 7) {
-            const arg = std.mem.trim(u8, line[7..], " \t");
-            if (arg.len >= 2) d.lnobj = if (d.base == 62) int62(arg[0], arg[1]) else int36(arg[0], arg[1]);
-        } else if (reserve(line, "LNMODE") and line.len > 8) {
-            if (parseI(line[8..])) |m| if (m >= 0 and m <= 3) {
-                d.lnmode = @intCast(m);
-            };
-        } else if (reserve(line, "DIFFICULTY") and line.len > 12) {
-            if (parseI(line[12..])) |v| chart.difficulty = v;
-        } else if (!opts.is_pms and std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), "#4K")) {
-            // Qwilight's own header. It takes no value, and 4K wins over 6K.
-            d.mode = .beat4;
-        } else if (!opts.is_pms and d.mode != .beat4 and std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), "#6K")) {
-            d.mode = .beat6;
+            },
+            's' => {
+                if (reserve(line, "STOP") and line.len >= 9) {
+                    const key = d.idx(line, 5);
+                    if (key >= 0) if (parseF(line[8..])) |v| try d.stop_table.put(sa, key, @abs(v) / 192.0);
+                } else if (reserve(line, "SCROLL") and line.len >= 11) {
+                    const key = d.idx(line, 7);
+                    if (key >= 0) if (parseF(line[10..])) |v| try d.scroll_table.put(sa, key, v);
+                } else if (reserve(line, "SPEED") and line.len >= 10) {
+                    const key = d.idx(line, 6);
+                    if (key >= 0) if (parseF(line[9..])) |v| try d.speed_table.put(sa, key, v);
+                } else if (reserve(line, "SUBTITLE") and line.len > 10) {
+                    chart.subtitle = try d.text(line[10..]);
+                } else if (reserve(line, "SUBARTIST") and line.len > 11) {
+                    chart.subartist = try d.text(line[11..]);
+                } else if (reserve(line, "STAGEFILE") and line.len > 11) {
+                    chart.stagefile = try d.path(line[11..]);
+                }
+            },
+            't' => {
+                if (reserve(line, "TITLE") and line.len > 7) {
+                    chart.title = try d.text(line[7..]);
+                } else if (reserve(line, "TOTAL") and line.len > 7) {
+                    if (parseF(line[7..])) |t| if (t > 0) {
+                        chart.total = t;
+                        chart.total_defined = true;
+                    };
+                }
+            },
+            'a' => if (reserve(line, "ARTIST") and line.len > 8) {
+                chart.artist = try d.text(line[8..]);
+            },
+            'g' => if (reserve(line, "GENRE") and line.len > 7) {
+                chart.genre = try d.text(line[7..]);
+            },
+            'p' => {
+                if (reserve(line, "PLAYLEVEL") and line.len > 11) {
+                    chart.playlevel = try d.text(line[11..]);
+                } else if (reserve(line, "PREVIEW") and line.len > 9) {
+                    chart.preview = try d.path(line[9..]);
+                }
+            },
+            'r' => if (reserve(line, "RANK") and line.len > 6) {
+                if (parseI(line[6..])) |r| if (r >= 0 and r < 5) {
+                    rank = r;
+                    rank_type = .rank;
+                };
+            },
+            'd' => {
+                if (reserve(line, "DEFEXRANK") and line.len > 11) {
+                    if (parseI(line[11..])) |r| if (r >= 1 and r <= 1_000_000) {
+                        rank = r;
+                        rank_type = .defex;
+                    };
+                } else if (reserve(line, "DIFFICULTY") and line.len > 12) {
+                    if (parseI(line[12..])) |v| chart.difficulty = v;
+                }
+            },
+            'l' => {
+                if (reserve(line, "LNOBJ") and line.len > 7) {
+                    const arg = std.mem.trim(u8, line[7..], " \t");
+                    if (arg.len >= 2) d.lnobj = if (d.base == 62) int62(arg[0], arg[1]) else int36(arg[0], arg[1]);
+                } else if (reserve(line, "LNMODE") and line.len > 8) {
+                    if (parseI(line[8..])) |m| if (m >= 0 and m <= 3) {
+                        d.lnmode = @intCast(m);
+                    };
+                }
+            },
+            else => {},
         }
     }
 
@@ -575,45 +919,102 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8, opts: Options) Error!Chart
 const Section = struct { sectionnum: f64, rate: f64 };
 
 fn each(d: *Decoder, line: []const u8, ctx: anytype, f: anytype) !void {
-    const colon = std.mem.indexOfScalar(u8, line, ':');
-    const start = if (colon) |p| p + 1 else 0;
-    const split = (line.len - start) / 2;
-    for (0..split) |i| {
-        const at = start + i * 2;
-        const v = if (d.base == 62) int62(line[at], line[at + 1]) else int36(line[at], line[at + 1]);
-        if (v > 0) try f(ctx, @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(split)), v);
+    const start: usize = if (line.len > 6 and line[6] == ':')
+        7
+    else if (std.mem.indexOfScalar(u8, line, ':')) |p|
+        p + 1
+    else
+        0;
+    const tail = line[start..];
+    const split = tail.len / 2;
+    if (split == 0) return;
+    const split_f: f64 = @floatFromInt(split);
+    const base62 = d.base == 62;
+    const V = @Vector(16, u8);
+    const z16: V = @splat('0');
+    var i: usize = 0;
+    while (i + 8 <= split) : (i += 8) {
+        const chunk: V = tail[i * 2 ..][0..16].*;
+        var neq: u16 = @bitCast(chunk != z16);
+        while (neq != 0) {
+            const pair: usize = @ctz(neq) >> 1;
+            neq &= ~(@as(u16, 3) << @intCast(pair * 2));
+            const idx = i + pair;
+            const at = idx * 2;
+            const v = if (base62) int62(tail[at], tail[at + 1]) else int36(tail[at], tail[at + 1]);
+            if (v > 0) try f(ctx, @as(f64, @floatFromInt(idx)) / split_f, v);
+        }
+    }
+    while (i < split) : (i += 1) {
+        const at = i * 2;
+        if (tail[at] == '0' and tail[at + 1] == '0') continue;
+        const v = if (base62) int62(tail[at], tail[at + 1]) else int36(tail[at], tail[at + 1]);
+        if (v > 0) try f(ctx, @as(f64, @floatFromInt(i)) / split_f, v);
     }
 }
 
+fn hasAnyPair(d: *Decoder, line: []const u8) bool {
+    const start: usize = if (line.len > 6 and line[6] == ':')
+        7
+    else if (std.mem.indexOfScalar(u8, line, ':')) |p|
+        p + 1
+    else
+        0;
+    const tail = line[start..];
+    const split = tail.len / 2;
+    const base62 = d.base == 62;
+    const V = @Vector(16, u8);
+    const z16: V = @splat('0');
+    var i: usize = 0;
+    while (i + 8 <= split) : (i += 8) {
+        const chunk: V = tail[i * 2 ..][0..16].*;
+        var neq: u16 = @bitCast(chunk != z16);
+        while (neq != 0) {
+            const pair: usize = @ctz(neq) >> 1;
+            neq &= ~(@as(u16, 3) << @intCast(pair * 2));
+            const at = (i + pair) * 2;
+            const v = if (base62) int62(tail[at], tail[at + 1]) else int36(tail[at], tail[at + 1]);
+            if (v > 0) return true;
+        }
+    }
+    while (i < split) : (i += 1) {
+        const at = i * 2;
+        if (tail[at] == '0' and tail[at + 1] == '0') continue;
+        const v = if (base62) int62(tail[at], tail[at + 1]) else int36(tail[at], tail[at + 1]);
+        if (v > 0) return true;
+    }
+    return false;
+}
+
 fn build(d: *Decoder, maxsec: usize, unlimited: bool) !void {
-    const a = d.a;
+    const sa = d.sa;
     const chart = d.chart;
 
     // Any note can change the mode, so it is settled before lanes are assigned.
-    const sections = try a.alloc(Section, maxsec + 1);
+    const sections = try sa.alloc(Section, maxsec + 1);
     var prev_end: f64 = 0;
     for (sections, 0..) |*s, i| {
         s.* = .{ .sectionnum = prev_end, .rate = 1 };
-        for (d.bars[i].items) |line| {
-            const channel = int36(line[4], line[5]);
+        for (d.bars[i].items) |bl| {
+            const channel: i32 = bl.ch;
             if (channel == 2) {
-                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-                if (parseF(line[colon + 1 ..])) |rate| {
+                const colon = if (bl.line.len > 6 and bl.line[6] == ':') 6 else (std.mem.indexOfScalar(u8, bl.line, ':') orelse continue);
+                if (parseF(bl.line[colon + 1 ..])) |rate| {
                     const next = s.sectionnum + rate;
                     if (rate > 0 and next > s.sectionnum and !std.math.isInf(next)) s.rate = rate;
                 }
-            } else if (channel >= 0) {
-                detectMode(d, line, channel);
+            } else if (channel >= P1_KEY and (d.mode == .beat5 or d.mode == .beat7 or d.mode == .beat10)) {
+                detectMode(d, bl.line, channel);
             }
         }
         prev_end = s.sectionnum + s.rate;
     }
     chart.mode = d.mode;
 
-    const base_tl = try a.create(Tl);
+    const base_tl = try sa.create(Tl);
     base_tl.* = .{ .section = 0, .time = 0, .micro = 0, .bpm = chart.bpm };
-    var tls: Timelines = .{ .arena = &chart.arena, .unlimited = unlimited };
-    tls.add(base_tl);
+    var tls: Timelines = .{ .scratch = d.scratch, .chart_arena = &chart.arena, .unlimited = unlimited };
+    try tls.add(base_tl);
 
     const cassign: *const [18]i8 = switch (d.mode) {
         .popn9 => &assign_popn,
@@ -625,9 +1026,10 @@ fn build(d: *Decoder, maxsec: usize, unlimited: bool) !void {
 
     var state: LaneState = .{};
     for (sections, 0..) |*s, i| {
-        try tempoEvents(d, &tls, s, d.bars[i].items);
+        if (i > 0) try tls.flushBefore(s.sectionnum);
+        if (d.bar_has_tempo[i]) try tempoEvents(d, &tls, s, d.bars[i].items);
         (try tls.get(s.sectionnum)).bar = true;
-        for (d.bars[i].items) |line| try channelLine(d, &tls, s, line, cassign, &state);
+        for (d.bars[i].items) |bl| try channelLine(d, &tls, s, bl, cassign, &state);
     }
 
     if (base_tl.bpm == 0) return error.NoBpm;
@@ -635,7 +1037,7 @@ fn build(d: *Decoder, maxsec: usize, unlimited: bool) !void {
 
     // An LN that never ends disappears, as in jbms-parser.
     for (state.start, 0..) |maybe, lane| {
-        if (maybe) |ln| if (!ln.orphan) try tls.setSlot(try tls.get(ln.section), lane, .none);
+        if (maybe) |ln| if (!ln.orphan) try tls.setSlot(ln.tl.?, lane, .none);
     }
     try flatten(d, &tls);
 }
@@ -645,18 +1047,20 @@ fn detectMode(d: *Decoder, line: []const u8, channel: i32) void {
     for (bases) |b| {
         if (channel < b or channel > b + 8) continue;
         const ch2 = channel - b;
-        var any = false;
-        const Ctx = struct { any: *bool };
-        each(d, line, Ctx{ .any = &any }, struct {
-            fn f(c: Ctx, _: f64, _: i32) error{}!void {
-                c.any.* = true;
-            }
-        }.f) catch unreachable;
-        if (!any) return;
-        if (ch2 == 7 or ch2 == 8) {
+        const is_7k = ch2 == 7 or ch2 == 8;
+        const is_p2 = b == P2_KEY or b == P2_INV or b == P2_LONG or b == P2_MINE;
+        const can_change = switch (d.mode) {
+            .beat5 => is_7k or is_p2,
+            .beat7 => is_p2,
+            .beat10 => is_7k,
+            else => false,
+        };
+        if (!can_change) return;
+        if (!hasAnyPair(d, line)) return;
+        if (is_7k) {
             if (d.mode == .beat5) d.mode = .beat7 else if (d.mode == .beat10) d.mode = .beat14;
         }
-        if (b == P2_KEY or b == P2_INV or b == P2_LONG or b == P2_MINE) {
+        if (is_p2) {
             if (d.mode == .beat5) d.mode = .beat10 else if (d.mode == .beat7) d.mode = .beat14;
         }
         return;
@@ -669,7 +1073,7 @@ fn collectTable(d: *Decoder, out: *std.ArrayList(Pending), line: []const u8, tab
     const Ctx = struct { d: *Decoder, out: *std.ArrayList(Pending), table: *const std.AutoHashMapUnmanaged(i32, f64) };
     try each(d, line, Ctx{ .d = d, .out = out, .table = table }, struct {
         fn f(c: Ctx, pos: f64, v: i32) !void {
-            if (c.table.get(v)) |x| try c.out.append(c.d.a, .{ .pos = pos, .value = x });
+            if (c.table.get(v)) |x| try c.out.append(c.d.sa, .{ .pos = pos, .value = x });
         }
     }.f);
 }
@@ -683,27 +1087,27 @@ fn sortPending(items: []Pending) void {
     }.lt);
 }
 
-fn tempoEvents(d: *Decoder, tls: *Timelines, s: *Section, lines: []const []const u8) !void {
+fn tempoEvents(d: *Decoder, tls: *Timelines, s: *Section, lines: []const BarLine) !void {
     var bpm: std.ArrayList(Pending) = .empty;
     var stop: std.ArrayList(Pending) = .empty;
     var scroll: std.ArrayList(Pending) = .empty;
     var speed: std.ArrayList(Pending) = .empty;
-    for (lines) |line| {
-        switch (int36(line[4], line[5])) {
+    for (lines) |bl| {
+        switch (bl.ch) {
             3 => {
                 const Ctx = struct { d: *Decoder, out: *std.ArrayList(Pending) };
-                try each(d, line, Ctx{ .d = d, .out = &bpm }, struct {
+                try each(d, bl.line, Ctx{ .d = d, .out = &bpm }, struct {
                     fn f(c: Ctx, pos: f64, v0: i32) !void {
                         const v = if (c.d.base == 62) rebase36(v0) else v0;
                         const hex = @divTrunc(v, 36) * 16 + @rem(v, 36);
-                        try c.out.append(c.d.a, .{ .pos = pos, .value = @floatFromInt(hex) });
+                        try c.out.append(c.d.sa, .{ .pos = pos, .value = @floatFromInt(hex) });
                     }
                 }.f);
             },
-            8 => try collectTable(d, &bpm, line, &d.bpm_table),
-            9 => try collectTable(d, &stop, line, &d.stop_table),
-            CH_SCROLL => try collectTable(d, &scroll, line, &d.scroll_table),
-            CH_SPEED => try collectTable(d, &speed, line, &d.speed_table),
+            8 => try collectTable(d, &bpm, bl.line, &d.bpm_table),
+            9 => try collectTable(d, &stop, bl.line, &d.stop_table),
+            CH_SCROLL => try collectTable(d, &scroll, bl.line, &d.scroll_table),
+            CH_SPEED => try collectTable(d, &speed, bl.line, &d.speed_table),
             else => {},
         }
     }
@@ -789,10 +1193,11 @@ fn setPair(a: *Ln, b: *Ln) void {
     b.ln_type = a.ln_type;
 }
 
-fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8, cassign: *const [18]i8, st: *LaneState) !void {
-    const a = d.a;
-    const raw = int36(line[4], line[5]);
+fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, bl: BarLine, cassign: *const [18]i8, st: *LaneState) !void {
+    const sa = d.sa;
+    const raw: i32 = bl.ch;
     if (raw < 0) return;
+    const line = bl.line;
     var key: i8 = 0;
     var kind: enum { key, hidden, long, mine, bg, bga, layer, poor, none } = .none;
     const ranges = [_]struct { b: i32, off: usize, k: @TypeOf(kind) }{
@@ -823,7 +1228,7 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
     const lane: usize = @intCast(key);
 
     const Ctx = struct { d: *Decoder, tls: *Timelines, s: *const Section, st: *LaneState, lane: usize, a: std.mem.Allocator };
-    const ctx: Ctx = .{ .d = d, .tls = tls, .s = s, .st = st, .lane = lane, .a = a };
+    const ctx: Ctx = .{ .d = d, .tls = tls, .s = s, .st = st, .lane = lane, .a = sa };
     switch (kind) {
         .bg => try each(d, line, ctx, struct {
             fn f(c: Ctx, pos: f64, v: i32) !void {
@@ -862,10 +1267,10 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
                         switch (held.slot) {
                             .normal => |wav| {
                                 const ln = try c.a.create(Ln);
-                                ln.* = .{ .wav = wav, .section = tl2.section, .ln_type = c.d.lnmode };
+                                ln.* = .{ .wav = wav, .section = tl2.section, .tl = tl2, .ln_type = c.d.lnmode };
                                 try c.tls.setSlot(tl2, k, .{ .long = ln });
                                 const end = try c.a.create(Ln);
-                                end.* = .{ .wav = -2, .section = tl.section };
+                                end.* = .{ .wav = -2, .section = tl.section, .tl = tl };
                                 try c.tls.setSlot(tl, k, .{ .long = end });
                                 setPair(ln, end);
                                 try c.st.addLn(c.a, k, ln);
@@ -873,7 +1278,7 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
                             .long => |note| if (note.pair == null) {
                                 note.ln_type = c.d.lnmode;
                                 const end = try c.a.create(Ln);
-                                end.* = .{ .wav = -2, .section = tl.section };
+                                end.* = .{ .wav = -2, .section = tl.section, .tl = tl };
                                 try c.tls.setSlot(tl, k, .{ .long = end });
                                 setPair(note, end);
                                 try c.st.addLn(c.a, k, note);
@@ -899,24 +1304,17 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
                             try c.d.bg.append(c.a, .{ .tl = tl, .wav = held.normal });
                         }
                         const ln = try c.a.create(Ln);
-                        ln.* = .{ .wav = wav, .section = tl.section };
+                        ln.* = .{ .wav = wav, .section = tl.section, .tl = tl };
                         try c.tls.setSlot(tl, k, .{ .long = ln });
                         c.st.start[k] = ln;
                     } else if (c.st.start[k].?.orphan) {
                         c.st.start[k] = null;
                     } else {
                         const start = c.st.start[k].?;
-                        var below = c.tls.heldBelow(tl, k);
-                        while (below) |held| {
-                            if (!(held.tl.section > start.section)) break;
-                            below = if (held.node.prev()) |p| Held.of(p) else null;
-                            if (held.slot == .normal) try c.d.bg.append(c.a, .{ .tl = held.tl, .wav = held.slot.normal });
-                            var gone = c.tls.lanes[k].getEntryForExisting(&held.node);
-                            gone.set(null);
-                        }
+                        try c.tls.clearBetweenToBg(k, start.section, tl.section, c.d);
                         start.ln_type = c.d.lnmode;
                         const end = try c.a.create(Ln);
-                        end.* = .{ .wav = if (start.wav != wav) wav else -2, .section = tl.section };
+                        end.* = .{ .wav = if (start.wav != wav) wav else -2, .section = tl.section, .tl = tl };
                         try c.tls.setSlot(tl, k, .{ .long = end });
                         setPair(start, end);
                         try c.st.addLn(c.a, k, start);
@@ -928,7 +1326,7 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
                     c.st.start[k] = ln;
                 } else {
                     const start = c.st.start[k].?;
-                    if (!start.orphan) try c.tls.setSlot(try c.tls.get(start.section), k, .none);
+                    if (!start.orphan) try c.tls.setSlot(start.tl.?, k, .none);
                     c.st.start[k] = null;
                 }
             }
@@ -949,38 +1347,60 @@ fn channelLine(d: *Decoder, tls: *Timelines, s: *const Section, line: []const u8
 fn flatten(d: *Decoder, tls: *Timelines) !void {
     const a = d.a;
     const chart = d.chart;
+    try tls.flushAll();
     const timelines = try a.alloc(types.Timeline, tls.len);
     var y: f64 = 0;
     var total: u32 = 0;
-    var notes: std.ArrayList(Note) = .empty;
+    var notes: std.ArrayList(Note) = try .initCapacity(a, tls.held_count);
     var min_bpm = chart.bpm;
     var max_bpm = chart.bpm;
     const keys = chart.mode.keys();
 
-    var it = tls.tree.inorderIterator();
     var below: ?*Tl = null;
-    var next_held: [types.max_lanes]?*Tree.Node = undefined;
-    for (&next_held, tls.lanes) |*n, lane| n.* = lane.getMin();
-    for (timelines) |*out| {
-        const tl = Tl.of(it.next().?);
+    var next_held: [types.max_lanes]?*Tree.Node = @splat(null);
+    var next_idx: [types.max_lanes]usize = @splat(0);
+    for (0..keys) |lane| {
+        if (tls.lane_is_tree[lane]) {
+            next_held[lane] = tls.lanes[lane].getMin();
+        } else {
+            const items = tls.lane_list[lane].items;
+            while (next_idx[lane] < items.len and items[next_idx[lane]].slot == .none) next_idx[lane] += 1;
+        }
+    }
+    for (tls.done.items, timelines) |tl, *out| {
         if (below) |b| y += (tl.section - b.section) * b.scroll;
         below = tl;
         out.* = .{ .time_us = tl.micro, .y = y, .section = tl.section, .bpm = tl.bpm, .stop_us = tl.stop, .scroll = tl.scroll, .speed = tl.speed, .bar = tl.bar };
         min_bpm = @min(min_bpm, tl.bpm);
         max_bpm = @max(max_bpm, tl.bpm);
-        for (next_held[0..keys], 0..) |*node, lane_usize| {
-            const held = Held.of(node.* orelse continue);
-            if (held.tl != tl) continue;
-            node.* = node.*.?.next();
+        for (0..keys) |lane_usize| {
+            const slot_val: Slot = blk: {
+                if (!tls.lane_is_tree[lane_usize]) {
+                    const items = tls.lane_list[lane_usize].items;
+                    var idx = next_idx[lane_usize];
+                    if (idx >= items.len or items[idx].tl != tl) continue;
+                    const s = items[idx].slot;
+                    idx += 1;
+                    while (idx < items.len and items[idx].slot == .none) idx += 1;
+                    next_idx[lane_usize] = idx;
+                    break :blk s;
+                } else {
+                    const node = next_held[lane_usize] orelse continue;
+                    const held = Held.of(node);
+                    if (held.tl != tl) continue;
+                    next_held[lane_usize] = node.next();
+                    break :blk held.slot;
+                }
+            };
             const lane: u8 = @intCast(lane_usize);
-            switch (held.slot) {
+            switch (slot_val) {
                 .none => {},
                 .normal => |wav| {
-                    try notes.append(a, .{ .time_us = tl.micro, .y = y, .wav = wav, .lane = lane, .kind = .normal });
+                    notes.appendAssumeCapacity(.{ .time_us = tl.micro, .y = y, .wav = wav, .lane = lane, .kind = .normal });
                     total += 1;
                 },
                 .mine => |m| {
-                    try notes.append(a, .{ .time_us = tl.micro, .y = y, .wav = m.wav, .lane = lane, .kind = .mine, .damage = m.damage });
+                    notes.appendAssumeCapacity(.{ .time_us = tl.micro, .y = y, .wav = m.wav, .lane = lane, .kind = .mine, .damage = m.damage });
                     chart.has_mine = true;
                 },
                 .long => |ln| {
@@ -995,11 +1415,11 @@ fn flatten(d: *Decoder, tls: *Timelines) !void {
                         n.pair = p.index;
                         notes.items[@intCast(p.index)].pair = ln.index;
                         notes.items[@intCast(p.index)].dropped_end_us = null;
-                    } else if (!ln.end) if (tls.tree.getEntryFor(p.section).node) |end_tl| {
+                    } else if (!ln.end) if (p.tl) |end_tl| {
                         // Cleared when the end is reached on the lane; still set after flatten, the end was overwritten.
-                        n.dropped_end_us = Tl.of(end_tl).micro;
+                        n.dropped_end_us = end_tl.micro;
                     };
-                    try notes.append(a, n);
+                    notes.appendAssumeCapacity(n);
                     if (!ln.end or ty != .ln) total += 1;
                     chart.has_ln = true;
                 },
@@ -1331,4 +1751,33 @@ test "concentric LNs around dense BGM stay fast and move covered notes to bg" {
     defer c.deinit();
     try std.testing.expectEqual(@as(u32, 1), c.total_notes);
     try std.testing.expectEqual(@as(usize, 4001), c.bg.len);
+}
+
+test "deep out-of-order measure points and lane notes spill to trees and keep exact order" {
+    const gpa = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "#BPM 120\n#WAV01 a.wav\n");
+    // 300 reversed BGM positions in bar 1 spill Timelines.cur_list (>256) to Tree.
+    for (0..300) |k| {
+        const div = 301;
+        const pos = 299 - k;
+        try src.appendSlice(gpa, "#00101:");
+        for (0..div) |j| try src.appendSlice(gpa, if (j == pos) "01" else "00");
+        try src.append(gpa, '\n');
+    }
+    // 80 reversed notes on lane 1 in bar 1 spill lane_list (>64) to Tree.
+    for (0..80) |k| {
+        const div = 81;
+        const pos = 79 - k;
+        try src.appendSlice(gpa, "#00111:");
+        for (0..div) |j| try src.appendSlice(gpa, if (j == pos) "01" else "00");
+        try src.append(gpa, '\n');
+    }
+    var c = try parse(gpa, src.items, .{});
+    defer c.deinit();
+    try std.testing.expectEqual(@as(u32, 80), c.total_notes);
+    try std.testing.expectEqual(@as(usize, 300), c.bg.len);
+    for (1..c.notes.len) |i| try std.testing.expect(c.notes[i].time_us >= c.notes[i - 1].time_us);
+    for (1..c.timelines.len) |i| try std.testing.expect(c.timelines[i].section > c.timelines[i - 1].section);
 }

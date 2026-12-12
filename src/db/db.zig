@@ -11,11 +11,37 @@ const sqlite_transient: isize = -1;
 extern fn sqlite3_bind_text(*c.sqlite3_stmt, c_int, [*]const u8, c_int, isize) c_int;
 extern fn sqlite3_bind_blob(*c.sqlite3_stmt, c_int, [*]const u8, c_int, isize) c_int;
 
+fn isFoldedAscii(text: []const u8) bool {
+    var i: usize = 0;
+    const V = @Vector(16, u8);
+    const hi: V = @splat(0x80);
+    const cap_a: V = @splat('A');
+    const cap_z: V = @splat('Z');
+    while (i + 16 <= text.len) : (i += 16) {
+        const chunk: V = text[i..][0..16].*;
+        const bad = (chunk >= hi) | ((chunk >= cap_a) & (chunk <= cap_z));
+        if (@as(u16, @bitCast(bad)) != 0) return false;
+    }
+    while (i < text.len) : (i += 1) {
+        const b = text[i];
+        if (b >= 0x80 or (b >= 'A' and b <= 'Z')) return false;
+    }
+    return true;
+}
+
 /// SQLite's LIKE folds ASCII only, so search compares `fold(column) LIKE fold(pattern)`.
 fn foldSql(ctx: ?*c.sqlite3_context, _: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
     const p = c.sqlite3_value_text(argv[0]);
     if (p == null) return c.sqlite3_result_null(ctx);
     const text = p[0..@intCast(c.sqlite3_value_bytes(argv[0]))];
+    if (text.len == 0) {
+        c.sqlite3_result_text(ctx, "", 0, null);
+        return;
+    }
+    if (isFoldedAscii(text)) {
+        c.sqlite3_result_value(ctx, argv[0]);
+        return;
+    }
     // One spare byte, as sqlite3_malloc64(0) may answer null.
     const out: [*]u8 = @ptrCast(c.sqlite3_malloc64(text.len + 1) orelse return c.sqlite3_result_error_nomem(ctx));
     foldCase(text, out[0..text.len]);
@@ -196,6 +222,8 @@ pub const Db = struct {
 pub const schema =
     \\PRAGMA journal_mode=WAL;
     \\PRAGMA synchronous=NORMAL;
+    \\PRAGMA temp_store=MEMORY;
+    \\PRAGMA cache_size=-16000;
     \\CREATE TABLE IF NOT EXISTS song(
     \\  path TEXT PRIMARY KEY, folder TEXT NOT NULL, sha256 TEXT NOT NULL, md5 TEXT NOT NULL,
     \\  title TEXT, subtitle TEXT, artist TEXT, subartist TEXT, genre TEXT, level TEXT,
@@ -333,16 +361,77 @@ fn isChart(name: []const u8) bool {
 
 pub const ScanStats = struct { parsed: u32 = 0, removed: u32 = 0, failed: u32 = 0 };
 
-/// Bounds memory, as parsed charts wait in memory for their insert.
-const scan_batch = 256;
+/// Bounds memory, as scanned chart summaries wait in memory for their insert.
+const scan_batch = 1024;
+
+const ScannedChart = struct {
+    text_buf: []u8,
+    sha256: [64]u8,
+    md5: [32]u8,
+    title: []const u8,
+    subtitle: []const u8,
+    artist: []const u8,
+    subartist: []const u8,
+    genre: []const u8,
+    playlevel: []const u8,
+    stagefile: []const u8,
+    banner: []const u8,
+    preview: []const u8,
+    difficulty: i32,
+    mode: u8,
+    total_notes: u32,
+    min_bpm: f64,
+    max_bpm: f64,
+    length_ms: i64,
+    has_ln: bool,
+    has_open_ln: bool,
+};
+
+fn packScanned(gpa: std.mem.Allocator, chart: *const core.types.Chart, bytes: []const u8) !ScannedChart {
+    const fields = [_][]const u8{
+        chart.title,     chart.subtitle,  chart.artist, chart.subartist, chart.genre,
+        chart.playlevel, chart.stagefile, chart.banner, chart.preview,
+    };
+    var total_len: usize = 0;
+    for (fields) |f| total_len += f.len;
+    const buf = try gpa.alloc(u8, total_len);
+    var off: usize = 0;
+    var slices: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |f, i| {
+        @memcpy(buf[off .. off + f.len], f);
+        slices[i] = buf[off .. off + f.len];
+        off += f.len;
+    }
+    return .{
+        .text_buf = buf,
+        .sha256 = chart.sha256,
+        .md5 = chart.md5,
+        .title = slices[0],
+        .subtitle = slices[1],
+        .artist = slices[2],
+        .subartist = slices[3],
+        .genre = slices[4],
+        .playlevel = slices[5],
+        .stagefile = slices[6],
+        .banner = slices[7],
+        .preview = slices[8],
+        .difficulty = chart.difficulty,
+        .mode = @backingInt(chart.mode),
+        .total_notes = chart.total_notes,
+        .min_bpm = chart.min_bpm,
+        .max_bpm = chart.max_bpm,
+        .length_ms = @divTrunc(chart.last_time_us, 1000),
+        .has_ln = chart.has_ln,
+        .has_open_ln = mayOpenLn(chart, bytes),
+    };
+}
 
 const ScanJob = struct {
     path: []const u8,
     folder: []const u8,
     mtime: i64,
     size: u64,
-    bytes: []u8 = &.{},
-    chart: ?core.types.Chart = null,
+    meta: ?ScannedChart = null,
 };
 
 const ScanWork = struct {
@@ -356,13 +445,20 @@ const ScanWork = struct {
 
 fn scanWorker(ud: ?*anyopaque) callconv(.c) c_int {
     const w: *ScanWork = @ptrCast(@alignCast(ud));
+    // Reusing one arena per worker keeps parsed charts off the shared allocator and avoids per-chart mmap/munmap.
+    var work_arena = std.heap.ArenaAllocator.init(w.gpa);
+    defer work_arena.deinit();
     while (true) {
         const i = w.next.fetchAdd(1, .monotonic);
         if (i >= w.jobs.len) return 0;
         if (canceled(w.cancel)) return 0;
+        _ = work_arena.reset(.{ .retain_with_limit = 8 << 20 });
+        const wa = work_arena.allocator();
         const job = &w.jobs[i];
-        job.bytes = fs.readChart(w.gpa, w.io, job.path) catch continue;
-        job.chart = core.parse(w.gpa, .of(job.path), job.bytes, .{ .unlimited = true }) catch continue;
+        const bytes = fs.readChart(wa, w.io, job.path) catch continue;
+        var chart = core.parse(wa, .of(job.path), bytes, .{ .unlimited = true }) catch continue;
+        defer chart.deinit();
+        job.meta = packScanned(w.gpa, &chart, bytes) catch continue;
         if (w.progress) |p| _ = p.fetchAdd(1, .monotonic);
     }
 }
@@ -381,7 +477,8 @@ fn mayOpenLn(chart: *const core.types.Chart, bytes: []const u8) bool {
 }
 
 /// Parses on every core; the inserts stay on this thread, which owns the connection.
-fn insertBatch(gpa: std.mem.Allocator, io: std.Io, d: Db, ins: anytype, jobs: []ScanJob, stats: *ScanStats, progress: ?*std.atomic.Value(u32), cancel: ?*const std.atomic.Value(bool)) !void {
+fn insertBatch(gpa: std.mem.Allocator, io: std.Io, d: Db, ins: Stmt, unparsed: Stmt, jobs: []ScanJob, stats: *ScanStats, progress: ?*std.atomic.Value(u32), cancel: ?*const std.atomic.Value(bool)) !void {
+    if (jobs.len == 0) return;
     var work: ScanWork = .{ .gpa = gpa, .io = io, .jobs = jobs, .progress = progress, .cancel = cancel };
     var threads: [31]?*c.SDL_Thread = @splat(null);
     const extra: usize = @intCast(std.math.clamp(c.SDL_GetNumLogicalCPUCores() - 1, 0, threads.len));
@@ -389,18 +486,15 @@ fn insertBatch(gpa: std.mem.Allocator, io: std.Io, d: Db, ins: anytype, jobs: []
     _ = scanWorker(&work);
     for (threads) |t| if (t != null) c.SDL_WaitThread(t, null);
     defer for (jobs) |*job| {
-        if (job.chart) |*chart| chart.deinit();
-        gpa.free(job.bytes);
+        if (job.meta) |m| gpa.free(m.text_buf);
     };
     // Charts skipped for the cancel are not unreadable ones.
     if (canceled(cancel)) return error.Canceled;
     // Held only for the inserts: a score saved during a long scan must not wait for the scan.
     try d.exec("BEGIN IMMEDIATE");
     errdefer d.exec("ROLLBACK") catch {};
-    const unparsed = try d.prepare("INSERT OR REPLACE INTO unparsed(path,mtime,size) VALUES(?1,?2,?3)");
-    defer unparsed.deinit();
     for (jobs) |*job| {
-        const chart = &(job.chart orelse {
+        const meta = &(job.meta orelse {
             std.log.warn("not a chart this player can read: {s}", .{job.path});
             unparsed.bindText(1, job.path);
             unparsed.bindInt(2, job.mtime);
@@ -412,27 +506,27 @@ fn insertBatch(gpa: std.mem.Allocator, io: std.Io, d: Db, ins: anytype, jobs: []
         });
         ins.bindText(1, job.path);
         ins.bindText(2, job.folder);
-        ins.bindText(3, &chart.sha256);
-        ins.bindText(4, if (std.ascii.endsWithIgnoreCase(job.path, ".bmson")) "" else &chart.md5);
-        ins.bindText(5, chart.title);
-        ins.bindText(6, chart.subtitle);
-        ins.bindText(7, chart.artist);
-        ins.bindText(8, chart.subartist);
-        ins.bindText(9, chart.genre);
-        ins.bindText(10, chart.playlevel);
-        ins.bindInt(11, chart.difficulty);
-        ins.bindInt(12, @backingInt(chart.mode));
-        ins.bindInt(13, chart.total_notes);
-        ins.bindFloat(14, chart.min_bpm);
-        ins.bindFloat(15, chart.max_bpm);
-        ins.bindInt(16, @divTrunc(chart.last_time_us, 1000));
-        ins.bindInt(17, @intFromBool(chart.has_ln));
-        ins.bindText(18, chart.stagefile);
-        ins.bindText(19, chart.banner);
-        ins.bindText(20, chart.preview);
+        ins.bindText(3, &meta.sha256);
+        ins.bindText(4, if (std.ascii.endsWithIgnoreCase(job.path, ".bmson")) "" else &meta.md5);
+        ins.bindText(5, meta.title);
+        ins.bindText(6, meta.subtitle);
+        ins.bindText(7, meta.artist);
+        ins.bindText(8, meta.subartist);
+        ins.bindText(9, meta.genre);
+        ins.bindText(10, meta.playlevel);
+        ins.bindInt(11, meta.difficulty);
+        ins.bindInt(12, meta.mode);
+        ins.bindInt(13, meta.total_notes);
+        ins.bindFloat(14, meta.min_bpm);
+        ins.bindFloat(15, meta.max_bpm);
+        ins.bindInt(16, meta.length_ms);
+        ins.bindInt(17, @intFromBool(meta.has_ln));
+        ins.bindText(18, meta.stagefile);
+        ins.bindText(19, meta.banner);
+        ins.bindText(20, meta.preview);
         ins.bindInt(21, job.mtime);
         ins.bindInt(22, @intCast(job.size));
-        ins.bindInt(23, @intFromBool(mayOpenLn(chart, job.bytes)));
+        ins.bindInt(23, @intFromBool(meta.has_open_ln));
         _ = try ins.step();
         ins.reset();
         stats.parsed += 1;
@@ -441,6 +535,22 @@ fn insertBatch(gpa: std.mem.Allocator, io: std.Io, d: Db, ins: anytype, jobs: []
 }
 
 const Walk = struct { dir: []const u8, deep: bool };
+
+const KnownMeta = struct { mtime: i64, size: i64, is_unparsed: bool };
+
+fn loadKnown(d: Db, a: std.mem.Allocator) !std.StringHashMapUnmanaged(KnownMeta) {
+    var map: std.StringHashMapUnmanaged(KnownMeta) = .empty;
+    const st = try d.prepare("SELECT path, mtime, size, 0 FROM song UNION ALL SELECT path, mtime, size, 1 FROM unparsed");
+    defer st.deinit();
+    while (try st.step()) {
+        const g = try map.getOrPut(a, st.text(0));
+        if (!g.found_existing) {
+            g.key_ptr.* = try a.dupe(u8, st.text(0));
+            g.value_ptr.* = .{ .mtime = st.int(1), .size = st.int(2), .is_unparsed = st.int(3) != 0 };
+        }
+    }
+    return map;
+}
 
 fn canceled(cancel: ?*const std.atomic.Value(bool)) bool {
     return if (cancel) |f| f.load(.acquire) else false;
@@ -457,13 +567,13 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, d: Db, roots: []const []const u8
         w.lost = true;
     };
 
-    const known = try d.prepare("SELECT mtime, size FROM song WHERE path=?1 UNION ALL SELECT mtime, size FROM unparsed WHERE path=?1 LIMIT 1");
-    defer known.deinit();
     const ins = try d.prepare(
         \\INSERT OR REPLACE INTO song(path,folder,sha256,md5,title,subtitle,artist,subartist,genre,level,difficulty,mode,notes,min_bpm,max_bpm,length_ms,has_ln,stagefile,banner,preview,mtime,size,has_open_ln)
         \\VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
     );
     defer ins.deinit();
+    const unparsed = try d.prepare("INSERT OR REPLACE INTO unparsed(path,mtime,size) VALUES(?1,?2,?3)");
+    defer unparsed.deinit();
 
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var batch: std.ArrayList(ScanJob) = .empty;
@@ -475,7 +585,9 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, d: Db, roots: []const []const u8
     // Real paths of listed folders: links like `a -> .` would otherwise branch until ELOOP.
     var visited: std.StringHashMapUnmanaged(void) = .empty;
     const outer = try outerRoots(aa, roots);
+    var incremental = false;
     if (if (watch) |w| try w.changed(aa, outer) else null) |dirs| {
+        incremental = true;
         // Before any walk: a folder now under the same name, or moved into another watched one, must be walked afresh.
         for (dirs.keys(), dirs.values()) |dir, gone| {
             if (!gone) {
@@ -489,6 +601,16 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, d: Db, roots: []const []const u8
         try stack.append(aa, .{ .dir = r, .deep = true });
         try trees.append(aa, r);
     }
+
+    const known_stmt: ?Stmt = if (incremental)
+        try d.prepare("SELECT mtime, size FROM song WHERE path=?1 UNION ALL SELECT mtime, size FROM unparsed WHERE path=?1 LIMIT 1")
+    else
+        null;
+    defer if (known_stmt) |k| k.deinit();
+    const known_map: std.StringHashMapUnmanaged(KnownMeta) = if (!incremental) try loadKnown(d, aa) else .empty;
+
+    var it = std.heap.ArenaAllocator.init(gpa);
+    defer it.deinit();
     while (stack.pop()) |job| {
         if (canceled(cancel)) return error.Canceled;
         const dir = job.dir;
@@ -500,8 +622,7 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, d: Db, roots: []const []const u8
                 try w.add(dir, real);
             }
         }
-        var it = std.heap.ArenaAllocator.init(gpa);
-        defer it.deinit();
+        _ = it.reset(.retain_capacity);
         const a = it.allocator();
         const entries = fs.listChecked(a, io, dir) catch |e| {
             // A changed folder that is gone shows as missing from its parent's listing.
@@ -523,9 +644,9 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, d: Db, roots: []const []const u8
             }
         }
         for (entries) |e| {
-            const full = try std.fs.path.join(aa, &.{ dir, e.name });
             if (e.is_dir) {
                 if (e.name.len == 0 or e.name[0] == '.') continue;
+                const full = try std.fs.path.join(aa, &.{ dir, e.name });
                 if (job.deep) {
                     try stack.append(aa, .{ .dir = full, .deep = true });
                 } else if (!watch.?.watched(full)) {
@@ -535,32 +656,75 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, d: Db, roots: []const []const u8
                 continue;
             }
             if (!isChart(e.name)) continue;
+            const full = try std.fs.path.join(aa, &.{ dir, e.name });
             // A changed folder may also be walked from its parent's listing.
             if ((try seen.getOrPut(aa, full)).found_existing) continue;
             const st = fs.stat(io, full) orelse continue;
-            known.bindText(1, full);
-            const hit = try known.step();
-            const same = hit and known.int(0) == st.mtime and known.int(1) == @as(i64, @intCast(st.size));
-            known.reset();
+            const same = if (known_stmt) |known| blk: {
+                known.bindText(1, full);
+                const hit = try known.step();
+                const eq = hit and known.int(0) == st.mtime and known.int(1) == @as(i64, @intCast(st.size));
+                known.reset();
+                break :blk eq;
+            } else if (known_map.get(full)) |m|
+                m.mtime == st.mtime and m.size == @as(i64, @intCast(st.size))
+            else
+                false;
             if (same) continue;
             try batch.append(aa, .{ .path = full, .folder = dir, .mtime = st.mtime, .size = st.size });
             if (batch.items.len == scan_batch) {
-                try insertBatch(gpa, io, d, ins, batch.items, &stats, progress, cancel);
+                try insertBatch(gpa, io, d, ins, unparsed, batch.items, &stats, progress, cancel);
                 batch.clearRetainingCapacity();
             }
         }
     }
-    try insertBatch(gpa, io, d, ins, batch.items, &stats, progress, cancel);
-    try d.exec("BEGIN IMMEDIATE");
-    errdefer d.exec("ROLLBACK") catch {};
-    // A tree inside another adds nothing, and deleting a pack reports every folder in it.
-    for (trees.items) |dir| {
-        for (trees.items) |outer_tree| {
-            if (isUnder(dir, outer_tree)) break;
-        } else try dropUnseen(d, aa, dir, false, &seen, unread.items, &stats);
+    try insertBatch(gpa, io, d, ins, unparsed, batch.items, &stats, progress, cancel);
+    if (!incremental) {
+        // Full scan already loaded every existing path, so unseen rows can be found without rescanning SQLite.
+        const Gone = struct { path: []const u8, is_unparsed: bool };
+        var gone: std.ArrayList(Gone) = .empty;
+        var kit = known_map.iterator();
+        while (kit.next()) |kv| {
+            const path = kv.key_ptr.*;
+            if (seen.contains(path)) continue;
+            const under_tree = for (trees.items) |dir| {
+                if (isUnder(path, dir)) break true;
+            } else false;
+            if (!under_tree) continue;
+            const under_unread = for (unread.items) |u| {
+                if (isUnder(path, u)) break true;
+            } else false;
+            if (under_unread) continue;
+            try gone.append(aa, .{ .path = path, .is_unparsed = kv.value_ptr.is_unparsed });
+        }
+        if (gone.items.len > 0) {
+            try d.exec("BEGIN IMMEDIATE");
+            errdefer d.exec("ROLLBACK") catch {};
+            const del = try d.prepare("DELETE FROM song WHERE path=?1");
+            defer del.deinit();
+            const forget = try d.prepare("DELETE FROM unparsed WHERE path=?1");
+            defer forget.deinit();
+            for (gone.items) |g| {
+                const st = if (g.is_unparsed) forget else del;
+                st.bindText(1, g.path);
+                _ = try st.step();
+                st.reset();
+                if (!g.is_unparsed) stats.removed += 1;
+            }
+            try d.exec("COMMIT");
+        }
+    } else if (trees.items.len > 0 or flat.items.len > 0) {
+        try d.exec("BEGIN IMMEDIATE");
+        errdefer d.exec("ROLLBACK") catch {};
+        // A tree inside another adds nothing, and deleting a pack reports every folder in it.
+        for (trees.items) |dir| {
+            for (trees.items) |outer_tree| {
+                if (isUnder(dir, outer_tree)) break;
+            } else try dropUnseen(d, aa, dir, false, &seen, unread.items, &stats);
+        }
+        for (flat.items) |dir| try dropUnseen(d, aa, dir, true, &seen, unread.items, &stats);
+        try d.exec("COMMIT");
     }
-    for (flat.items) |dir| try dropUnseen(d, aa, dir, true, &seen, unread.items, &stats);
-    try d.exec("COMMIT");
     return stats;
 }
 
@@ -698,7 +862,7 @@ pub const song_select =
     \\SELECT s.path,s.folder,s.sha256,s.md5,s.title,s.subtitle,s.artist,s.genre,s.level,s.difficulty,s.mode,s.notes,s.min_bpm,s.max_bpm,s.length_ms,s.has_ln,s.stagefile,s.banner,s.preview,
 ++ "\n " ++ lamp ++ ",COALESCE(c.ex,0),COALESCE(NULLIF(c.min_bp,2147483647),-1),COALESCE(c.playcount,0),\n" ++
     \\ (SELECT COALESCE(b.symbol,'')||t.level FROM table_song t JOIN bms_table b ON b.url=t.url
-    \\  WHERE (t.md5=s.md5 AND t.md5<>'') OR (t.sha256=s.sha256 AND t.sha256<>'') ORDER BY b.name LIMIT 1),
+    \\  WHERE (s.md5<>'' AND t.md5=s.md5 AND t.md5<>'') OR (s.sha256<>'' AND t.sha256=s.sha256 AND t.sha256<>'') ORDER BY b.name LIMIT 1),
     \\ COALESCE(s.has_open_ln,0),
     \\ EXISTS(SELECT 1 FROM favorite f WHERE f.sha256=s.sha256)
     \\ FROM song s LEFT JOIN score c ON c.sha256=s.sha256 AND c.mode=CASE WHEN s.has_open_ln THEN (SELECT ln_mode FROM temp.play_setting) ELSE 0 END
@@ -707,7 +871,8 @@ pub const song_select =
 pub fn readSong(a: std.mem.Allocator, st: Stmt) !Song {
     const dup = struct {
         fn f(al: std.mem.Allocator, s: Stmt, i: c_int) ![]const u8 {
-            return al.dupe(u8, s.text(i));
+            const v = s.text(i);
+            return if (v.len == 0) "" else al.dupe(u8, v);
         }
     }.f;
     return .{
@@ -804,64 +969,92 @@ pub fn scoreMode(d: Db, sha256: []const u8, asked: u8, played: u8) !u8 {
     return @intCast(st.int(0));
 }
 
-/// As beatoraja's ScoreData.update. An import adds only the plays and clears its source gained since it was last imported.
-pub fn recordScore(d: Db, s: ScoreIn) !void {
-    var played: i64 = s.played;
-    var cleared: i64 = s.cleared;
-    if (s.source.len > 0) {
+const ScoreWriter = struct {
+    prev: ?Stmt = null,
+    keep: ?Stmt = null,
+    upsert: Stmt,
+
+    fn init(d: Db, with_source: bool) !ScoreWriter {
+        const upsert = try d.prepare(
+            \\INSERT INTO score(sha256,clear,ex,pg,gr,gd,bd,pr,ms,max_combo,min_bp,playcount,clearcount,date,mode,assist)
+            \\VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+            \\ON CONFLICT(sha256,mode) DO UPDATE SET
+            \\ clear=MAX(clear,excluded.clear),
+            \\ pg=CASE WHEN excluded.ex>ex THEN excluded.pg ELSE pg END,
+            \\ gr=CASE WHEN excluded.ex>ex THEN excluded.gr ELSE gr END,
+            \\ gd=CASE WHEN excluded.ex>ex THEN excluded.gd ELSE gd END,
+            \\ bd=CASE WHEN excluded.ex>ex THEN excluded.bd ELSE bd END,
+            \\ pr=CASE WHEN excluded.ex>ex THEN excluded.pr ELSE pr END,
+            \\ ms=CASE WHEN excluded.ex>ex THEN excluded.ms ELSE ms END,
+            \\ ex=MAX(ex,excluded.ex),
+            \\ max_combo=MAX(max_combo,excluded.max_combo),
+            \\ min_bp=MIN(min_bp,excluded.min_bp),
+            \\ playcount=playcount+excluded.playcount,
+            \\ clearcount=clearcount+excluded.clearcount,
+            \\ date=MAX(date,excluded.date),
+            \\ assist=MAX(assist,excluded.assist)
+        );
+        errdefer upsert.deinit();
+        if (!with_source) return .{ .upsert = upsert };
         const prev = try d.prepare("SELECT playcount,clearcount FROM score_import WHERE sha256=?1 AND mode=?2 AND source=?3");
-        defer prev.deinit();
-        prev.bindText(1, s.sha256);
-        prev.bindInt(2, s.mode);
-        prev.bindText(3, s.source);
-        if (try prev.step()) {
-            played = @max(played - prev.int(0), 0);
-            cleared = @max(cleared - prev.int(1), 0);
-        }
+        errdefer prev.deinit();
         const keep = try d.prepare(
             \\INSERT INTO score_import(sha256,mode,source,playcount,clearcount) VALUES(?1,?2,?3,?4,?5)
             \\ON CONFLICT(sha256,mode,source) DO UPDATE SET playcount=MAX(playcount,excluded.playcount), clearcount=MAX(clearcount,excluded.clearcount)
         );
-        defer keep.deinit();
-        keep.bindText(1, s.sha256);
-        keep.bindInt(2, s.mode);
-        keep.bindText(3, s.source);
-        keep.bindInt(4, s.played);
-        keep.bindInt(5, s.cleared);
-        _ = try keep.step();
+        return .{ .prev = prev, .keep = keep, .upsert = upsert };
     }
-    const st = try d.prepare(
-        \\INSERT INTO score(sha256,clear,ex,pg,gr,gd,bd,pr,ms,max_combo,min_bp,playcount,clearcount,date,mode,assist)
-        \\VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
-        \\ON CONFLICT(sha256,mode) DO UPDATE SET
-        \\ clear=MAX(clear,excluded.clear),
-        \\ pg=CASE WHEN excluded.ex>ex THEN excluded.pg ELSE pg END,
-        \\ gr=CASE WHEN excluded.ex>ex THEN excluded.gr ELSE gr END,
-        \\ gd=CASE WHEN excluded.ex>ex THEN excluded.gd ELSE gd END,
-        \\ bd=CASE WHEN excluded.ex>ex THEN excluded.bd ELSE bd END,
-        \\ pr=CASE WHEN excluded.ex>ex THEN excluded.pr ELSE pr END,
-        \\ ms=CASE WHEN excluded.ex>ex THEN excluded.ms ELSE ms END,
-        \\ ex=MAX(ex,excluded.ex),
-        \\ max_combo=MAX(max_combo,excluded.max_combo),
-        \\ min_bp=MIN(min_bp,excluded.min_bp),
-        \\ playcount=playcount+excluded.playcount,
-        \\ clearcount=clearcount+excluded.clearcount,
-        \\ date=MAX(date,excluded.date),
-        \\ assist=MAX(assist,excluded.assist)
-    );
-    defer st.deinit();
-    st.bindText(1, s.sha256);
-    st.bindInt(2, s.clear);
-    st.bindInt(3, s.ex);
-    for (s.counts, 0..) |v, i| st.bindInt(@intCast(4 + i), v);
-    st.bindInt(10, s.max_combo);
-    st.bindInt(11, s.miss);
-    st.bindInt(12, played);
-    st.bindInt(13, cleared);
-    st.bindInt(14, s.date);
-    st.bindInt(15, s.mode);
-    st.bindInt(16, s.assist);
-    _ = try st.step();
+
+    fn deinit(w: ScoreWriter) void {
+        if (w.prev) |p| p.deinit();
+        if (w.keep) |k| k.deinit();
+        w.upsert.deinit();
+    }
+
+    fn write(w: ScoreWriter, s: ScoreIn) !void {
+        var played: i64 = s.played;
+        var cleared: i64 = s.cleared;
+        if (s.source.len > 0) {
+            const prev = w.prev.?;
+            prev.bindText(1, s.sha256);
+            prev.bindInt(2, s.mode);
+            prev.bindText(3, s.source);
+            if (try prev.step()) {
+                played = @max(played - prev.int(0), 0);
+                cleared = @max(cleared - prev.int(1), 0);
+            }
+            prev.reset();
+            const keep = w.keep.?;
+            keep.bindText(1, s.sha256);
+            keep.bindInt(2, s.mode);
+            keep.bindText(3, s.source);
+            keep.bindInt(4, s.played);
+            keep.bindInt(5, s.cleared);
+            _ = try keep.step();
+            keep.reset();
+        }
+        const st = w.upsert;
+        st.bindText(1, s.sha256);
+        st.bindInt(2, s.clear);
+        st.bindInt(3, s.ex);
+        for (s.counts, 0..) |v, i| st.bindInt(@intCast(4 + i), v);
+        st.bindInt(10, s.max_combo);
+        st.bindInt(11, s.miss);
+        st.bindInt(12, played);
+        st.bindInt(13, cleared);
+        st.bindInt(14, s.date);
+        st.bindInt(15, s.mode);
+        st.bindInt(16, s.assist);
+        _ = try st.step();
+        st.reset();
+    }
+};
+
+/// As beatoraja's ScoreData.update. An import adds only the plays and clears its source gained since it was last imported.
+pub fn recordScore(d: Db, s: ScoreIn) !void {
+    const w = try ScoreWriter.init(d, s.source.len > 0);
+    defer w.deinit();
+    try w.write(s);
 }
 
 pub const ImportStats = struct { imported: u32 = 0, skipped: u32 = 0 };
@@ -878,6 +1071,8 @@ pub fn importBeatoraja(gpa: std.mem.Allocator, d: Db, path: []const u8) !ImportS
     defer src.close();
     const st = try src.prepare("SELECT sha256,clear,epg,lpg,egr,lgr,egd,lgd,ebd,lbd,epr,lpr,ems,lms,combo,minbp,playcount,clearcount,date,mode FROM score WHERE mode IN (0,1,2)");
     defer st.deinit();
+    const writer = try ScoreWriter.init(d, true);
+    defer writer.deinit();
     var stats: ImportStats = .{};
     // IMMEDIATE: recordScore reads score_import before it writes, and SQLite will not wait to turn a read into a write.
     try d.exec("BEGIN IMMEDIATE");
@@ -887,7 +1082,7 @@ pub fn importBeatoraja(gpa: std.mem.Allocator, d: Db, path: []const u8) !ImportS
     while (try st.step()) {
         const pg = st.int(2) +| st.int(3);
         const gr = st.int(4) +| st.int(5);
-        try recordScore(d, .{
+        try writer.write(.{
             .sha256 = st.text(0),
             .mode = @intCast(st.int(19)),
             .clear = @intCast(std.math.clamp(st.int(1), 0, 10)),
@@ -915,51 +1110,61 @@ pub fn importLr2(gpa: std.mem.Allocator, d: Db, path: []const u8) !ImportStats {
     defer st.deinit();
     const look = try d.prepare("SELECT sha256 FROM song WHERE md5=?1 LIMIT 1");
     defer look.deinit();
-    const col = struct {
-        fn opt(q: Stmt, name: []const u8) ?i64 {
+    const writer = try ScoreWriter.init(d, true);
+    defer writer.deinit();
+    const findCol = struct {
+        fn f(q: Stmt, name: []const u8) ?c_int {
             for (0..@intCast(c.sqlite3_column_count(q.s))) |i| {
                 const n = std.mem.span(c.sqlite3_column_name(q.s, @intCast(i)));
-                if (std.ascii.eqlIgnoreCase(n, name)) {
-                    if (c.sqlite3_column_type(q.s, @intCast(i)) == c.SQLITE_NULL) return null;
-                    return q.int(@intCast(i));
-                }
+                if (std.ascii.eqlIgnoreCase(n, name)) return @intCast(i);
             }
             return null;
         }
-        fn f(q: Stmt, name: []const u8) i64 {
-            return opt(q, name) orelse 0;
+        fn opt(q: Stmt, idx: ?c_int) ?i64 {
+            const i = idx orelse return null;
+            if (c.sqlite3_column_type(q.s, i) == c.SQLITE_NULL) return null;
+            return q.int(i);
         }
-        fn hash(q: Stmt) []const u8 {
-            for (0..@intCast(c.sqlite3_column_count(q.s))) |i| {
-                if (std.ascii.eqlIgnoreCase(std.mem.span(c.sqlite3_column_name(q.s, @intCast(i))), "hash")) return q.text(@intCast(i));
-            }
-            return "";
+        fn int(q: Stmt, idx: ?c_int) i64 {
+            return opt(q, idx) orelse 0;
         }
     };
+    const c_hash = findCol.f(st, "hash");
+    const c_clear = findCol.f(st, "clear");
+    const c_perfect = findCol.f(st, "perfect");
+    const c_great = findCol.f(st, "great");
+    const c_good = findCol.f(st, "good");
+    const c_bad = findCol.f(st, "bad");
+    const c_poor = findCol.f(st, "poor");
+    const c_maxcombo = findCol.f(st, "maxcombo");
+    const c_minbp = findCol.f(st, "minbp");
+    const c_playcount = findCol.f(st, "playcount");
+    const c_clearcount = findCol.f(st, "clearcount");
+
     var stats: ImportStats = .{};
     // IMMEDIATE: it reads before it writes, and SQLite will not wait to turn a read into a write.
     try d.exec("BEGIN IMMEDIATE");
     errdefer d.exec("ROLLBACK") catch {};
     while (try st.step()) {
-        look.bindText(1, col.hash(st));
+        look.bindText(1, if (c_hash) |i| st.text(i) else "");
         defer look.reset();
         if (!try look.step()) {
             stats.skipped += 1;
             continue;
         }
-        const clear_i: usize = @intCast(std.math.clamp(col.f(st, "clear"), 0, clears.len - 1));
-        const pg = @max(col.f(st, "perfect"), 0);
-        const gr = @max(col.f(st, "great"), 0);
+        const clear_i: usize = @intCast(std.math.clamp(findCol.int(st, c_clear), 0, clears.len - 1));
+        const pg = @max(findCol.int(st, c_perfect), 0);
+        const gr = @max(findCol.int(st, c_great), 0);
         const lossy = std.math.lossyCast;
-        try recordScore(d, .{
+        try writer.write(.{
             .sha256 = look.text(0),
             .clear = clears[clear_i],
             .ex = lossy(u32, pg *| 2 +| gr),
-            .counts = .{ lossy(u32, pg), lossy(u32, gr), lossy(u32, col.f(st, "good")), lossy(u32, col.f(st, "bad")), lossy(u32, col.f(st, "poor")), 0 },
-            .max_combo = lossy(u32, col.f(st, "maxcombo")),
-            .miss = if (col.opt(st, "minbp")) |v| clampBp(v) else std.math.maxInt(i32),
-            .played = lossy(u32, col.f(st, "playcount")),
-            .cleared = lossy(u32, col.f(st, "clearcount")),
+            .counts = .{ lossy(u32, pg), lossy(u32, gr), lossy(u32, findCol.int(st, c_good)), lossy(u32, findCol.int(st, c_bad)), lossy(u32, findCol.int(st, c_poor)), 0 },
+            .max_combo = lossy(u32, findCol.int(st, c_maxcombo)),
+            .miss = if (findCol.opt(st, c_minbp)) |v| clampBp(v) else std.math.maxInt(i32),
+            .played = lossy(u32, findCol.int(st, c_playcount)),
+            .cleared = lossy(u32, findCol.int(st, c_clearcount)),
             .date = 0,
             .source = "LR2",
         });
@@ -1544,4 +1749,24 @@ test "dropUnseen uses index range bounds and handles SQL wildcard characters in 
     plan.bindText(2, (try prefixEnd(a, "/a%b")).?);
     try std.testing.expect(try plan.step());
     try std.testing.expect(std.mem.indexOf(u8, plan.text(3), "SEARCH song") != null);
+}
+
+test "song_select matches sha256-only tables for BMSON without matching empty md5 rows" {
+    const gpa = std.testing.allocator;
+    const d = try Db.open(":memory:", gpa, false);
+    defer d.close();
+    try initSchema(d);
+    try d.exec(
+        \\INSERT INTO bms_table(url,name,symbol) VALUES('u1','A','★'),('u2','B','☆');
+        \\INSERT INTO song(path,folder,sha256,md5,title) VALUES('p1','f','sha_hit','','hit'),('p2','f','sha_miss','','miss');
+        \\INSERT INTO table_song(url,level,ord,md5,sha256) VALUES('u1','10',0,'','sha_other'),('u2','12',1,'','sha_hit');
+    );
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const st = try d.prepare(song_select ++ " ORDER BY s.title");
+    defer st.deinit();
+    try std.testing.expect(try st.step());
+    try std.testing.expectEqualStrings("☆12", (try readSong(arena.allocator(), st)).table_level);
+    try std.testing.expect(try st.step());
+    try std.testing.expectEqualStrings("", (try readSong(arena.allocator(), st)).table_level);
 }

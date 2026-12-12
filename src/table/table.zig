@@ -31,15 +31,99 @@ pub fn findMeta(html: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Table JSON is UTF-8 by spec, but older tables are served as Shift-JIS.
-fn parseJson(a: std.mem.Allocator, bytes_in: []const u8) !J {
+fn utf8Bytes(a: std.mem.Allocator, bytes_in: []const u8) ![]const u8 {
     var bytes = bytes_in;
     if (std.mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) bytes = bytes[3..];
     if (!std.unicode.utf8ValidateSlice(bytes)) {
         bytes = try core.encoding.toUtf8(a, bytes, core.encoding.detect(bytes));
     }
-    return std.json.parseFromSliceLeaky(J, a, bytes, .{ .allocate = .alloc_always });
+    return bytes;
 }
+
+/// Table JSON is UTF-8 by spec, but older tables are served as Shift-JIS.
+fn parseJson(a: std.mem.Allocator, bytes_in: []const u8) !J {
+    return std.json.parseFromSliceLeaky(J, a, try utf8Bytes(a, bytes_in), .{ .allocate = .alloc_always });
+}
+
+const RawLevel = struct {
+    text: []const u8 = "",
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RawLevel {
+        const tok = try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?);
+        return switch (tok) {
+            .string, .allocated_string => |s| .{ .text = s },
+            .number, .allocated_number => |s| .{ .text = s },
+            .object_begin => {
+                try source.skipValue();
+                return .{};
+            },
+            .array_begin => {
+                try source.skipValue();
+                return .{};
+            },
+            else => .{},
+        };
+    }
+};
+
+const RawStr = struct {
+    text: []const u8 = "",
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RawStr {
+        const tok = try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?);
+        return switch (tok) {
+            .string, .allocated_string => |s| .{ .text = s },
+            .object_begin, .array_begin => {
+                try source.skipValue();
+                return .{};
+            },
+            else => .{},
+        };
+    }
+};
+
+const TableRow = struct {
+    valid: bool = false,
+    level: RawLevel = .{},
+    md5: RawStr = .{},
+    sha256: RawStr = .{},
+    title: RawStr = .{},
+    artist: RawStr = .{},
+    url: RawStr = .{},
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !TableRow {
+        const tok = try source.peekNextTokenType();
+        if (tok != .object_begin) {
+            try source.skipValue();
+            return .{};
+        }
+        _ = try source.next();
+        var row: TableRow = .{ .valid = true };
+        while (true) {
+            const key_tok = try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?);
+            const key = switch (key_tok) {
+                .object_end => return row,
+                .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            if (std.mem.eql(u8, key, "level")) {
+                row.level = try RawLevel.jsonParse(a, source, options);
+            } else if (std.mem.eql(u8, key, "md5")) {
+                row.md5 = try RawStr.jsonParse(a, source, options);
+            } else if (std.mem.eql(u8, key, "sha256")) {
+                row.sha256 = try RawStr.jsonParse(a, source, options);
+            } else if (std.mem.eql(u8, key, "title")) {
+                row.title = try RawStr.jsonParse(a, source, options);
+            } else if (std.mem.eql(u8, key, "artist")) {
+                row.artist = try RawStr.jsonParse(a, source, options);
+            } else if (std.mem.eql(u8, key, "url")) {
+                row.url = try RawStr.jsonParse(a, source, options);
+            } else {
+                try source.skipValue();
+            }
+        }
+    }
+};
 
 fn str(v: ?J) []const u8 {
     const x = v orelse return "";
@@ -118,17 +202,20 @@ pub fn store(gpa: std.mem.Allocator, d: Db, url: []const u8, head_bytes: []const
     const a = arena.allocator();
     const head = try parseJson(a, head_bytes);
     if (head != .object) return error.BadTable;
-    const data = try parseJson(a, data_bytes);
-    if (data != .array) return error.BadTable;
+    const data_utf8 = try utf8Bytes(a, data_bytes);
+    const rows = std.json.parseFromSliceLeaky([]const TableRow, a, data_utf8, .{ .allocate = .alloc_if_needed }) catch |e| switch (e) {
+        error.UnexpectedToken => return error.BadTable,
+        else => return e,
+    };
 
     var levels: std.StringArrayHashMapUnmanaged(void) = .empty;
     if (head.object.get("level_order")) |lo| if (lo == .array) {
         for (lo.array.items) |l| try levels.put(a, try levelStr(a, l), {});
     };
     var extra: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for (data.array.items) |e| {
-        if (e != .object) continue;
-        const l = try levelStr(a, e.object.get("level"));
+    for (rows) |row| {
+        if (!row.valid) continue;
+        const l = row.level.text;
         if (!levels.contains(l)) try extra.put(a, l, {});
     }
     const rest = try a.dupe([]const u8, extra.keys());
@@ -155,21 +242,21 @@ pub fn store(gpa: std.mem.Allocator, d: Db, url: []const u8, head_bytes: []const
 
     const ins = try d.prepare("INSERT INTO table_song(url,level,ord,md5,sha256,title,artist,zip_url) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
     defer ins.deinit();
+    const own_host = http.urlHost(url);
     var songs: u32 = 0;
-    for (data.array.items, 0..) |e, i| {
-        if (e != .object) continue;
-        const o = e.object;
-        const l = try levelStr(a, o.get("level"));
+    for (rows, 0..) |row, i| {
+        if (!row.valid) continue;
+        const l = row.level.text;
         const li = levels.getIndex(l) orelse 0;
         ins.bindText(1, url);
         ins.bindText(2, l);
         ins.bindInt(3, @intCast(li * 1_000_000 + i));
-        ins.bindText(4, str(o.get("md5")));
-        ins.bindText(5, str(o.get("sha256")));
-        ins.bindText(6, str(o.get("title")));
-        ins.bindText(7, str(o.get("artist")));
-        const zip = str(o.get("url"));
-        ins.bindText(8, if (refAllowed(url, zip)) zip else "");
+        ins.bindText(4, row.md5.text);
+        ins.bindText(5, row.sha256.text);
+        ins.bindText(6, row.title.text);
+        ins.bindText(7, row.artist.text);
+        const zip = row.url.text;
+        ins.bindText(8, if (zip.len > 0 and refAllowedHost(own_host, zip)) zip else "");
         _ = try ins.step();
         ins.reset();
         songs += 1;
@@ -205,10 +292,14 @@ pub fn sendsInClear(url: []const u8) bool {
 }
 
 /// The player chose the table's own host, so a table on the home network can still use it.
-fn refAllowed(table_url: []const u8, ref_url: []const u8) bool {
+fn refAllowedHost(own_host: ?[]const u8, ref_url: []const u8) bool {
     const host = http.urlHost(ref_url) orelse return false;
-    if (http.urlHost(table_url)) |own| if (std.ascii.eqlIgnoreCase(own, host)) return true;
+    if (own_host) |own| if (std.ascii.eqlIgnoreCase(own, host)) return true;
     return !http.isPrivateHost(host);
+}
+
+fn refAllowed(table_url: []const u8, ref_url: []const u8) bool {
+    return refAllowedHost(http.urlHost(table_url), ref_url);
 }
 
 pub fn fetch(gpa: std.mem.Allocator, io: std.Io, d: Db, url: []const u8) !FetchResult {
@@ -381,4 +472,10 @@ test "non-finite level names sort as text and empty courses are not counted" {
         try std.testing.expect(try st.step());
         try std.testing.expectEqualStrings(want, st.text(0));
     }
+
+    const mixed =
+        \\[null, 42, {"md5":"m1","level":1.5,"title":"t","extra":{"nested":[1,2]},"url":123}]
+    ;
+    const r2 = try store(gpa, d, "https://example.com/t2.html", head, mixed);
+    try std.testing.expectEqual(@as(u32, 1), r2.songs);
 }

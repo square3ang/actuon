@@ -13,15 +13,27 @@ fn cp949At(lead: u8, trail: u8) u16 {
     return tables.cp949[@as(usize, lead - 0x81) * (0xFE - 0x41 + 1) + (trail - 0x41)];
 }
 
+fn firstNonAscii(bytes: []const u8) usize {
+    var i: usize = 0;
+    const V = @Vector(16, u8);
+    const hi: V = @splat(0x80);
+    while (i + 16 <= bytes.len) {
+        const chunk: V = bytes[i..][0..16].*;
+        const mask: u16 = @bitCast(chunk >= hi);
+        if (mask != 0) return i + @ctz(mask);
+        i += 16;
+    }
+    while (i < bytes.len and bytes[i] < 0x80) i += 1;
+    return i;
+}
+
 fn isStrictEucKr(bytes: []const u8, truncated: bool) bool {
     var i: usize = 0;
     while (i < bytes.len) {
-        const c = bytes[i];
-        if (c < 0x80) {
-            i += 1;
-            continue;
-        }
+        i += firstNonAscii(bytes[i..]);
+        if (i >= bytes.len) return true;
         if (i + 1 >= bytes.len) return truncated; // a truncated sample may cut a character in half
+        const c = bytes[i];
         const t = bytes[i + 1];
         if (c < 0xA1 or c > 0xFE or t < 0xA1 or t > 0xFE or cp949At(c, t) == 0) return false;
         i += 2;
@@ -35,39 +47,55 @@ pub fn detect(bytes: []const u8) Encoding {
     if (std.mem.startsWith(u8, bytes, "\xFF\xFE")) return .utf16le;
     if (std.mem.startsWith(u8, bytes, "\xFE\xFF")) return .utf16be;
     const sample = bytes[0..@min(bytes.len, 64 * 1024)];
+    const first = firstNonAscii(sample);
+    if (first == sample.len) return .utf8;
     var end = sample.len;
     // a truncated sample may split a UTF-8 sequence
     if (sample.len < bytes.len) {
         var back: usize = 0;
-        while (back < 3 and end > 0 and sample[end - 1] & 0xC0 == 0x80) : (back += 1) end -= 1;
-        if (end > 0 and sample[end - 1] >= 0xC0) end -= 1;
+        while (back < 3 and end > first and sample[end - 1] & 0xC0 == 0x80) : (back += 1) end -= 1;
+        if (end > first and sample[end - 1] >= 0xC0) end -= 1;
     }
-    if (std.unicode.utf8ValidateSlice(sample[0..end])) return .utf8;
-    if (isStrictEucKr(sample, sample.len < bytes.len)) return .euckr;
+    if (std.unicode.utf8ValidateSlice(sample[first..end])) return .utf8;
+    if (isStrictEucKr(sample[first..], sample.len < bytes.len)) return .euckr;
     return .sjis;
 }
 
 pub fn toUtf8(gpa: std.mem.Allocator, bytes: []const u8, enc: Encoding) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, bytes.len);
-    var i: usize = 0;
     switch (enc) {
         .utf8 => {
-            if (std.mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) i = 3;
-            while (i < bytes.len) {
-                const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
-                if (n > 0 and i + n <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + n])) {
-                    try out.appendSlice(gpa, bytes[i .. i + n]);
+            const src = if (std.mem.startsWith(u8, bytes, "\xEF\xBB\xBF")) bytes[3..] else bytes;
+            const first = firstNonAscii(src);
+            if (first == src.len or std.unicode.utf8ValidateSlice(src[first..])) return gpa.dupe(u8, src);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            try out.ensureTotalCapacity(gpa, src.len);
+            out.appendSliceAssumeCapacity(src[0..first]);
+            var i: usize = first;
+            while (i < src.len) {
+                const run_start = i;
+                while (i < src.len) {
+                    if (src[i] < 0x80) {
+                        i += firstNonAscii(src[i..]);
+                        continue;
+                    }
+                    const n = std.unicode.utf8ByteSequenceLength(src[i]) catch break;
+                    if (i + n > src.len or !std.unicode.utf8ValidateSlice(src[i .. i + n])) break;
                     i += n;
-                } else {
-                    try appendCp(&out, gpa, 0xFFFD);
+                }
+                if (i > run_start) try out.appendSlice(gpa, src[run_start..i]);
+                if (i < src.len) {
+                    try out.appendSlice(gpa, "\xEF\xBF\xBD");
                     i += 1;
                 }
             }
+            return out.toOwnedSlice(gpa);
         },
         .utf16le, .utf16be => {
-            i = 2;
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            try out.ensureTotalCapacity(gpa, bytes.len);
+            var i: usize = 2;
             while (i + 1 < bytes.len) : (i += 2) {
                 const u: u21 = if (enc == .utf16le)
                     @as(u21, bytes[i]) | (@as(u21, bytes[i + 1]) << 8)
@@ -86,31 +114,42 @@ pub fn toUtf8(gpa: std.mem.Allocator, bytes: []const u8, enc: Encoding) ![]u8 {
                 }
                 try appendCp(&out, gpa, if (u >= 0xD800 and u < 0xE000) 0xFFFD else u);
             }
+            return out.toOwnedSlice(gpa);
         },
-        .euckr, .sjis => while (i < bytes.len) {
-            const c = bytes[i];
-            if (c < 0x80) {
-                try out.append(gpa, c);
-                i += 1;
-            } else if (enc == .sjis and c >= 0xA1 and c <= 0xDF) {
-                try appendCp(&out, gpa, 0xFF61 + @as(u21, c - 0xA1)); // half-width katakana
-                i += 1;
-            } else if (i + 1 < bytes.len) {
-                const u = if (enc == .sjis) cp932At(c, bytes[i + 1]) else cp949At(c, bytes[i + 1]);
-                if (u != 0) {
-                    try appendCp(&out, gpa, u);
-                    i += 2;
+        .euckr, .sjis => {
+            const first = firstNonAscii(bytes);
+            if (first == bytes.len) return gpa.dupe(u8, bytes);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            try out.ensureTotalCapacity(gpa, bytes.len + 16);
+            out.appendSliceAssumeCapacity(bytes[0..first]);
+            var i: usize = first;
+            while (i < bytes.len) {
+                const c = bytes[i];
+                if (c < 0x80) {
+                    const run = firstNonAscii(bytes[i..]);
+                    try out.appendSlice(gpa, bytes[i .. i + run]);
+                    i += run;
+                } else if (enc == .sjis and c >= 0xA1 and c <= 0xDF) {
+                    try appendCp(&out, gpa, 0xFF61 + @as(u21, c - 0xA1)); // half-width katakana
+                    i += 1;
+                } else if (i + 1 < bytes.len) {
+                    const u = if (enc == .sjis) cp932At(c, bytes[i + 1]) else cp949At(c, bytes[i + 1]);
+                    if (u != 0) {
+                        try appendCp(&out, gpa, u);
+                        i += 2;
+                    } else {
+                        try out.appendSlice(gpa, "\xEF\xBF\xBD");
+                        i += 1;
+                    }
                 } else {
-                    try appendCp(&out, gpa, 0xFFFD);
+                    try out.appendSlice(gpa, "\xEF\xBF\xBD");
                     i += 1;
                 }
-            } else {
-                try appendCp(&out, gpa, 0xFFFD);
-                i += 1;
             }
+            return out.toOwnedSlice(gpa);
         },
     }
-    return out.toOwnedSlice(gpa);
 }
 
 fn appendCp(out: *std.ArrayList(u8), gpa: std.mem.Allocator, cp: u21) !void {
@@ -140,4 +179,20 @@ test "detect and decode" {
     const c = try toUtf8(gpa, hw, .sjis);
     defer gpa.free(c);
     try std.testing.expectEqualStrings("#TITLE TESTｱ", c);
+
+    // Pure ASCII and mixed SIMD-straddling runs (>16 bytes) across UTF-8, SJIS, EUC-KR, and invalid UTF-8.
+    const long_ascii = "#00111:0102030405060708090A0B0C0D0E0F10\r\n";
+    for ([_]Encoding{ .utf8, .sjis, .euckr }) |enc| {
+        const out = try toUtf8(gpa, long_ascii, enc);
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings(long_ascii, out);
+    }
+    const mixed_sjis = "0123456789abcdef\x83\x65\x83\x58\x83\x67" ++ "0123456789abcdef";
+    const ms = try toUtf8(gpa, mixed_sjis, .sjis);
+    defer gpa.free(ms);
+    try std.testing.expectEqualStrings("0123456789abcdefテスト0123456789abcdef", ms);
+    const bad_utf8 = "0123456789abcdef\xFFvalid\x80end";
+    const bu = try toUtf8(gpa, bad_utf8, .utf8);
+    defer gpa.free(bu);
+    try std.testing.expectEqualStrings("0123456789abcdef\xEF\xBF\xBDvalid\xEF\xBF\xBDend", bu);
 }

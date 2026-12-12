@@ -3,19 +3,102 @@ const std = @import("std");
 const types = @import("../core/types.zig");
 const hash = @import("hash.zig");
 const validBpm = @import("parser.zig").validBpm;
-const nodeBelow = @import("parser.zig").nodeBelow;
 const micro = @import("parser.zig").truncMicro;
 const Chart = types.Chart;
 const Mode = types.Mode;
 
-const JNote = struct { x: i64 = 0, y: i64 = 0, l: i64 = 0, c: bool = false, t: i64 = 0, up: bool = false };
+fn parseJsonInt(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !i64 {
+    return switch (try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?)) {
+        .number, .allocated_number => |s| std.fmt.parseInt(i64, s, 10) catch blk: {
+            const f = std.fmt.parseFloat(f64, s) catch return error.InvalidNumber;
+            if (!std.math.isFinite(f) or @trunc(f) != f or f < @as(f64, @floatFromInt(std.math.minInt(i64))) or f >= 9223372036854775808.0) return error.Overflow;
+            break :blk @intFromFloat(f);
+        },
+        else => error.UnexpectedToken,
+    };
+}
+
+const JNote = struct {
+    x: i64 = 0,
+    y: i64 = 0,
+    l: i64 = 0,
+    c: bool = false,
+    t: i64 = 0,
+    up: bool = false,
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !JNote {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        var n: JNote = .{};
+        while (true) {
+            const key = switch (try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?)) {
+                .object_end => return n,
+                .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            if (key.len == 1) switch (key[0]) {
+                'x' => {
+                    n.x = try parseJsonInt(a, source, options);
+                    continue;
+                },
+                'y' => {
+                    n.y = try parseJsonInt(a, source, options);
+                    continue;
+                },
+                'l' => {
+                    n.l = try parseJsonInt(a, source, options);
+                    continue;
+                },
+                'c' => {
+                    n.c = switch (try source.next()) {
+                        .true => true,
+                        .false => false,
+                        else => return error.UnexpectedToken,
+                    };
+                    continue;
+                },
+                't' => {
+                    n.t = try parseJsonInt(a, source, options);
+                    continue;
+                },
+                else => {},
+            } else if (key.len == 2 and key[0] == 'u' and key[1] == 'p') {
+                n.up = switch (try source.next()) {
+                    .true => true,
+                    .false => false,
+                    else => return error.UnexpectedToken,
+                };
+                continue;
+            }
+            try source.skipValue();
+        }
+    }
+};
 const JMine = struct { x: i64 = 0, y: i64 = 0, damage: f64 = 0 };
 const JSound = struct { name: []const u8 = "", notes: []JNote = &.{} };
 const JMineCh = struct { name: []const u8 = "", notes: []JMine = &.{} };
 const JBpm = struct { y: i64 = 0, bpm: f64 = 0 };
 const JStop = struct { y: i64 = 0, duration: i64 = 0 };
 const JScroll = struct { y: i64 = 0, rate: f64 = 1 };
-const JLine = struct { y: i64 = 0 };
+const JLine = struct {
+    y: i64 = 0,
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !JLine {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        var l: JLine = .{};
+        while (true) {
+            const key = switch (try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?)) {
+                .object_end => return l,
+                .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            if (key.len == 1 and key[0] == 'y') {
+                l.y = try parseJsonInt(a, source, options);
+            } else {
+                try source.skipValue();
+            }
+        }
+    }
+};
 const JBgaHeader = struct { id: i64 = 0, name: []const u8 = "" };
 const JBgaEvent = struct { y: i64 = 0, id: i64 = 0 };
 const JBga = struct {
@@ -60,7 +143,7 @@ const Tl = struct { y: i64, time: f64, micro: i64, bpm: f64, stop: i64 = 0, scro
 const Timelines = struct {
     gpa: std.mem.Allocator,
     res: f64,
-    items: std.ArrayList(*Tl) = .empty,
+    items: std.ArrayList(Tl) = .empty,
 
     fn lower(self: *const Timelines, y: i64) usize {
         var lo: usize = 0;
@@ -74,23 +157,58 @@ const Timelines = struct {
 
     fn get(self: *Timelines, y: i64) !*Tl {
         const i = self.lower(y);
-        if (i < self.items.items.len and self.items.items[i].y == y) return self.items.items[i];
-        if (i == 0) return self.items.items[0]; // negative y in hostile input
+        if (i < self.items.items.len and self.items.items[i].y == y) return &self.items.items[i];
+        if (i == 0) return &self.items.items[0]; // negative y in hostile input
         const lo = self.items.items[i - 1];
         const stop_part: f64 = @floatFromInt(lo.stop);
         const dy: f64 = @floatFromInt(y - lo.y);
         const time = lo.time + stop_part + (240000.0 * 1000.0 * (dy / self.res)) / lo.bpm;
-        const tl = try self.gpa.create(Tl);
-        tl.* = .{ .y = y, .time = time, .micro = micro(time), .bpm = lo.bpm, .scroll = lo.scroll };
-        try self.items.insert(self.gpa, i, tl);
-        return tl;
+        try self.items.insert(self.gpa, i, .{ .y = y, .time = time, .micro = micro(time), .bpm = lo.bpm, .scroll = lo.scroll });
+        return &self.items.items[i];
+    }
+
+    fn at(self: *const Timelines, y: i64) *const Tl {
+        const i = self.lower(y);
+        if (i < self.items.items.len and self.items.items[i].y == y) return &self.items.items[i];
+        return &self.items.items[0];
+    }
+
+    fn atCursor(self: *const Timelines, y: i64, cursor: *usize) *const Tl {
+        const items = self.items.items;
+        var i = cursor.*;
+        if (i < items.len and items[i].y == y) return &items[i];
+        if (i < items.len and items[i].y < y) {
+            // Gallop forward while sc.notes advances monotonically.
+            var step: usize = 1;
+            while (i + step < items.len and items[i + step].y < y) {
+                i += step;
+                step <<= 1;
+            }
+            var lo = i;
+            var hi = @min(i + step + 1, items.len);
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (items[mid].y < y) lo = mid + 1 else hi = mid;
+            }
+            if (lo < items.len and items[lo].y == y) {
+                cursor.* = lo;
+                return &items[lo];
+            }
+            return &items[0];
+        }
+        const lo = self.lower(y);
+        if (lo < items.len and items[lo].y == y) {
+            cursor.* = lo;
+            return &items[lo];
+        }
+        return &items[0];
     }
 
     /// One `get` per y would take minutes on a hostile file of reversed positions.
     fn addAll(self: *Timelines, ys: []i64) !void {
-        std.mem.sort(i64, ys, {}, std.sort.asc(i64));
+        std.sort.pdq(i64, ys, {}, std.sort.asc(i64));
         const old = self.items.items;
-        var merged: std.ArrayList(*Tl) = try .initCapacity(self.gpa, old.len + ys.len);
+        var merged: std.ArrayList(Tl) = try .initCapacity(self.gpa, old.len + ys.len);
         // The first point is y 0, below every point `get` makes.
         merged.appendAssumeCapacity(old[0]);
         var i: usize = 1;
@@ -102,9 +220,7 @@ const Timelines = struct {
             const stop_part: f64 = @floatFromInt(lo.stop);
             const dy: f64 = @floatFromInt(y - lo.y);
             const time = lo.time + stop_part + (240000.0 * 1000.0 * (dy / self.res)) / lo.bpm;
-            const tl = try self.gpa.create(Tl);
-            tl.* = .{ .y = y, .time = time, .micro = micro(time), .bpm = lo.bpm, .scroll = lo.scroll };
-            merged.appendAssumeCapacity(tl);
+            merged.appendAssumeCapacity(.{ .y = y, .time = time, .micro = micro(time), .bpm = lo.bpm, .scroll = lo.scroll });
         }
         merged.appendSliceAssumeCapacity(old[i..]);
         self.items = merged;
@@ -127,27 +243,40 @@ const Taken = struct {
         return std.math.order(l.y, r.y);
     }
 
-    fn below(t: *Taken, y: i64) ?*Tree.Node {
-        return nodeBelow(byY, &t.tree, Mark{ .y = y, .end = y });
-    }
-
-    fn holds(t: *Taken, y: i64) bool {
-        const node = t.below(y) orelse return false;
-        return y <= node.key.end;
-    }
-
-    fn add(t: *Taken, a: std.mem.Allocator, y: i64, end: i64) !void {
+    fn tryAdd(t: *Taken, a: std.mem.Allocator, y: i64, end: i64) !bool {
         var e = t.tree.getEntryFor(.{ .y = y, .end = end });
+        if (e.node != null) return false;
+        const below: ?*Tree.Node = if (e.context.inserted_under) |p|
+            (if (p.key.y < y) p else p.prev())
+        else
+            null;
+        if (below) |b| if (y <= b.key.end) return false;
+        if (end > y) {
+            const above = if (below) |b| b.next() else t.tree.getMin();
+            if (above != null and above.?.key.y <= end) return false;
+        }
         e.set(try a.create(Tree.Node));
+        if (end > y) {
+            var e2 = t.tree.getEntryFor(.{ .y = end, .end = end });
+            e2.set(try a.create(Tree.Node));
+        }
+        return true;
     }
 };
+
+fn dupeStr(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    return if (s.len == 0) "" else a.dupe(u8, s);
+}
 
 pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     var chart: Chart = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer chart.arena.deinit();
     const a = chart.arena.allocator();
-    hash.fill(&chart, data);
-    const root = try std.json.parseFromSliceLeaky(JRoot, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    hash.fillSha256(&chart, data);
+    const root = try std.json.parseFromSliceLeaky(JRoot, sa, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed });
     const info = root.info;
     var note_count: usize = 0;
     for (root.sound_channels) |sc| note_count += sc.notes.len;
@@ -156,19 +285,19 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     };
     if (note_count > max_notes) return error.TooBig;
 
-    chart.title = info.title;
+    chart.title = try dupeStr(a, info.title);
     chart.subtitle = if (info.chart_name.len > 0)
         (if (info.subtitle.len > 0) try std.fmt.allocPrint(a, "{s} [{s}]", .{ info.subtitle, info.chart_name }) else try std.fmt.allocPrint(a, "[{s}]", .{info.chart_name}))
     else
-        info.subtitle;
-    chart.artist = info.artist;
+        try dupeStr(a, info.subtitle);
+    chart.artist = try dupeStr(a, info.artist);
     chart.subartist = try std.mem.join(a, ",", info.subartists);
-    chart.genre = info.genre;
+    chart.genre = try dupeStr(a, info.genre);
     chart.playlevel = try std.fmt.allocPrint(a, "{d}", .{info.level});
-    chart.banner = info.banner_image;
-    chart.backbmp = info.back_image;
-    chart.stagefile = info.eyecatch_image;
-    chart.preview = info.preview_music;
+    chart.banner = try dupeStr(a, info.banner_image);
+    chart.backbmp = try dupeStr(a, info.back_image);
+    chart.stagefile = try dupeStr(a, info.eyecatch_image);
+    chart.preview = try dupeStr(a, info.preview_music);
     chart.bpm = info.init_bpm;
     if (!validBpm(info.init_bpm)) return error.NoBpm;
 
@@ -198,10 +327,8 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     };
 
     const res: f64 = if (info.resolution > 0) @as(f64, @floatFromInt(info.resolution)) * 4 else 960;
-    const base = try a.create(Tl);
-    base.* = .{ .y = 0, .time = 0, .micro = 0, .bpm = chart.bpm };
-    var tls: Timelines = .{ .gpa = a, .res = res };
-    try tls.items.append(a, base);
+    var tls: Timelines = .{ .gpa = sa, .res = res };
+    try tls.items.append(sa, .{ .y = 0, .time = 0, .micro = 0, .bpm = chart.bpm });
 
     const ByY = struct {
         fn bpm(_: void, l: JBpm, r: JBpm) bool {
@@ -247,14 +374,17 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
         }
     }
     {
-        var ys: std.ArrayList(i64) = .empty;
-        for (root.lines) |l| try ys.append(a, l.y);
+        const y_cap = root.lines.len + note_count * 2 + root.bga.bga_events.len + root.bga.layer_events.len + root.bga.poor_events.len;
+        var ys: std.ArrayList(i64) = try .initCapacity(sa, y_cap);
+        for (root.lines) |l| ys.appendAssumeCapacity(l.y);
         for (root.sound_channels) |sc| for (sc.notes) |n| {
-            try ys.append(a, n.y);
-            if (std.math.add(i64, n.y, n.l)) |end| try ys.append(a, end) else |_| {}
+            ys.appendAssumeCapacity(n.y);
+            if (n.l != 0) {
+                if (std.math.add(i64, n.y, n.l)) |end| ys.appendAssumeCapacity(end) else |_| {}
+            }
         };
-        for ([_][]const JMineCh{ root.key_channels, root.mine_channels }) |chs| for (chs) |ch| for (ch.notes) |n| try ys.append(a, n.y);
-        for ([_][]const JBgaEvent{ root.bga.bga_events, root.bga.layer_events, root.bga.poor_events }) |evs| for (evs) |ev| try ys.append(a, ev.y);
+        for ([_][]const JMineCh{ root.key_channels, root.mine_channels }) |chs| for (chs) |ch| for (ch.notes) |n| ys.appendAssumeCapacity(n.y);
+        for ([_][]const JBgaEvent{ root.bga.bga_events, root.bga.layer_events, root.bga.poor_events }) |evs| for (evs) |ev| ys.appendAssumeCapacity(ev.y);
         try tls.addAll(ys.items);
     }
     for (root.lines) |l| (try tls.get(l.y)).bar = true;
@@ -272,13 +402,11 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
         }
     }.f;
 
-    var wavs: std.ArrayList([]const u8) = .empty;
+    var wavs: std.ArrayList([]const u8) = try .initCapacity(a, root.sound_channels.len + root.key_channels.len + root.mine_channels.len);
     var bg: std.ArrayList(types.BgSound) = .empty;
     var hidden: std.ArrayList(types.Hidden) = .empty;
     var taken: [types.max_lanes]Taken = @splat(.{});
     var placed: std.ArrayList(Placed) = .empty;
-    // first note at (lane, y) wins, as with TimeLine.setNote guards
-    var occupied: std.AutoHashMapUnmanaged(u128, void) = .empty;
     const occKey = struct {
         fn f(lane: u8, y: i64) u128 {
             return (@as(u128, lane) << 64) | @as(u64, @bitCast(y));
@@ -288,20 +416,29 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
 
     var id: i32 = 0;
     for (root.sound_channels) |*sc| {
-        try wavs.append(a, sc.name);
-        std.mem.sort(JNote, sc.notes, {}, ByY.note);
+        wavs.appendAssumeCapacity(try dupeStr(a, sc.name));
+        var sorted = true;
+        for (1..sc.notes.len) |idx| {
+            if (sc.notes[idx].y < sc.notes[idx - 1].y) {
+                sorted = false;
+                break;
+            }
+        }
+        if (!sorted) std.mem.sort(JNote, sc.notes, {}, ByY.note);
         var start_time: i64 = 0;
         var later: usize = 0;
+        var tl_cur: usize = 0;
         for (sc.notes) |n| {
             _ = std.math.add(i64, n.y, n.l) catch continue;
             while (later < sc.notes.len and sc.notes[later].y <= n.y) later += 1;
             const next: ?JNote = if (later < sc.notes.len) sc.notes[later] else null;
             if (!n.c) start_time = 0;
-            const tl = try tls.get(n.y);
+            const tl = tls.atCursor(n.y, &tl_cur);
             var dur: i64 = 0;
             if (next) |m| if (m.c) {
                 // saturate: hostile y/bpm push micro near i64 limits, and offsets add up per note
-                dur = (try tls.get(m.y)).micro -| tl.micro;
+                var next_cur = tl_cur;
+                dur = tls.atCursor(m.y, &next_cur).micro -| tl.micro;
             };
             const key = laneOf(n.x, assign, keys);
             if (key < 0) {
@@ -309,36 +446,29 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
             } else {
                 const lane: u8 = @intCast(key);
                 if (n.up) {
-                    try ups.put(a, occKey(lane, n.y), .{ .wav = id, .start = start_time, .dur = dur });
-                } else {
-                    if (taken[lane].holds(n.y) or occupied.contains(occKey(lane, n.y))) {
-                        try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
-                    } else if (n.l > 0) {
-                        const end = try tls.get(n.y + n.l);
-                        // Nothing sits at n.y itself, as every y in taken is also in occupied.
-                        const above = if (taken[lane].below(n.y)) |b| b.next() else taken[lane].tree.getMin();
-                        if (above != null and above.?.key.y <= n.y + n.l) {
-                            try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
-                        } else {
-                            const ty: types.LnType = switch (n.t) {
-                                1 => .ln,
-                                2 => .cn,
-                                3 => .hcn,
-                                else => lnmode,
-                            };
-                            const ln_open = n.t == 0 and info.ln_type == 0;
-                            try occupied.put(a, occKey(lane, n.y), {});
-                            try occupied.put(a, occKey(lane, n.y + n.l), {});
-                            try placed.append(a, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .ln_start, .ln_type = ty, .ln_open = ln_open, .wav_start_us = start_time, .wav_dur_us = dur } });
-                            try placed.append(a, .{ .y = n.y + n.l, .lane = lane, .note = .{ .time_us = end.micro, .y = 0, .wav = -2, .lane = lane, .kind = .ln_end, .ln_type = ty, .ln_open = ln_open } });
-                            try taken[lane].add(a, n.y, n.y + n.l);
-                            try taken[lane].add(a, n.y + n.l, n.y + n.l);
-                            chart.has_ln = true;
-                        }
+                    try ups.put(sa, occKey(lane, n.y), .{ .wav = id, .start = start_time, .dur = dur });
+                } else if (n.l > 0) {
+                    if (try taken[lane].tryAdd(sa, n.y, n.y + n.l)) {
+                        var end_cur = tl_cur;
+                        const end = tls.atCursor(n.y + n.l, &end_cur);
+                        const ty: types.LnType = switch (n.t) {
+                            1 => .ln,
+                            2 => .cn,
+                            3 => .hcn,
+                            else => lnmode,
+                        };
+                        const ln_open = n.t == 0 and info.ln_type == 0;
+                        try placed.append(sa, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .ln_start, .ln_type = ty, .ln_open = ln_open, .wav_start_us = start_time, .wav_dur_us = dur } });
+                        try placed.append(sa, .{ .y = n.y + n.l, .lane = lane, .note = .{ .time_us = end.micro, .y = 0, .wav = -2, .lane = lane, .kind = .ln_end, .ln_type = ty, .ln_open = ln_open } });
+                        chart.has_ln = true;
                     } else {
-                        try occupied.put(a, occKey(lane, n.y), {});
-                        try taken[lane].add(a, n.y, n.y);
-                        try placed.append(a, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .normal, .wav_start_us = start_time, .wav_dur_us = dur } });
+                        try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
+                    }
+                } else {
+                    if (try taken[lane].tryAdd(sa, n.y, n.y)) {
+                        try placed.append(sa, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .normal, .wav_start_us = start_time, .wav_dur_us = dur } });
+                    } else {
+                        try bg.append(a, .{ .time_us = tl.micro, .wav = id, .wav_start_us = start_time, .wav_dur_us = dur });
                     }
                 }
             }
@@ -347,24 +477,23 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
         id += 1;
     }
     for (root.key_channels) |*sc| {
-        try wavs.append(a, sc.name);
+        wavs.appendAssumeCapacity(try dupeStr(a, sc.name));
         for (sc.notes) |n| {
             const key = laneOf(n.x, assign, keys);
-            if (key >= 0) try hidden.append(a, .{ .time_us = (try tls.get(n.y)).micro, .wav = id, .lane = @intCast(key) });
+            if (key >= 0) try hidden.append(a, .{ .time_us = tls.at(n.y).micro, .wav = id, .lane = @intCast(key) });
         }
         id += 1;
     }
     for (root.mine_channels) |*sc| {
-        try wavs.append(a, sc.name);
+        wavs.appendAssumeCapacity(try dupeStr(a, sc.name));
         for (sc.notes) |n| {
             const key = laneOf(n.x, assign, keys);
             if (key < 0) continue;
             const lane: u8 = @intCast(key);
-            const tl = try tls.get(n.y);
-            if (!taken[lane].holds(n.y) and !occupied.contains(occKey(lane, n.y))) {
-                try occupied.put(a, occKey(lane, n.y), {});
+            if (try taken[lane].tryAdd(sa, n.y, n.y)) {
+                const tl = tls.at(n.y);
                 const dmg: f32 = if (n.damage > 0 and n.damage <= std.math.floatMax(f32)) @floatCast(n.damage) else 0;
-                try placed.append(a, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .mine, .damage = dmg } });
+                try placed.append(sa, .{ .y = n.y, .lane = lane, .note = .{ .time_us = tl.micro, .y = 0, .wav = id, .lane = lane, .kind = .mine, .damage = dmg } });
                 chart.has_mine = true;
             }
         }
@@ -372,21 +501,22 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     }
     chart.wavs = try wavs.toOwnedSlice(a);
 
-    var bmps: std.ArrayList([]const u8) = .empty;
+    var bmps: std.ArrayList([]const u8) = try .initCapacity(a, root.bga.bga_header.len);
     var bga_ids: std.AutoHashMapUnmanaged(i64, i32) = .empty;
+    try bga_ids.ensureTotalCapacity(sa, @intCast(root.bga.bga_header.len));
     for (root.bga.bga_header, 0..) |h, i| {
-        try bmps.append(a, h.name);
-        try bga_ids.put(a, h.id, @intCast(i));
+        bmps.appendAssumeCapacity(try dupeStr(a, h.name));
+        bga_ids.putAssumeCapacity(h.id, @intCast(i));
     }
     chart.bmps = try bmps.toOwnedSlice(a);
-    var bga: std.ArrayList(types.BgaEvent) = .empty;
+    var bga: std.ArrayList(types.BgaEvent) = try .initCapacity(a, root.bga.bga_events.len + root.bga.layer_events.len + root.bga.poor_events.len);
     for ([_]struct { e: []JBgaEvent, l: types.BgaLayer }{
         .{ .e = root.bga.bga_events, .l = .base },
         .{ .e = root.bga.layer_events, .l = .layer },
         .{ .e = root.bga.poor_events, .l = .poor },
     }) |group| {
         for (group.e) |ev| {
-            try bga.append(a, .{ .time_us = (try tls.get(ev.y)).micro, .id = bga_ids.get(ev.id) orelse -1, .layer = group.l });
+            bga.appendAssumeCapacity(.{ .time_us = tls.at(ev.y).micro, .id = bga_ids.get(ev.id) orelse -1, .layer = group.l });
         }
     }
 
@@ -395,20 +525,18 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     var ypos: f64 = 0;
     var min_bpm = chart.bpm;
     var max_bpm = chart.bpm;
-    var ymap: std.AutoHashMapUnmanaged(i64, f64) = .empty;
     for (items, 0..) |tl, i| {
         if (i > 0) ypos += @as(f64, @floatFromInt(tl.y - items[i - 1].y)) / res * items[i - 1].scroll;
         timelines[i] = .{ .time_us = tl.micro, .y = ypos, .section = @as(f64, @floatFromInt(tl.y)) / res, .bpm = tl.bpm, .stop_us = tl.stop, .scroll = tl.scroll, .speed = 1, .bar = tl.bar };
         min_bpm = @min(min_bpm, tl.bpm);
         max_bpm = @max(max_bpm, tl.bpm);
-        try ymap.put(a, tl.y, ypos);
     }
     chart.timelines = timelines;
     chart.min_bpm = min_bpm;
     chart.max_bpm = max_bpm;
 
     const items_placed = placed.items;
-    std.mem.sort(Placed, items_placed, {}, struct {
+    std.sort.pdq(Placed, items_placed, {}, struct {
         fn lt(_: void, l: Placed, r: Placed) bool {
             return if (l.y != r.y) l.y < r.y else l.lane < r.lane;
         }
@@ -416,9 +544,11 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     const notes = try a.alloc(types.Note, items_placed.len);
     var open: [types.max_lanes]i32 = @splat(-1);
     var total: u32 = 0;
+    var ti: usize = 0;
     for (items_placed, 0..) |p, i| {
         notes[i] = p.note;
-        notes[i].y = ymap.get(p.y) orelse 0;
+        while (ti < items.len and items[ti].y < p.y) ti += 1;
+        notes[i].y = if (ti < items.len and items[ti].y == p.y) timelines[ti].y else 0;
         switch (p.note.kind) {
             .ln_start => {
                 open[p.lane] = @intCast(i);
@@ -613,4 +743,20 @@ test "maxInt(i64) tempo events, negative mine damage, duplicate-y LNs, and overf
     var ov = try parse(a, src.items);
     defer ov.deinit();
     try std.testing.expectEqual(@as(usize, 2000), ov.bg.len);
+}
+
+test "parsed strings outlive input buffer and custom note parser ignores unknown fields" {
+    const a = std.testing.allocator;
+    const raw = try a.dupe(u8,
+        \\{"info":{"title":"Esc \"Title\"","subtitle":"Sub","artist":"Art","genre":"G","init_bpm":120,"resolution":240},
+        \\ "lines":[{"y":960,"extra":1}],
+        \\ "sound_channels":[{"name":"k.wav","notes":[{"x":1,"y":240.0,"l":0,"c":false,"t":0,"up":false,"extra":{"a":[1,2]}}]}]}
+    );
+    var c = try parse(a, raw);
+    a.free(raw);
+    defer c.deinit();
+    try std.testing.expectEqualStrings("Esc \"Title\"", c.title);
+    try std.testing.expectEqualStrings("k.wav", c.wavs[0]);
+    try std.testing.expectEqual(@as(u32, 1), c.total_notes);
+    try std.testing.expectEqual(@as(i64, 500_000), c.notes[0].time_us);
 }
