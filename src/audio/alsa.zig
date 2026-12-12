@@ -10,16 +10,19 @@ pub const Out = struct {
     pcm: *c.snd_pcm_t,
     format: Format,
     channels: u32,
+    rate: u32,
     /// Frames; the device picks it near the requested size.
     period: u32,
     /// Seconds from a write to when its first frame plays, with the device kept one period short of full.
     lead_s: f64,
+    spins: u32 = 0,
 
     pub fn open(name: []const u8, rate: u32, frames: u32, period_max: u32) ?Out {
         var name_buf: [512]u8 = undefined;
         const name_z = std.fmt.bufPrintSentinel(&name_buf, "{s}", .{name}, 0) catch return null;
         var pcm: ?*c.snd_pcm_t = null;
-        if (c.snd_pcm_open(&pcm, name_z, c.SND_PCM_STREAM_PLAYBACK, 0) < 0) return null;
+        // Non-blocking: blocking snd_pcm_writei enters libasound's unguarded poll loop, which spins past RLIMIT_RTTIME on ioplug devices.
+        if (c.snd_pcm_open(&pcm, name_z, c.SND_PCM_STREAM_PLAYBACK, c.SND_PCM_NONBLOCK) < 0) return null;
         const out = configure(pcm.?, rate, @min(frames, period_max), period_max) catch |err| {
             std.log.warn("ALSA {s}: {t}", .{ name, err });
             _ = c.snd_pcm_close(pcm);
@@ -67,27 +70,162 @@ pub const Out = struct {
             .pcm = pcm,
             .format = format,
             .channels = channels,
+            .rate = rate,
             .period = @intCast(period),
             .lead_s = @as(f64, @floatFromInt(buffer - period)) / @as(f64, @floatFromInt(rate)),
         };
     }
 
     pub fn waitRoom(o: *Out) bool {
-        const r = c.snd_pcm_wait(o.pcm, 100);
-        // An unplugged device fails both at once; spinning at realtime priority gets the game killed by SIGXCPU.
-        if (r < 0 and c.snd_pcm_recover(o.pcm, r, 1) < 0) c.SDL_Delay(100);
-        return r > 0;
+        return waitRoomWith(RealOps, o.pcm, o.period, o.rate, &o.spins);
     }
 
     pub fn write(o: *Out, stereo: []const f32, scratch: []u8) void {
         const bytes = interleave(scratch, stereo, o.channels, o.format);
-        const n = c.snd_pcm_writei(o.pcm, bytes.ptr, o.period);
-        if (n < 0) _ = c.snd_pcm_recover(o.pcm, @intCast(n), 1);
+        const frame_bytes: usize = o.channels * @as(usize, if (o.format == .s16) 2 else 4);
+        writeWith(RealOps, o.pcm, bytes, frame_bytes, o.period, o.rate, &o.spins);
     }
 
     pub fn close(o: *Out) void {
         _ = c.snd_pcm_drop(o.pcm);
         _ = c.snd_pcm_close(o.pcm);
+    }
+};
+
+const PollResult = enum { ready, timeout, spurious, err };
+const err_intr: i64 = -@as(i64, @backingInt(std.os.linux.E.INTR));
+const err_again: i64 = -@as(i64, @backingInt(std.os.linux.E.AGAIN));
+const err_pipe: i64 = -@as(i64, @backingInt(std.os.linux.E.PIPE));
+const err_strpipe: i64 = -@as(i64, @backingInt(std.os.linux.E.STRPIPE));
+
+/// Yields the RT thread so the kernel resets RLIMIT_RTTIME whenever ALSA wakes without room or fails.
+fn backoffNs(spins: u32, period: u32, rate: u32) u64 {
+    const half_period = if (rate > 0) @as(u64, period) * (std.time.ns_per_s / 2) / rate else 1_000_000;
+    const base = std.math.clamp(half_period, 250_000, 10_000_000);
+    const shift: u6 = @intCast(@min(spins -| 1, 7));
+    return @min(base << shift, 100_000_000);
+}
+
+fn recoverWith(comptime Ops: type, ctx: anytype, err: i64, period: u32, rate: u32, spins: *u32) bool {
+    spins.* +|= 1;
+    const rc = Ops.recover(ctx, err);
+    if (rc < 0) {
+        const floor_ns: u64 = if (rc == err_again) 10_000_000 else 50_000_000;
+        Ops.sleepNs(ctx, @max(backoffNs(spins.*, period, rate), floor_ns));
+        return false;
+    }
+    if (spins.* >= 2) Ops.sleepNs(ctx, backoffNs(spins.*, period, rate));
+    return true;
+}
+
+fn waitRoomWith(comptime Ops: type, ctx: anytype, period: u32, rate: u32, spins: *u32) bool {
+    const avail = Ops.avail(ctx);
+    if (avail >= period) return true;
+    if (avail < 0) {
+        _ = recoverWith(Ops, ctx, avail, period, rate, spins);
+        return false;
+    }
+    switch (Ops.poll(ctx, 100)) {
+        .timeout => return false,
+        .spurious => {
+            spins.* +|= 1;
+            Ops.sleepNs(ctx, backoffNs(spins.*, period, rate));
+            return false;
+        },
+        .err => {
+            const st = Ops.avail(ctx);
+            _ = recoverWith(Ops, ctx, if (st < 0) st else err_pipe, period, rate, spins);
+            return false;
+        },
+        .ready => {
+            const after = Ops.avail(ctx);
+            if (after >= period) {
+                spins.* = 0;
+                return true;
+            }
+            if (after < 0) {
+                _ = recoverWith(Ops, ctx, after, period, rate, spins);
+                return false;
+            }
+            // Some ioplug devices leave the poll fd ready with avail < period; sleep so we never busy-spin.
+            spins.* +|= 1;
+            Ops.sleepNs(ctx, backoffNs(spins.*, period, rate));
+            return false;
+        },
+    }
+}
+
+fn writeWith(comptime Ops: type, ctx: anytype, bytes: []const u8, frame_bytes: usize, period: u32, rate: u32, spins: *u32) void {
+    var off: usize = 0;
+    var retries: u32 = 0;
+    while (off < period) {
+        const n = Ops.writei(ctx, bytes[off * frame_bytes ..], period - off);
+        if (n > 0) {
+            off += @intCast(n);
+            spins.* = 0;
+            retries = 0;
+            continue;
+        }
+        if (n == 0 or n == err_again or n == err_intr) {
+            spins.* +|= 1;
+            Ops.sleepNs(ctx, backoffNs(spins.*, period, rate));
+            retries += 1;
+            if (retries >= 4) return;
+            continue;
+        }
+        if (!recoverWith(Ops, ctx, n, period, rate, spins)) return;
+        retries += 1;
+        if (retries >= 2) return;
+    }
+}
+
+const RealOps = struct {
+    fn avail(pcm: *c.snd_pcm_t) i64 {
+        return c.snd_pcm_avail_update(pcm);
+    }
+
+    fn poll(pcm: *c.snd_pcm_t, timeout_ms: i32) PollResult {
+        const n = c.snd_pcm_poll_descriptors_count(pcm);
+        if (n <= 0 or n > 16) return .spurious;
+        var pfds: [16]c.pollfd = undefined;
+        const count = c.snd_pcm_poll_descriptors(pcm, &pfds, @intCast(n));
+        if (count <= 0) return .spurious;
+        const linux = std.os.linux;
+        comptime std.debug.assert(@sizeOf(c.pollfd) == @sizeOf(linux.pollfd));
+        const rc = linux.poll(@ptrCast(&pfds), @intCast(count), timeout_ms);
+        const e = linux.errno(rc);
+        if (e == .INTR) return .spurious;
+        if (e != .SUCCESS) return .err;
+        if (rc == 0) return .timeout;
+        var revents: c_ushort = 0;
+        if (c.snd_pcm_poll_descriptors_revents(pcm, &pfds, @intCast(count), &revents) < 0) return .err;
+        if (revents & (c.POLLERR | c.POLLNVAL | c.POLLHUP) != 0) return .err;
+        if (revents & c.POLLOUT != 0) return .ready;
+        return .spurious;
+    }
+
+    fn writei(pcm: *c.snd_pcm_t, data: []const u8, frames: usize) i64 {
+        return c.snd_pcm_writei(pcm, data.ptr, frames);
+    }
+
+    fn recover(pcm: *c.snd_pcm_t, err: i64) i64 {
+        if (err == err_intr) return 0;
+        if (err == err_pipe) return c.snd_pcm_prepare(pcm);
+        if (err == err_strpipe) {
+            const r = c.snd_pcm_resume(pcm);
+            if (r == err_again) return r;
+            return if (r < 0) c.snd_pcm_prepare(pcm) else 0;
+        }
+        return err;
+    }
+
+    fn sleepNs(_: *c.snd_pcm_t, ns: u64) void {
+        const linux = std.os.linux;
+        const ts: linux.timespec = .{
+            .sec = @intCast(ns / std.time.ns_per_s),
+            .nsec = @intCast(ns % std.time.ns_per_s),
+        };
+        _ = linux.nanosleep(&ts, null);
     }
 };
 
@@ -183,4 +321,97 @@ test "a PortAudio hardware name maps to the ALSA one" {
     try std.testing.expectEqualStrings("hw:0,0", fromPortAudioName("HDA Intel PCH: ALC897 Analog (hw:0,0)"));
     try std.testing.expectEqualStrings("sidealsa_pro_lowlat", fromPortAudioName("sidealsa_pro_lowlat"));
     try std.testing.expectEqualStrings("Odd (name)", fromPortAudioName("Odd (name)"));
+}
+
+test "ALSA wait and write back off on spurious wakeups, EAGAIN, xrun, suspend and disconnect" {
+    const Fake = struct {
+        avail_seq: []const i64 = &.{},
+        avail_i: usize = 0,
+        poll_res: PollResult = .ready,
+        write_seq: []const i64 = &.{},
+        write_i: usize = 0,
+        recover_rc: i64 = 0,
+        recovers: u32 = 0,
+        sleeps: u32 = 0,
+        slept_ns: u64 = 0,
+        written: [64 * 4]u8 = @splat(0),
+        written_bytes: usize = 0,
+
+        fn avail(f: *@This()) i64 {
+            const v = f.avail_seq[@min(f.avail_i, f.avail_seq.len - 1)];
+            f.avail_i += 1;
+            return v;
+        }
+        fn poll(f: *@This(), _: i32) PollResult {
+            return f.poll_res;
+        }
+        fn writei(f: *@This(), data: []const u8, frames: usize) i64 {
+            const v = f.write_seq[@min(f.write_i, f.write_seq.len - 1)];
+            f.write_i += 1;
+            if (v > 0) {
+                const n: usize = @min(@as(usize, @intCast(v)), frames);
+                @memcpy(f.written[f.written_bytes..][0 .. n * 4], data[0 .. n * 4]);
+                f.written_bytes += n * 4;
+                return @intCast(n);
+            }
+            return v;
+        }
+        fn recover(f: *@This(), _: i64) i64 {
+            f.recovers += 1;
+            return f.recover_rc;
+        }
+        fn sleepNs(f: *@This(), ns: u64) void {
+            f.sleeps += 1;
+            f.slept_ns += ns;
+        }
+    };
+
+    // Normal ready path: zero sleeps.
+    var spins: u32 = 0;
+    var ok: Fake = .{ .avail_seq = &.{ 0, 64 }, .poll_res = .ready, .write_seq = &.{64} };
+    try std.testing.expect(waitRoomWith(Fake, &ok, 64, 48000, &spins));
+    try std.testing.expectEqual(@as(u32, 0), ok.sleeps);
+    var src: [64 * 4]u8 = undefined;
+    for (&src, 0..) |*b, i| b.* = @truncate(i);
+    writeWith(Fake, &ok, &src, 4, 64, 48000, &spins);
+    try std.testing.expectEqual(@as(u32, 0), ok.sleeps);
+    try std.testing.expectEqualSlices(u8, &src, &ok.written);
+
+    // Spurious poll wakeup & ready-with-zero-avail (ioplug SIGXCPU bug): must sleep instead of spinning.
+    spins = 0;
+    var spurious: Fake = .{ .avail_seq = &.{ 0, 0 }, .poll_res = .spurious };
+    try std.testing.expect(!waitRoomWith(Fake, &spurious, 64, 48000, &spins));
+    try std.testing.expectEqual(@as(u32, 1), spurious.sleeps);
+    var premature: Fake = .{ .avail_seq = &.{ 0, 0 }, .poll_res = .ready };
+    try std.testing.expect(!waitRoomWith(Fake, &premature, 64, 48000, &spins));
+    try std.testing.expectEqual(@as(u32, 1), premature.sleeps);
+    try std.testing.expect(premature.slept_ns > spurious.slept_ns);
+
+    // Partial write + EAGAIN: sleeps then writes the remaining tail from the right offset.
+    spins = 0;
+    var partial: Fake = .{ .write_seq = &.{ 20, err_again, 44 } };
+    writeWith(Fake, &partial, &src, 4, 64, 48000, &spins);
+    try std.testing.expectEqual(@as(u32, 1), partial.sleeps);
+    try std.testing.expectEqual(@as(u32, 0), spins);
+    try std.testing.expectEqualSlices(u8, &src, &partial.written);
+
+    // Repeated xrun that always claims recovery succeeds: still sleeps once spins >= 2 and stops retrying.
+    spins = 0;
+    var xrun_loop: Fake = .{ .write_seq = &.{ err_pipe, err_pipe, err_pipe }, .recover_rc = 0 };
+    writeWith(Fake, &xrun_loop, &src, 4, 64, 48000, &spins);
+    try std.testing.expectEqual(@as(u32, 2), xrun_loop.recovers);
+    try std.testing.expect(xrun_loop.sleeps >= 1);
+
+    // Disconnected device (-ENODEV) / suspended (-ESTRPIPE -> -EAGAIN): sleeps long backoff and returns.
+    spins = 0;
+    var gone: Fake = .{ .write_seq = &.{-19}, .recover_rc = -19 };
+    writeWith(Fake, &gone, &src, 4, 64, 48000, &spins);
+    try std.testing.expectEqual(@as(u32, 1), gone.sleeps);
+    try std.testing.expect(gone.slept_ns >= 50_000_000);
+
+    spins = 0;
+    var susp: Fake = .{ .avail_seq = &.{err_strpipe}, .recover_rc = err_again };
+    try std.testing.expect(!waitRoomWith(Fake, &susp, 64, 48000, &spins));
+    try std.testing.expectEqual(@as(u32, 1), susp.sleeps);
+    try std.testing.expect(susp.slept_ns >= 10_000_000);
 }
