@@ -294,17 +294,28 @@ fn orderBy(sort: u8) []const u8 {
 }
 
 fn searchSql(al: std.mem.Allocator, words: usize, sort: u8) ![]const u8 {
+    return searchSqlFiltered(al, words, sort, false);
+}
+
+fn searchSqlFiltered(al: std.mem.Allocator, words: usize, sort: u8, filter_mode: bool) ![]const u8 {
     var sql: std.ArrayList(u8) = .empty;
     try sql.appendSlice(al, db_mod.song_select);
+    const mode_idx = words + @as(usize, if (sort == 0) 2 else 1);
+    var has_where = false;
+    if (filter_mode) {
+        try sql.print(al, " WHERE s.mode=?{d}", .{mode_idx});
+        has_where = true;
+    }
     for (1..words + 1) |i| {
-        try sql.print(al, "{s} (", .{if (i == 1) " WHERE" else " AND"});
+        try sql.print(al, "{s} (", .{if (!has_where) " WHERE" else " AND"});
+        has_where = true;
         for ([_][]const u8{ "title", "subtitle", "artist", "subartist", "genre" }, 0..) |col, j| {
-            try sql.print(al, "{s}fold(s.{s}) LIKE fold(?{d}) ESCAPE '\\'", .{ if (j > 0) " OR " else "", col, i });
+            try sql.print(al, "{s}(s.{s}<>'' AND fold(s.{s}) LIKE (SELECT fold(?{d})) ESCAPE '\\')", .{ if (j > 0) " OR " else "", col, col, i });
         }
         try sql.append(al, ')');
     }
     if (sort == 0) {
-        try sql.print(al, " ORDER BY fold(s.title) LIKE fold(?{d}) ESCAPE '\\' DESC, s.title, s.difficulty", .{words + 1});
+        try sql.print(al, " ORDER BY fold(s.title) LIKE (SELECT fold(?{d})) ESCAPE '\\' DESC, s.title, s.difficulty", .{words + 1});
     } else try sql.appendSlice(al, orderBy(sort));
     try sql.appendSlice(al, " LIMIT 2000");
     return sql.items;
@@ -468,17 +479,52 @@ test "a Hangul search split by an ideographic space finds its chart" {
     try std.testing.expectEqualStrings("가나 다라", a.sel.rows[0].label);
 }
 
+test "mode filter applies in SQL across all songs, search, table levels, and level rows" {
+    const t = @import("testing.zig");
+    const a = try t.open();
+    defer t.close(a);
+    try a.db.exec("UPDATE song SET mode=1 WHERE sha256 IN ('sha1','sha2'); UPDATE song SET mode=3 WHERE sha256 IN ('sha3','sha4')");
+    a.sel.mode_filter = 2; // 14K (mode=3)
+    a.sel.view = .all;
+    reload(a);
+    try std.testing.expectEqual(@as(usize, 2), a.sel.rows.len);
+    a.sel.search = try a.gpa.dupe(u8, "a");
+    reload(a);
+    try std.testing.expectEqual(@as(usize, 2), a.sel.rows.len);
+    a.gpa.free(a.sel.search);
+    a.sel.search = "";
+    a.sel.view = .table;
+    a.sel.table_url = "https://t.example/";
+    reload(a);
+    // md1 is 7K (filtered out), md9 is missing (kept under every filter): 1 chart in Level 3.
+    try std.testing.expectEqual(@as(usize, 1), a.sel.rows.len);
+    a.sel.view = .level;
+    a.sel.level = "3";
+    reload(a);
+    try std.testing.expectEqual(@as(usize, 1), a.sel.rows.len);
+    try std.testing.expect(a.sel.rows[0].kind == .missing);
+    a.sel.mode_filter = 1; // 7K (mode=1)
+    reload(a);
+    try std.testing.expectEqual(@as(usize, 2), a.sel.rows.len);
+    try std.testing.expectEqualStrings("Alpha", a.sel.rows[0].label);
+}
+
 fn searchRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row), words: *std.mem.TokenIterator(u8, .any)) !void {
     const s = &a.sel;
     var count: usize = 0;
     while (words.next() != null) count += 1;
     words.reset();
-    const st = try a.db.prepare(try searchSql(al, count, s.sort));
+    const want = filteredMode(s);
+    const st = try a.db.prepare(try searchSqlFiltered(al, count, s.sort, want >= 0));
     defer st.deinit();
     var at: c_int = 1;
     while (words.next()) |word| : (at += 1) st.bindText(at, try likePattern(al, word, true));
     // ?N: the whole query opening a title ranks first.
-    if (s.sort == 0) st.bindText(at, try likePattern(al, std.mem.trim(u8, words.buffer, " \t"), false));
+    if (s.sort == 0) {
+        st.bindText(at, try likePattern(al, std.mem.trim(u8, words.buffer, " \t"), false));
+        at += 1;
+    }
+    if (want >= 0) st.bindInt(at, want);
     while (try st.step()) {
         const song = try db_mod.readSong(al, st);
         try rows.append(al, .{ .label = song.title, .song = song });
@@ -525,16 +571,18 @@ fn libraryRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void 
 
 fn songRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
     const s = &a.sel;
+    const want = filteredMode(s);
     const filter: []const u8 = switch (s.view) {
-        .folder => " WHERE s.folder=?1",
-        .favorites => " WHERE s.sha256 IN (SELECT sha256 FROM favorite) GROUP BY s.sha256",
-        .all => "",
+        .folder => if (want >= 0) " WHERE s.folder=?1 AND s.mode=?2" else " WHERE s.folder=?1",
+        .favorites => if (want >= 0) " WHERE s.sha256 IN (SELECT sha256 FROM favorite) AND s.mode=?2 GROUP BY s.sha256" else " WHERE s.sha256 IN (SELECT sha256 FROM favorite) GROUP BY s.sha256",
+        .all => if (want >= 0) " WHERE s.mode=?2" else "",
         else => unreachable,
     };
     const sql = try std.fmt.allocPrint(al, "{s}{s}{s}", .{ db_mod.song_select, filter, orderBy(s.sort) });
     const st = try a.db.prepare(sql);
     defer st.deinit();
     if (s.view == .folder) st.bindText(1, s.folder);
+    if (want >= 0) st.bindInt(2, want);
     while (try st.step()) {
         const song = try db_mod.readSong(al, st);
         try rows.append(al, .{ .label = song.title, .song = song });
@@ -545,8 +593,10 @@ fn tableRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
     const s = &a.sel;
     // A chart missing from the library has no mode, and the level list shows it under every filter.
     const st = try a.db.prepare(
-        \\SELECT t.level, COUNT(*) FROM table_song t WHERE t.url=?1 AND (?2<0 OR COALESCE((SELECT s.mode FROM song s
-        \\ WHERE (s.md5=t.md5 AND t.md5<>'') OR (s.sha256=t.sha256 AND t.sha256<>'') LIMIT 1), ?2)=?2)
+        \\SELECT t.level, COUNT(*) FROM table_song t WHERE t.url=?1 AND (?2<0 OR COALESCE(
+        \\ (SELECT s.mode FROM song s WHERE t.md5<>'' AND s.md5=t.md5 LIMIT 1),
+        \\ (SELECT s.mode FROM song s WHERE t.sha256<>'' AND s.sha256=t.sha256 LIMIT 1),
+        \\ ?2)=?2)
         \\ GROUP BY t.level ORDER BY MIN(t.ord)
     );
     defer st.deinit();
@@ -573,21 +623,33 @@ fn levelRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
     sym.bindText(1, s.table_url);
     // Inside a table, show that table's level even when another table lists the chart too.
     const level_label = try std.fmt.allocPrint(al, "{s}{s}", .{ if (try sym.step()) sym.text(0) else "", s.level });
-    const look = try a.db.prepare(db_mod.song_select ++ " WHERE (s.md5=?1 AND ?1<>'') OR (s.sha256=?2 AND ?2<>'') LIMIT 1");
-    defer look.deinit();
+    const look_md5 = try a.db.prepare(db_mod.song_select ++ " WHERE s.md5=?1 LIMIT 1");
+    defer look_md5.deinit();
+    const look_sha = try a.db.prepare(db_mod.song_select ++ " WHERE s.sha256=?1 LIMIT 1");
+    defer look_sha.deinit();
     while (try st.step()) {
-        look.bindText(1, st.text(0));
-        look.bindText(2, st.text(1));
-        defer look.reset();
-        if (try look.step()) {
-            var song = try db_mod.readSong(al, look);
+        const md5 = st.text(0);
+        const sha = st.text(1);
+        var found: ?db_mod.Song = null;
+        if (md5.len > 0) {
+            look_md5.bindText(1, md5);
+            defer look_md5.reset();
+            if (try look_md5.step()) found = try db_mod.readSong(al, look_md5);
+        }
+        if (found == null and sha.len > 0) {
+            look_sha.bindText(1, sha);
+            defer look_sha.reset();
+            if (try look_sha.step()) found = try db_mod.readSong(al, look_sha);
+        }
+        if (found) |song_in| {
+            var song = song_in;
             song.table_level = level_label;
             try rows.append(al, .{ .label = song.title, .song = song });
         } else {
             try rows.append(al, .{
                 .label = try std.fmt.allocPrint(al, "{s}", .{st.text(2)}),
                 .kind = .missing,
-                .target = try al.dupe(u8, st.text(0)),
+                .target = try al.dupe(u8, md5),
                 .extra = try al.dupe(u8, st.text(3)),
             });
         }
@@ -738,6 +800,28 @@ fn shrink(px: []u8, w: c_int, h: c_int, max_w: c_int) [2]c_int {
     const uw: usize = @intCast(w);
     const nw = uw / step;
     const nh = @as(usize, @intCast(h)) / step;
+    if (step == 2) {
+        const row_stride = uw * 4;
+        for (0..nh) |y| {
+            const r0 = (y * 2) * row_stride;
+            const r1 = r0 + row_stride;
+            var to = y * nw * 4;
+            var x: usize = 0;
+            while (x < nw) : ({
+                x += 1;
+                to += 4;
+            }) {
+                const c0 = r0 + x * 8;
+                const c1 = r1 + x * 8;
+                inline for (0..4) |k| {
+                    const sum = @as(u16, px[c0 + k]) + px[c0 + 4 + k] + px[c1 + k] + px[c1 + 4 + k];
+                    px[to + k] = @intCast(sum >> 2);
+                }
+            }
+        }
+        return .{ @intCast(nw), @intCast(nh) };
+    }
+    const area: u32 = @intCast(step * step);
     for (0..nh) |y| for (0..nw) |x| {
         var sum: [4]u32 = @splat(0);
         for (0..step) |dy| for (0..step) |dx| {
@@ -745,7 +829,7 @@ fn shrink(px: []u8, w: c_int, h: c_int, max_w: c_int) [2]c_int {
             for (&sum, px[from .. from + 4]) |*s, b| s.* += b;
         };
         const to = (y * nw + x) * 4;
-        for (px[to .. to + 4], sum) |*b, s| b.* = @intCast(s / @as(u32, @intCast(step * step)));
+        for (px[to .. to + 4], sum) |*b, s| b.* = @intCast(s / area);
     };
     return .{ @intCast(nw), @intCast(nh) };
 }

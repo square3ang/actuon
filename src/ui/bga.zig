@@ -352,10 +352,11 @@ pub const Bga = struct {
         var n: c_int = 0;
         const px = c.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &n, 4) orelse return null;
         defer c.stbi_image_free(px);
-        const size: usize = @intCast(w * h * 4);
-        var i: usize = 0;
-        while (i < size) : (i += 4) {
-            if (px[i] == 0 and px[i + 1] == 0 and px[i + 2] == 0) px[i + 3] = 0;
+        const n_px: usize = @intCast(w * h);
+        const words: [*]align(1) u32 = @ptrCast(px);
+        const rgb_mask: u32 = if (@import("builtin").cpu.arch.endian() == .little) 0x00ff_ffff else 0xffff_ff00;
+        for (words[0..n_px]) |*p| {
+            if ((p.* & rgb_mask) == 0) p.* = 0;
         }
         return g.textureFromPixels(px, w, h, @intCast(w * 4));
     }

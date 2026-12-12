@@ -50,7 +50,15 @@ pub fn members(a: std.mem.Allocator, bytes: []u8) Error![]const Member {
         if (bytes[0] ^ k[0] == 'D' and bytes[1] ^ k[1] == 'X') break k;
     } else return error.BadArchive;
     // As DxLib's DxArchive_.cpp before 0x0005: the whole image is keyed by file position.
-    for (bytes, 0..) |*b, i| b.* ^= key[i % key.len];
+    var k48_arr: [48]u8 = undefined;
+    inline for (0..4) |r| k48_arr[r * 12 ..][0..12].* = key;
+    const k48: @Vector(48, u8) = k48_arr;
+    var pos: usize = 0;
+    while (pos + 48 <= bytes.len) : (pos += 48) {
+        const chunk: @Vector(48, u8) = bytes[pos..][0..48].*;
+        bytes[pos..][0..48].* = chunk ^ k48;
+    }
+    while (pos < bytes.len) : (pos += 1) bytes[pos] ^= key[pos % key.len];
 
     const version = std.mem.readInt(u16, bytes[2..4], .little);
     if (version == 0 or version > max_version) return error.BadArchive;
@@ -98,14 +106,23 @@ fn decode(a: std.mem.Allocator, src: []const u8, size: u32) Error![]u8 {
     var dp: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
-        if (s[i] != keycode or (i + 1 < s.len and s[i + 1] == keycode)) {
-            if (dp >= out.len) return error.BadArchive;
-            out[dp] = s[i];
-            dp += 1;
-            i += if (s[i] == keycode) 2 else 1;
+        if (s[i] != keycode) {
+            const next = std.mem.indexOfScalarPos(u8, s, i + 1, keycode) orelse s.len;
+            const run = next - i;
+            if (run > out.len - dp) return error.BadArchive;
+            @memcpy(out[dp..][0..run], s[i..next]);
+            dp += run;
+            i = next;
             continue;
         }
         if (i + 1 >= s.len) return error.BadArchive;
+        if (s[i + 1] == keycode) {
+            if (dp >= out.len) return error.BadArchive;
+            out[dp] = keycode;
+            dp += 1;
+            i += 2;
+            continue;
+        }
         var code: u32 = s[i + 1];
         // The encoder adds one to codes at or above the keycode so they never read as it.
         if (code > keycode) code -= 1;
@@ -124,9 +141,21 @@ fn decode(a: std.mem.Allocator, src: []const u8, size: u32) Error![]u8 {
         back += 1;
         i += index_len;
         if (back > dp or len > out.len - dp) return error.BadArchive;
-        for (0..len) |_| {
-            out[dp] = out[dp - back];
-            dp += 1;
+        if (back == 1) {
+            @memset(out[dp..][0..len], out[dp - 1]);
+            dp += len;
+        } else if (back >= len) {
+            @memcpy(out[dp..][0..len], out[dp - back ..][0..len]);
+            dp += len;
+        } else {
+            @memcpy(out[dp..][0..back], out[dp - back ..][0..back]);
+            var done = back;
+            while (done < len) {
+                const step = @min(done, len - done);
+                @memcpy(out[dp + done ..][0..step], out[dp..][0..step]);
+                done += step;
+            }
+            dp += len;
         }
     }
     if (dp != out.len) return error.BadArchive;
@@ -242,4 +271,28 @@ test "heads sharing one block are bounded in count and total size" {
     try std.testing.expectError(error.BadArchive, members(a, try sharedArchive(a, fits + 1, big)));
     try std.testing.expectEqual(@as(usize, max_count), (try members(a, try sharedArchive(a, max_count, ""))).len);
     try std.testing.expectError(error.BadArchive, members(a, try sharedArchive(a, max_count + 1, "")));
+}
+
+test "SIMD decrypt and LZ copy fast paths match across back=1, non-overlapping, and overlapping runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 100 bytes (> 48-byte SIMD stride) stored + compressed stream covering back=1, back>=len, and back<len.
+    const stored = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefTAIL";
+    // "abcd" (4), back=1 len=6 ("dddddd"), back=4 len=4 ("dddd"), "xyz" (3), back=3 len=9 ("xyzxyzxyz"), literal 0xff -> 27
+    const lz = "\x1b\x00\x00\x00\x1b\x00\x00\x00\xff" ++
+        "abcd" ++
+        "\xff\x10\x00" ++ // code=0x10 => len=(2)+4=6, back=1
+        "\xff\x00\x03" ++ // code=0x00 => len=(0)+4=4, back=4
+        "xyz" ++
+        "\xff\x28\x02" ++ // code=0x28 => len=(5)+4=9, back=3
+        "\xff\xff"; // literal 0xff
+    const expected = "abcdddddddddddxyzxyzxyzxyz\xff";
+    const bytes = try testArchive(a, &.{
+        .{ .name = "big.bin", .data = stored },
+        .{ .name = "lz.bin", .data = expected },
+    }, &.{lz});
+    const got = try members(a, bytes);
+    try std.testing.expectEqualStrings(stored, got[0].data);
+    try std.testing.expectEqualStrings(expected, got[1].data);
 }

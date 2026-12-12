@@ -19,7 +19,8 @@ pub fn isIni(path: []const u8) bool {
 pub fn hasMania(a: std.mem.Allocator, io: std.Io, path: []const u8) bool {
     const text = fs.readAlloc(a, io, path, 1 << 22) catch return false;
     if (std.ascii.findIgnoreCase(text, "[Mania]") != null) return true;
-    return findImage(a, io, std.fs.path.dirname(path) orelse ".", "mania-note1", true) != null;
+    var cache: lr2.WalkCache = .{};
+    return findImage(&cache, a, io, std.fs.path.dirname(path) orelse ".", "mania-note1", true) != null;
 }
 
 const Pair = struct { key: []const u8, value: []const u8 };
@@ -117,7 +118,7 @@ fn modern(general: []const u8) bool {
 const Found = struct { path: []const u8, scale: f32 };
 
 /// Lazer's lookup order: frame 0 of an animation first, the @2x file before the plain one.
-fn findImage(a: std.mem.Allocator, io: std.Io, dir: []const u8, name_in: []const u8, animated: bool) ?Found {
+fn findImage(cache: *lr2.WalkCache, a: std.mem.Allocator, io: std.Io, dir: []const u8, name_in: []const u8, animated: bool) ?Found {
     const name = a.dupe(u8, name_in) catch return null;
     std.mem.replaceScalar(u8, name, '\\', '/');
     if (fs.climbs(name) or std.fs.path.isAbsolute(name)) return null;
@@ -126,7 +127,7 @@ fn findImage(a: std.mem.Allocator, io: std.Io, dir: []const u8, name_in: []const
         for ([_]f32{ 2, 1 }) |scale| {
             for ([_][]const u8{ ".png", ".jpg" }) |ext| {
                 const rel = std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ name, frame, if (scale == 2) "@2x" else "", ext }) catch return null;
-                if (lr2.walk(a, io, dir, rel)) |path| return .{ .path = path, .scale = scale };
+                if (cache.walk(a, io, dir, rel)) |path| return .{ .path = path, .scale = scale };
             }
         }
     }
@@ -177,9 +178,10 @@ const Build = struct {
     paths: std.ArrayList(?[]const u8) = .empty,
     loaded: std.StringHashMapUnmanaged(Image) = .empty,
     objects: std.ArrayList(m.Object) = .empty,
+    walk_cache: lr2.WalkCache = .{},
 
     fn file(b: *Build, name: []const u8, animated: bool) !?Image {
-        const f = findImage(b.a, b.io, b.dir, name, animated) orelse return null;
+        const f = findImage(&b.walk_cache, b.a, b.io, b.dir, name, animated) orelse return null;
         if (b.loaded.get(f.path)) |img| return img;
         const size = pixelSize(b.scratch, b.io, f.path) orelse return null;
         try b.paths.append(b.a, f.path);
@@ -765,7 +767,8 @@ test "an ini for other modes only is not a mania skin" {
 test "an image name cannot climb out of the skin" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expect(findImage(arena.allocator(), std.testing.io, ".", "..\\secret", false) == null);
+    var cache: lr2.WalkCache = .{};
+    try std.testing.expect(findImage(&cache, arena.allocator(), std.testing.io, ".", "..\\secret", false) == null);
 }
 
 test "the BGA options read back from a saved pick" {

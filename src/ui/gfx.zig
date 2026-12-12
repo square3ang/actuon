@@ -89,7 +89,20 @@ fn openMemFont(data: []const u8, size: u16) ?*c.TTF_Font {
 }
 
 const TextKey = struct { hash: u64, size: u16 };
-const TextEntry = struct { tex: *Texture, w: f32, h: f32, frame: u64 };
+const TextEntry = struct { tex: *Texture, x: f32, y: f32, w: f32, h: f32, frame: u64, in_atlas: bool };
+const atlas_w: u32 = 2048;
+const atlas_h: u32 = 1024;
+const TextAtlas = struct {
+    tex: ?*Texture = null,
+    pixels: []u8 = &.{},
+    pen_x: u32 = 1,
+    pen_y: u32 = 1,
+    shelf_h: u32 = 0,
+    dirty_y0: u32 = atlas_h,
+    dirty_y1: u32 = 0,
+    used_frame: u64 = 0,
+    needs_reset: bool = false,
+};
 
 pub fn mix(a: Color, b: Color, t: f32) Color {
     const f = struct {
@@ -179,6 +192,21 @@ const Batch = struct {
         const first: u32 = @intCast(b.idx.items.len);
         b.verts.appendSliceAssumeCapacity(v);
         for (idx) |i| b.idx.appendAssumeCapacity(base + i);
+        b.finishCmd(tex, state, first, @intCast(idx.len));
+    }
+
+    fn pushQuad(b: *Batch, gpa: std.mem.Allocator, tex: ?*Texture, state: State, v: *const [4]Vertex) void {
+        b.verts.ensureUnusedCapacity(gpa, 4) catch return;
+        b.idx.ensureUnusedCapacity(gpa, 6) catch return;
+        b.cmds.ensureUnusedCapacity(gpa, 1) catch return;
+        const base: u32 = @intCast(b.verts.items.len);
+        const first: u32 = @intCast(b.idx.items.len);
+        b.verts.appendSliceAssumeCapacity(v);
+        b.idx.appendSliceAssumeCapacity(&.{ base, base + 1, base + 2, base, base + 2, base + 3 });
+        b.finishCmd(tex, state, first, 6);
+    }
+
+    fn finishCmd(b: *Batch, tex: ?*Texture, state: State, first: u32, count: u32) void {
         if (b.cmds.items.len > 0) {
             const last = &b.cmds.items[b.cmds.items.len - 1];
             const fits_tex = tex == null or last.tex == null or last.tex == tex;
@@ -189,11 +217,11 @@ const Batch = struct {
                     last.tex = tex;
                     last.state.nearest = state.nearest;
                 }
-                last.count += @intCast(idx.len);
+                last.count += count;
                 return;
             }
         }
-        b.cmds.appendAssumeCapacity(.{ .tex = tex, .state = state, .first = first, .count = @intCast(idx.len) });
+        b.cmds.appendAssumeCapacity(.{ .tex = tex, .state = state, .first = first, .count = count });
     }
 };
 
@@ -215,18 +243,26 @@ fn spriteVerts(tw: f32, th: f32, src: c.SDL_FRect, dst: c.SDL_FRect, o: SpriteOp
     var bottom = (src.y + src.h) / th;
     if (o.flip_x) std.mem.swap(f32, &left, &right);
     if (o.flip_y) std.mem.swap(f32, &top, &bottom);
+    const col = [4]u8{ o.col.r, o.col.g, o.col.b, o.col.a };
+    if (o.angle == 0) {
+        return .{
+            .{ .x = dst.x, .y = dst.y, .u = left, .v = top, .col = col },
+            .{ .x = dst.x + dst.w, .y = dst.y, .u = right, .v = top, .col = col },
+            .{ .x = dst.x + dst.w, .y = dst.y + dst.h, .u = right, .v = bottom, .col = col },
+            .{ .x = dst.x, .y = dst.y + dst.h, .u = left, .v = bottom, .col = col },
+        };
+    }
     const rad = std.math.degreesToRadians(o.angle);
     const cs = @cos(rad);
     const sn = @sin(rad);
-    const col = [4]u8{ o.col.r, o.col.g, o.col.b, o.col.a };
     var out: [4]Vertex = undefined;
     const corners = [4][4]f32{ .{ 0, 0, left, top }, .{ dst.w, 0, right, top }, .{ dst.w, dst.h, right, bottom }, .{ 0, dst.h, left, bottom } };
     for (corners, &out) |q, *v| {
         const px = q[0] - o.pivot[0];
         const py = q[1] - o.pivot[1];
         v.* = .{
-            .x = dst.x + o.pivot[0] + (if (o.angle != 0) px * cs - py * sn else px),
-            .y = dst.y + o.pivot[1] + (if (o.angle != 0) px * sn + py * cs else py),
+            .x = dst.x + o.pivot[0] + px * cs - py * sn,
+            .y = dst.y + o.pivot[1] + px * sn + py * cs,
             .u = q[2],
             .v = q[3],
             .col = col,
@@ -310,6 +346,8 @@ pub const Gfx = struct {
     /// Null remembers a file that would not open.
     file_fonts: std.AutoHashMapUnmanaged(u64, ?*c.TTF_Font) = .empty,
     text_cache: std.AutoHashMapUnmanaged(TextKey, TextEntry) = .empty,
+    size_cache: std.AutoHashMapUnmanaged(TextKey, Size) = .empty,
+    text_atlas: TextAtlas = .{},
     shot: ?*Shot = null,
     frame: u64 = 0,
     w: f32 = 1280,
@@ -471,8 +509,11 @@ pub const Gfx = struct {
 
     pub fn deinit(g: *Gfx) void {
         var it = g.text_cache.valueIterator();
-        while (it.next()) |e| g.destroyTexture(e.tex);
+        while (it.next()) |e| if (!e.in_atlas) g.destroyTexture(e.tex);
         g.text_cache.deinit(g.gpa);
+        g.size_cache.deinit(g.gpa);
+        if (g.text_atlas.tex) |t| g.destroyTexture(t);
+        if (g.text_atlas.pixels.len > 0) g.gpa.free(g.text_atlas.pixels);
         g.closeFileFonts();
         g.file_fonts.deinit(g.gpa);
         _ = g.shotResult(true);
@@ -515,11 +556,29 @@ pub const Gfx = struct {
         g.h = @floatFromInt(@max(h, 1));
         g.batch.reset();
         g.state = .{};
+        if (g.text_atlas.needs_reset) g.resetTextAtlas();
         if (g.text_cache.count() > 2048) g.evict();
+        if (g.size_cache.count() > 4096) g.size_cache.clearRetainingCapacity();
     }
 
     pub fn pixelDensity(g: *const Gfx) f32 {
         return c.SDL_GetWindowPixelDensity(g.win);
+    }
+
+    fn resetTextAtlas(g: *Gfx) void {
+        g.text_atlas.needs_reset = false;
+        g.text_atlas.pen_x = 1;
+        g.text_atlas.pen_y = 1;
+        g.text_atlas.shelf_h = 0;
+        g.text_atlas.dirty_y0 = atlas_h;
+        g.text_atlas.dirty_y1 = 0;
+        var drop: std.ArrayList(TextKey) = .empty;
+        defer drop.deinit(g.gpa);
+        var it = g.text_cache.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.in_atlas) drop.append(g.gpa, e.key_ptr.*) catch break;
+        }
+        for (drop.items) |k| _ = g.text_cache.remove(k);
     }
 
     fn evict(g: *Gfx) void {
@@ -527,7 +586,7 @@ pub const Gfx = struct {
         var drop: std.ArrayList(TextKey) = .empty;
         defer drop.deinit(g.gpa);
         while (it.next()) |e| {
-            if (e.value_ptr.frame + 120 < g.frame) drop.append(g.gpa, e.key_ptr.*) catch return;
+            if (!e.value_ptr.in_atlas and e.value_ptr.frame + 120 < g.frame) drop.append(g.gpa, e.key_ptr.*) catch return;
         }
         for (drop.items) |k| {
             g.destroyTexture(g.text_cache.get(k).?.tex);
@@ -544,7 +603,7 @@ pub const Gfx = struct {
         var state = g.state;
         state.add = o.add;
         state.nearest = o.nearest;
-        g.batch.push(g.gpa, t, state, &v, &.{ 0, 1, 2, 0, 2, 3 });
+        g.batch.pushQuad(g.gpa, t, state, &v);
     }
 
     pub fn createTexture(g: *Gfx, w: c_int, h: c_int) ?*Texture {
@@ -802,6 +861,7 @@ pub const Gfx = struct {
         pass.swapchain = c.rb_swapchain(w, h);
         if (pass.swapchain.width == 0 or pass.swapchain.height == 0) return false;
         if (ready) {
+            g.flushTextAtlas();
             const verts = std.mem.sliceAsBytes(g.batch.verts.items);
             const idx = std.mem.sliceAsBytes(g.batch.idx.items);
             growBuffer(&g.vbuf, &g.vbuf_size, verts.len, false);
@@ -818,19 +878,33 @@ pub const Gfx = struct {
             bind.index_buffer = g.ibuf;
             const whole: c.SDL_Rect = .{ .x = 0, .y = 0, .w = w, .h = h };
             var add: ?bool = null;
+            var last_view: u32 = 0;
+            var last_sampler: u32 = 0;
+            var last_box: ?c.SDL_Rect = null;
             for (g.batch.cmds.items) |d| {
                 if (add != d.state.add) {
                     add = d.state.add;
                     c.sg_apply_pipeline(g.pipelines[@intFromBool(d.state.add)]);
                     c.sg_apply_uniforms(0, &uniforms);
+                    last_view = 0;
                 }
                 const tex = d.tex orelse g.white;
-                bind.views[0] = if (tex.view.id != 0) tex.view else g.white.view;
-                bind.samplers[0] = g.samplers[@intFromBool(d.state.nearest)];
-                c.sg_apply_bindings(&bind);
+                const view = if (tex.view.id != 0) tex.view else g.white.view;
+                const sampler = g.samplers[@intFromBool(d.state.nearest)];
+                if (view.id != last_view or sampler.id != last_sampler) {
+                    last_view = view.id;
+                    last_sampler = sampler.id;
+                    bind.views[0] = view;
+                    bind.samplers[0] = sampler;
+                    c.sg_apply_bindings(&bind);
+                }
                 var box = whole;
                 if (d.state.clip) |r| _ = c.SDL_GetRectIntersection(&whole, &r, &box);
-                c.sg_apply_scissor_rect(box.x, box.y, box.w, box.h, true);
+                const same_box = if (last_box) |lb| lb.x == box.x and lb.y == box.y and lb.w == box.w and lb.h == box.h else false;
+                if (!same_box) {
+                    last_box = box;
+                    c.sg_apply_scissor_rect(box.x, box.y, box.w, box.h, true);
+                }
                 c.sg_draw(@intCast(d.first), @intCast(d.count), 1);
             }
         }
@@ -845,8 +919,7 @@ pub const Gfx = struct {
     }
 
     fn quad(g: *Gfx, v: [4]Vertex) void {
-        const idx = [6]u32{ 0, 1, 2, 0, 2, 3 };
-        g.push(&v, &idx);
+        g.batch.pushQuad(g.gpa, null, g.state, &v);
     }
 
     pub fn vgrad(g: *Gfx, x: f32, y: f32, w: f32, h: f32, top: Color, bottom: Color) void {
@@ -1168,7 +1241,7 @@ pub const Gfx = struct {
     }
 
     pub fn textPop(g: *Gfx, s: []const u8, cx: f32, y: f32, size: u16, col: Color, max_w: f32) void {
-        const e = g.textEntry(s, size, opaque_white) orelse return;
+        const e = g.textEntry(s, size) orelse return;
         const px: f32 = @floatFromInt(size);
         const k = px / @as(f32, @floatFromInt(font_sizes[fontIndex(size)]));
         const scale = @min(k, max_w / e.w);
@@ -1177,9 +1250,9 @@ pub const Gfx = struct {
         const h = e.h * scale;
         const top = y + (e.h * k - h) / 2;
         for ([_][2]f32{ .{ -o, 0 }, .{ o, 0 }, .{ 0, -o }, .{ 0, o } }) |d| {
-            g.sprite(e.tex, null, .{ .x = cx - w / 2 + d[0], .y = top + d[1], .w = w, .h = h }, .{ .col = rgb(0x040814) });
+            g.drawEntry(e, null, .{ .x = cx - w / 2 + d[0], .y = top + d[1], .w = w, .h = h }, rgb(0x040814));
         }
-        g.sprite(e.tex, null, .{ .x = cx - w / 2, .y = top, .w = w, .h = h }, .{ .col = col });
+        g.drawEntry(e, null, .{ .x = cx - w / 2, .y = top, .w = w, .h = h }, col);
     }
 
     pub fn clip(g: *Gfx, x: f32, y: f32, w: f32, h: f32) void {
@@ -1232,6 +1305,145 @@ pub const Gfx = struct {
     pub const Size = struct { w: f32, h: f32 };
     const opaque_white: Color = .{ .r = 255, .g = 255, .b = 255 };
 
+    fn measureRuns(g: *Gfx, main: *c.TTF_Font, size: u16, s: []const u8) ?Size {
+        const picker: GlyphFont = .{ .main = main, .cjk = g.cjk_fonts[fontIndex(size)] };
+        if (runEnd(s, 0, picker) == s.len and picker.of(decodeAt(s, 0).cp) == main) {
+            var w: c_int = 0;
+            var h: c_int = 0;
+            if (!c.TTF_GetStringSize(main, s.ptr, s.len, &w, &h)) return null;
+            return .{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
+        }
+        var total: c_int = 0;
+        var at: usize = 0;
+        while (at < s.len) {
+            const end = runEnd(s, at, picker);
+            var w: c_int = 0;
+            if (!c.TTF_GetStringSize(picker.of(decodeAt(s, at).cp), s[at..].ptr, end - at, &w, null)) return null;
+            total += w;
+            at = end;
+        }
+        return .{ .w = @floatFromInt(total), .h = @floatFromInt(c.TTF_GetFontHeight(main)) };
+    }
+
+    fn textKey(g: *const Gfx, s: []const u8, size: u16) TextKey {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(s);
+        if (g.text_font) |f| {
+            hasher.update(&.{0});
+            hasher.update(f);
+        }
+        return .{ .hash = hasher.final(), .size = size };
+    }
+
+    fn ensureAtlas(g: *Gfx) ?*Texture {
+        if (g.text_atlas.tex) |t| return t;
+        if (g.max_texture < atlas_w) return null;
+        const pixels = g.gpa.alloc(u8, atlas_w * atlas_h * 4) catch return null;
+        const t = g.createTexture(@intCast(atlas_w), @intCast(atlas_h)) orelse {
+            g.gpa.free(pixels);
+            return null;
+        };
+        var d = std.mem.zeroes(c.sg_image_desc);
+        d.width = @intCast(atlas_w);
+        d.height = @intCast(atlas_h);
+        d.pixel_format = c.SG_PIXELFORMAT_RGBA8;
+        d.usage.copy_dst = true;
+        const image = c.sg_make_image(&d);
+        d.usage.copy_dst = false;
+        d.usage.write_transient = true;
+        d.usage.copy_src = true;
+        const staging = c.sg_make_image(&d);
+        var v = std.mem.zeroes(c.sg_view_desc);
+        v.texture.image = image;
+        const view = c.sg_make_view(&v);
+        if (c.sg_query_view_state(view) != c.SG_RESOURCESTATE_VALID or c.sg_query_image_state(staging) != c.SG_RESOURCESTATE_VALID) {
+            c.sg_destroy_view(view);
+            c.sg_destroy_image(image);
+            c.sg_destroy_image(staging);
+            g.destroyTexture(t);
+            g.gpa.free(pixels);
+            return null;
+        }
+        t.image = image;
+        t.view = view;
+        t.staging = staging;
+        g.text_atlas.tex = t;
+        g.text_atlas.pixels = pixels;
+        return t;
+    }
+
+    fn flushTextAtlas(g: *Gfx) void {
+        const a = &g.text_atlas;
+        if (a.dirty_y0 >= a.dirty_y1) return;
+        const t = a.tex orelse return;
+        const y0 = a.dirty_y0;
+        const h = a.dirty_y1 - y0;
+        const row_bytes: usize = atlas_w * 4;
+        const slice_bytes = row_bytes * h;
+        var write = std.mem.zeroes(c.sg_write_image_desc);
+        write.src.data = .{ .ptr = a.pixels.ptr + y0 * row_bytes, .size = slice_bytes };
+        write.src.bytes_per_row = @intCast(row_bytes);
+        write.src.bytes_per_slice = @intCast(slice_bytes);
+        write.dst.image = t.staging;
+        write.size = .{ .width = @intCast(atlas_w), .height = @intCast(h), .num_slices = 1 };
+        c.sg_write_image_transient(&write);
+        var copy = std.mem.zeroes(c.sg_copy_image_to_image_desc);
+        copy.src.image = t.staging;
+        copy.dst.image = t.image;
+        copy.dst.y = @intCast(y0);
+        copy.size = write.size;
+        c.sg_copy_image_to_image(&copy);
+        a.dirty_y0 = atlas_h;
+        a.dirty_y1 = 0;
+    }
+
+    fn packIntoAtlas(g: *Gfx, px: [*]const u8, w_in: c_int, h_in: c_int, pitch: usize) ?struct { tex: *Texture, x: f32, y: f32 } {
+        if (w_in <= 0 or h_in <= 0) return null;
+        const w: u32 = @intCast(w_in);
+        const h: u32 = @intCast(h_in);
+        if (w + 2 > atlas_w or h + 2 > atlas_h / 2) return null;
+        const tex = g.ensureAtlas() orelse return null;
+        const a = &g.text_atlas;
+        if (a.pen_x + w + 1 > atlas_w) {
+            a.pen_x = 1;
+            a.pen_y += a.shelf_h + 1;
+            a.shelf_h = 0;
+        }
+        if (a.pen_y + h + 1 > atlas_h) {
+            // Resetting mid-frame would overwrite pixels earlier draw calls still sample.
+            if (a.used_frame == g.frame) {
+                a.needs_reset = true;
+                return null;
+            }
+            g.resetTextAtlas();
+        }
+        const ax = a.pen_x;
+        const ay = a.pen_y;
+        const row_bytes: usize = atlas_w * 4;
+        const pad_w: usize = (w + 2) * 4;
+        // Transparent white padding prevents bilinear dark fringes at glyph borders.
+        const pad_px = [4]u8{ 255, 255, 255, 0 };
+        const clearRow = struct {
+            fn f(dst: []u8) void {
+                var i: usize = 0;
+                while (i < dst.len) : (i += 4) dst[i..][0..4].* = pad_px;
+            }
+        }.f;
+        clearRow(a.pixels[(ay - 1) * row_bytes + (ax - 1) * 4 ..][0..pad_w]);
+        clearRow(a.pixels[(ay + h) * row_bytes + (ax - 1) * 4 ..][0..pad_w]);
+        for (0..h) |row| {
+            const dst_off = (ay + row) * row_bytes + ax * 4;
+            a.pixels[dst_off - 4 ..][0..4].* = pad_px;
+            @memcpy(a.pixels[dst_off..][0 .. w * 4], px[row * pitch ..][0 .. w * 4]);
+            a.pixels[dst_off + w * 4 ..][0..4].* = pad_px;
+        }
+        a.pen_x += w + 1;
+        a.shelf_h = @max(a.shelf_h, h);
+        a.dirty_y0 = @min(a.dirty_y0, ay - 1);
+        a.dirty_y1 = @max(a.dirty_y1, ay + h + 1);
+        return .{ .tex = tex, .x = @floatFromInt(ax), .y = @floatFromInt(ay) };
+    }
+
     /// SDL_ttf sets a fallback glyph below the main baseline, so each CJK run is rendered alone and placed by hand.
     fn renderRuns(g: *Gfx, main: *c.TTF_Font, size: u16, s: []const u8, col: c.SDL_Color) ?*c.SDL_Surface {
         const picker: GlyphFont = .{ .main = main, .cjk = g.cjk_fonts[fontIndex(size)] };
@@ -1248,6 +1460,7 @@ pub const Gfx = struct {
             at = end;
         }
         const canvas = c.SDL_CreateSurface(total, c.TTF_GetFontHeight(main), c.SDL_PIXELFORMAT_RGBA32) orelse return null;
+        _ = c.SDL_FillSurfaceRect(canvas, null, c.SDL_MapSurfaceRGBA(canvas, 255, 255, 255, 0));
         var x: c_int = 0;
         at = 0;
         while (at < s.len) {
@@ -1265,70 +1478,81 @@ pub const Gfx = struct {
         return canvas;
     }
 
-    /// Rendered opaque and faded per draw, so a fading text is not a new texture every frame.
-    fn textEntry(g: *Gfx, s: []const u8, size: u16, col_in: Color) ?*TextEntry {
+    /// Rendered opaque white and tinted per draw, so all colors share one cached glyph and pack into one atlas.
+    fn textEntry(g: *Gfx, s: []const u8, size: u16) ?*TextEntry {
         if (s.len == 0) return null;
-        const col = col_in.alpha(255);
-        var hasher = std.hash.Wyhash.init(@as(u64, col.r) << 24 | @as(u64, col.g) << 16 | @as(u64, col.b) << 8 | col.a);
-        hasher.update(s);
-        if (g.text_font) |f| hasher.update(f);
-        const key: TextKey = .{ .hash = hasher.final(), .size = size };
-        const gop = g.text_cache.getOrPut(g.gpa, key) catch return null;
-        if (gop.found_existing) {
-            gop.value_ptr.frame = g.frame;
-            return gop.value_ptr;
+        const key = g.textKey(s, size);
+        if (g.text_cache.getPtr(key)) |e| {
+            e.frame = g.frame;
+            return e;
         }
-        const font = g.fontFor(size) orelse {
-            _ = g.text_cache.remove(key);
+        const font = g.fontFor(size) orelse return null;
+        const blended = g.renderRuns(font, size, s, .{ .r = 255, .g = 255, .b = 255, .a = 255 }) orelse return null;
+        defer c.SDL_DestroySurface(blended);
+        // For white text (R=G=B), little-endian ARGB8888 bytes [B,G,R,A] match RGBA32 directly.
+        const direct_rgba = blended.*.format == c.SDL_PIXELFORMAT_RGBA32 or
+            (@import("builtin").cpu.arch.endian() == .little and blended.*.format == c.SDL_PIXELFORMAT_ARGB8888);
+        const converted = if (direct_rgba) null else c.SDL_ConvertSurface(blended, c.SDL_PIXELFORMAT_RGBA32);
+        defer c.SDL_DestroySurface(converted);
+        const surf = if (direct_rgba) blended else (converted orelse return null);
+        const px: [*]const u8 = @ptrCast(surf.*.pixels);
+        const sw = surf.*.w;
+        const sh = surf.*.h;
+        const pitch: usize = @intCast(surf.*.pitch);
+        if (g.packIntoAtlas(px, sw, sh, pitch)) |packed_loc| {
+            const entry: TextEntry = .{ .tex = packed_loc.tex, .x = packed_loc.x, .y = packed_loc.y, .w = @floatFromInt(sw), .h = @floatFromInt(sh), .frame = g.frame, .in_atlas = true };
+            g.text_cache.put(g.gpa, key, entry) catch return null;
+            return g.text_cache.getPtr(key);
+        }
+        const tex = g.textureFromPixels(px, sw, sh, pitch) orelse return null;
+        const entry: TextEntry = .{ .tex = tex, .x = 0, .y = 0, .w = @floatFromInt(sw), .h = @floatFromInt(sh), .frame = g.frame, .in_atlas = false };
+        g.text_cache.put(g.gpa, key, entry) catch {
+            g.destroyTexture(tex);
             return null;
         };
-        const blended = g.renderRuns(font, size, s, .{ .r = col.r, .g = col.g, .b = col.b, .a = col.a });
-        defer c.SDL_DestroySurface(blended);
-        const surf = if (blended != null) c.SDL_ConvertSurface(blended, c.SDL_PIXELFORMAT_RGBA32) else null;
-        defer c.SDL_DestroySurface(surf);
-        const tex = if (surf != null) g.textureFromPixels(@ptrCast(surf.*.pixels), surf.*.w, surf.*.h, @intCast(surf.*.pitch)) else null;
-        if (tex == null) {
-            _ = g.text_cache.remove(key);
-            return null;
-        }
-        gop.value_ptr.* = .{ .tex = tex.?, .w = @floatFromInt(surf.*.w), .h = @floatFromInt(surf.*.h), .frame = g.frame };
-        return gop.value_ptr;
+        return g.text_cache.getPtr(key);
     }
 
-    fn drawEntry(g: *Gfx, e: *const TextEntry, src: ?c.SDL_FRect, dst: c.SDL_FRect, a: u8) void {
-        g.sprite(e.tex, src, dst, .{ .col = opaque_white.alpha(a) });
+    fn drawEntry(g: *Gfx, e: *const TextEntry, src_rel: ?c.SDL_FRect, dst: c.SDL_FRect, col: Color) void {
+        if (e.in_atlas) g.text_atlas.used_frame = g.frame;
+        const src: c.SDL_FRect = if (src_rel) |r|
+            .{ .x = e.x + r.x, .y = e.y + r.y, .w = r.w, .h = r.h }
+        else
+            .{ .x = e.x, .y = e.y, .w = e.w, .h = e.h };
+        g.sprite(e.tex, src, dst, .{ .col = col });
     }
 
     pub fn text(g: *Gfx, s: []const u8, x: f32, y: f32, size: u16, col: Color) Size {
-        const e = g.textEntry(s, size, col) orelse return .{ .w = 0, .h = 0 };
-        g.drawEntry(e, null, .{ .x = @round(x), .y = @round(y), .w = e.w, .h = e.h }, col.a);
+        const e = g.textEntry(s, size) orelse return .{ .w = 0, .h = 0 };
+        g.drawEntry(e, null, .{ .x = @round(x), .y = @round(y), .w = e.w, .h = e.h }, col);
         return .{ .w = e.w, .h = e.h };
     }
 
     pub fn textCentered(g: *Gfx, s: []const u8, cx: f32, y: f32, size: u16, col: Color) void {
-        const e = g.textEntry(s, size, col) orelse return;
-        g.drawEntry(e, null, .{ .x = @round(cx - e.w / 2), .y = @round(y), .w = e.w, .h = e.h }, col.a);
+        const e = g.textEntry(s, size) orelse return;
+        g.drawEntry(e, null, .{ .x = @round(cx - e.w / 2), .y = @round(y), .w = e.w, .h = e.h }, col);
     }
 
     pub fn rank(g: *Gfx, label: []const u8, cx: f32, cy: f32, height: f32, col: Color) void {
         // Scale a fixed glyph texture so animating the grade never uploads a new font size.
         const count = if (std.mem.startsWith(u8, label, "A")) label.len else 1;
-        const e = g.textEntry(if (count > 1) "A" else label, 144, col) orelse return;
+        const e = g.textEntry(if (count > 1) "A" else label, 144) orelse return;
+        if (e.in_atlas) g.text_atlas.used_frame = g.frame;
         const h = e.h * height / 144;
         const w = e.w * height / 144;
         const step = height * 0.72;
         const dst: c.SDL_FRect = .{ .x = cx - (w + @as(f32, @floatFromInt(count - 1)) * step) / 2, .y = cy - h / 2, .w = w, .h = h };
-        var v = spriteVerts(e.w, e.h, .{ .x = 0, .y = 0, .w = e.w, .h = e.h }, dst, .{ .col = opaque_white.alpha(col.a) });
+        var v = spriteVerts(e.tex.w, e.tex.h, .{ .x = e.x, .y = e.y, .w = e.w, .h = e.h }, dst, .{ .col = col });
         for (&v) |*p| p.x += (cy - p.y) * @tan(std.math.degreesToRadians(@as(f32, 10)));
         for (0..count) |_| {
-            g.batch.push(g.gpa, e.tex, g.state, &v, &.{ 0, 1, 2, 0, 2, 3 });
+            g.batch.pushQuad(g.gpa, e.tex, g.state, &v);
             for (&v) |*p| p.x += step;
         }
     }
 
     pub fn textRight(g: *Gfx, s: []const u8, right: f32, y: f32, size: u16, col: Color) void {
-        const e = g.textEntry(s, size, col) orelse return;
-        g.drawEntry(e, null, .{ .x = @round(right - e.w), .y = @round(y), .w = e.w, .h = e.h }, col.a);
+        const e = g.textEntry(s, size) orelse return;
+        g.drawEntry(e, null, .{ .x = @round(right - e.w), .y = @round(y), .w = e.w, .h = e.h }, col);
     }
 
     pub fn measure(g: *Gfx, s: []const u8, size: u16) f32 {
@@ -1336,14 +1560,23 @@ pub const Gfx = struct {
     }
 
     pub fn measureSize(g: *Gfx, s: []const u8, size: u16) Size {
-        const e = g.textEntry(s, size, white) orelse return .{ .w = 0, .h = 0 };
-        return .{ .w = e.w, .h = e.h };
+        if (s.len == 0) return .{ .w = 0, .h = 0 };
+        const key = g.textKey(s, size);
+        if (g.text_cache.getPtr(key)) |e| {
+            e.frame = g.frame;
+            return .{ .w = e.w, .h = e.h };
+        }
+        if (g.size_cache.get(key)) |sz| return sz;
+        const font = g.fontFor(size) orelse return .{ .w = 0, .h = 0 };
+        const sz = g.measureRuns(font, size, s) orelse return .{ .w = 0, .h = 0 };
+        g.size_cache.put(g.gpa, key, sz) catch {};
+        return sz;
     }
 
     pub fn textClip(g: *Gfx, s: []const u8, x: f32, y: f32, max_w: f32, size: u16, col: Color) void {
-        const e = g.textEntry(s, size, col) orelse return;
+        const e = g.textEntry(s, size) orelse return;
         const w = @min(e.w, max_w);
-        g.drawEntry(e, .{ .x = 0, .y = 0, .w = w, .h = e.h }, .{ .x = @round(x), .y = @round(y), .w = w, .h = e.h }, col.a);
+        g.drawEntry(e, .{ .x = 0, .y = 0, .w = w, .h = e.h }, .{ .x = @round(x), .y = @round(y), .w = w, .h = e.h }, col);
     }
 
     pub fn fmt(g: *Gfx, x: f32, y: f32, size: u16, col: Color, comptime f: []const u8, args: anytype) void {
@@ -1508,9 +1741,14 @@ fn decodeAt(s: []const u8, at: usize) struct { cp: u32, len: usize } {
 }
 
 fn runEnd(s: []const u8, at: usize, picker: anytype) usize {
-    const first = picker.of(decodeAt(s, at).cp);
-    var i = at + decodeAt(s, at).len;
-    while (i < s.len and picker.of(decodeAt(s, i).cp) == first) i += decodeAt(s, i).len;
+    const first_dec = decodeAt(s, at);
+    const first = picker.of(first_dec.cp);
+    var i = at + first_dec.len;
+    while (i < s.len) {
+        const d = decodeAt(s, i);
+        if (picker.of(d.cp) != first) break;
+        i += d.len;
+    }
     return i;
 }
 
@@ -1677,6 +1915,31 @@ test "built-in fonts cover Latin, Hangul, Japanese and Chinese without system fo
         try std.testing.expectEqual(cjk, picker.of(0x30A2)); // ア
         try std.testing.expectEqual(cjk, picker.of(0x8BED)); // 语
         try std.testing.expectEqual(cjk, picker.of(0x8A9E)); // 語
+    }
+}
+
+test "measureRuns matches rendered surface dimensions across ASCII, Hangul, and CJK runs" {
+    if (!c.TTF_Init()) return error.Ttf;
+    defer c.TTF_Quit();
+    var g: Gfx = .{ .gpa = std.testing.allocator, .win = undefined, .max_texture = 8192 };
+    for (Gfx.font_sizes, 0..) |sz, i| {
+        const heavy = sz >= heavy_from_size;
+        g.fonts[i] = openMemFont(if (heavy) font_heavy else font_medium, sz);
+        g.cjk_fonts[i] = openMemFont(if (heavy) font_cjk_heavy else font_cjk_medium, sz);
+    }
+    defer {
+        for (g.fonts) |f| if (f != null) c.TTF_CloseFont(f);
+        for (g.cjk_fonts) |f| if (f != null) c.TTF_CloseFont(f);
+    }
+    for ([_][]const u8{ "FREEDOM DiVE", "한글 테스트", "曲タイトル [ANOTHER]", "オン + Boost 123" }) |s| {
+        for ([_]u16{ 14, 24, 48 }) |sz| {
+            const font = g.fontFor(sz).?;
+            const m = g.measureRuns(font, sz, s).?;
+            const surf = g.renderRuns(font, sz, s, .{ .r = 255, .g = 255, .b = 255, .a = 255 }).?;
+            defer c.SDL_DestroySurface(surf);
+            try std.testing.expectEqual(@as(f32, @floatFromInt(surf.*.w)), m.w);
+            try std.testing.expectEqual(@as(f32, @floatFromInt(surf.*.h)), m.h);
+        }
     }
 }
 

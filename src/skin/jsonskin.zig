@@ -11,34 +11,45 @@ const J = std.json.Value;
 
 /// beatoraja's JSON reader accepts trailing commas and comments; std.json does not.
 pub fn sanitize(a: std.mem.Allocator, src: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
+    var out = try std.ArrayList(u8).initCapacity(a, src.len);
     var i: usize = 0;
-    var in_str = false;
-    while (i < src.len) : (i += 1) {
-        const ch = src[i];
-        if (in_str) {
-            try out.append(a, ch);
-            if (ch == '\\' and i + 1 < src.len) {
-                i += 1;
-                try out.append(a, src[i]);
-            } else if (ch == '"') in_str = false;
-            continue;
+    while (i < src.len) {
+        const start = i;
+        while (i < src.len) : (i += 1) {
+            const ch = src[i];
+            if (ch == '"' or ch == '/' or ch == '}' or ch == ']') break;
         }
+        if (i > start) out.appendSliceAssumeCapacity(src[start..i]);
+        if (i >= src.len) break;
+        const ch = src[i];
         if (ch == '"') {
-            in_str = true;
+            const s_start = i;
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\' and i + 1 < src.len) {
+                    i += 1;
+                } else if (src[i] == '"') {
+                    i += 1;
+                    break;
+                }
+            }
+            out.appendSliceAssumeCapacity(src[s_start..i]);
         } else if (ch == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            i += 2;
             while (i < src.len and src[i] != '\n') i += 1;
-            continue;
+            if (i < src.len) i += 1;
         } else if (ch == '/' and i + 1 < src.len and src[i + 1] == '*') {
             const end = std.mem.indexOfPos(u8, src, i + 2, "*/") orelse return error.BadJson;
-            i = end + 1;
-            continue;
-        } else if (ch == '}' or ch == ']') {
-            var n = out.items.len;
-            while (n > 0 and std.ascii.isWhitespace(out.items[n - 1])) n -= 1;
-            if (n > 0 and out.items[n - 1] == ',') out.items.len = n - 1;
+            i = end + 2;
+        } else {
+            if (ch == '}' or ch == ']') {
+                var n = out.items.len;
+                while (n > 0 and std.ascii.isWhitespace(out.items[n - 1])) n -= 1;
+                if (n > 0 and out.items[n - 1] == ',') out.items.len = n - 1;
+            }
+            out.appendAssumeCapacity(ch);
+            i += 1;
         }
-        try out.append(a, ch);
     }
     return out.toOwnedSlice(a);
 }
@@ -247,6 +258,7 @@ const Loader = struct {
     note_id: []const u8 = "notes",
     includes: u32 = 0,
     include_room: usize = lr2.max_skin_bytes,
+    walk_cache: lr2.WalkCache = .{},
 
     /// std.json parses any nesting without recursion, so this bounds its own.
     fn testOp(l: *Loader, v: J, depth: u32) bool {
@@ -268,11 +280,27 @@ const Loader = struct {
 
     const ExpandError = ParseFileError || error{BadInclude};
 
-    fn expand(l: *Loader, v: J, depth: u32) ExpandError!J {
-        if (depth > 32) return v;
+    fn expand(l: *Loader, v_in: J, depth: u32) ExpandError!J {
+        if (depth > 32) return v_in;
+        var v = v_in;
         switch (v) {
-            .array => |list| {
+            .array => |*list| {
+                var needs_splice = false;
+                for (list.items) |item| {
+                    if (item == .object) {
+                        const o = item.object;
+                        if ((o.get("if") != null and (o.get("value") != null or o.get("values") != null)) or o.get("include") != null) {
+                            needs_splice = true;
+                            break;
+                        }
+                    }
+                }
+                if (!needs_splice) {
+                    for (list.items) |*item| item.* = try l.expand(item.*, depth + 1);
+                    return v;
+                }
                 var out = std.json.Array.init(l.a);
+                try out.ensureTotalCapacity(list.items.len);
                 for (list.items) |item| {
                     if (item == .object) {
                         const o = item.object;
@@ -294,12 +322,11 @@ const Loader = struct {
                 }
                 return .{ .array = out };
             },
-            .object => |o| {
+            .object => |*o| {
                 if (o.get("include")) |inc| return l.loadInclude(str(inc), depth);
-                var out: std.json.ObjectMap = .empty;
                 var it = o.iterator();
-                while (it.next()) |e| try out.put(l.a, e.key_ptr.*, try l.expand(e.value_ptr.*, depth + 1));
-                return .{ .object = out };
+                while (it.next()) |e| e.value_ptr.* = try l.expand(e.value_ptr.*, depth + 1);
+                return v;
             },
             else => return v,
         }
@@ -309,7 +336,7 @@ const Loader = struct {
         if (std.mem.indexOf(u8, rel, "..") != null or std.fs.path.isAbsolute(rel)) return error.BadInclude;
         l.includes += 1;
         if (l.includes > lr2.max_includes) return error.BadInclude;
-        const p = lr2.walk(l.a, l.io, l.dir, rel) orelse return error.BadInclude;
+        const p = l.walk_cache.walk(l.a, l.io, l.dir, rel) orelse return error.BadInclude;
         return l.expand(try parseFile(l.a, l.io, p, &l.include_room), depth + 1);
     }
 
@@ -350,7 +377,10 @@ const Loader = struct {
             out.mouse_rect = .{ @floatFromInt(int(o.get("x"), 0)), @floatFromInt(int(o.get("y"), 0)), @floatFromInt(int(o.get("w"), 0)), @floatFromInt(int(o.get("h"), 0)) };
         };
         var ops: std.ArrayList(i32) = .empty;
-        for (arr(d.get("op"))) |x| try ops.append(l.a, int(x, 0));
+        for (arr(d.get("op"))) |x| {
+            const op = int(x, 0);
+            if (op != 0) try ops.append(l.a, op);
+        }
         out.ops = ops.items;
         var keys: std.ArrayList(m.Key) = .empty;
         var prev: m.Key = .{};
@@ -396,7 +426,7 @@ const Loader = struct {
         const abs_inside = if (std.mem.startsWith(u8, rel, dir)) std.mem.trimStart(u8, rel[dir.len..], "/") else rel;
         const inside = try resolveWild(l.a, l.io, l.dir, l.head_files, abs_inside);
         const safe = !fs.climbs(inside) and !std.fs.path.isAbsolute(inside);
-        return if (safe) lr2.walk(l.a, l.io, l.dir, inside) else null;
+        return if (safe) l.walk_cache.walk(l.a, l.io, l.dir, inside) else null;
     }
 
     fn build(l: *Loader, root: J) !void {

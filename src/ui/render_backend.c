@@ -23,6 +23,10 @@ static void rb_sg_setup(sg_environment env) {
         // Every cached text and skin image is one image and one view.
         .image_pool_size = 1 << 14,
         .view_pool_size = 1 << 14,
+#if !defined(_WIN32)
+        // Room for a 12 MB streaming BGA frame, vertices, and a text atlas flush in one frame.
+        .vulkan.transient_staging_buffer_size = 24 * 1024 * 1024,
+#endif
         .logger.func = rb_log,
         .environment = env,
     });

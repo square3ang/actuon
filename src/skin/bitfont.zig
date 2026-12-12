@@ -38,18 +38,18 @@ pub const BitmapFont = struct {
     }
 };
 
-fn pagePath(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) ?[]const u8 {
+fn pagePath(cache: *lr2csv.WalkCache, a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) ?[]const u8 {
     const norm = a.dupe(u8, name) catch return null;
     std.mem.replaceScalar(u8, norm, '\\', '/');
     if (fs.climbs(norm) or std.fs.path.isAbsolute(norm)) return null;
-    return lr2csv.walk(a, io, dir, norm);
+    return cache.walk(a, io, dir, norm);
 }
 
-fn setPage(a: std.mem.Allocator, io: std.Io, pages: *std.ArrayList(?[]const u8), dir: []const u8, id: i64, name: []const u8) !void {
+fn setPage(cache: *lr2csv.WalkCache, a: std.mem.Allocator, io: std.Io, pages: *std.ArrayList(?[]const u8), dir: []const u8, id: i64, name: []const u8) !void {
     if (id < 0 or id >= max_pages) return;
     const i: usize = @intCast(id);
     while (pages.items.len <= i) try pages.append(a, null);
-    pages.items[i] = pagePath(a, io, dir, name);
+    pages.items[i] = pagePath(cache, a, io, dir, name);
 }
 
 /// LR2 numbers a glyph by its Shift-JIS code with the gaps closed.
@@ -81,6 +81,8 @@ fn fieldInt(fields: []const []const u8, i: usize) i64 {
 fn parseLr2(a: std.mem.Allocator, io: std.Io, text: []const u8, dir: []const u8) !?*BitmapFont {
     const font = try a.create(BitmapFont);
     font.* = .{ .lr2 = true };
+    var cache: lr2csv.WalkCache = .{};
+    try font.glyphs.ensureTotalCapacity(a, @intCast(@min(text.len / 32, 65536)));
     var pages: std.ArrayList(?[]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
@@ -96,7 +98,7 @@ fn parseLr2(a: std.mem.Allocator, io: std.Io, text: []const u8, dir: []const u8)
         } else if (std.mem.eql(u8, f[0], "#M")) {
             font.margin = @floatFromInt(fieldInt(f, 1));
         } else if (std.mem.eql(u8, f[0], "#T") and f.len > 2) {
-            try setPage(a, io, &pages, dir, fieldInt(f, 1), f[2]);
+            try setPage(&cache, a, io, &pages, dir, fieldInt(f, 1), f[2]);
         } else if (std.mem.eql(u8, f[0], "#R") and f.len > 6) {
             const page = fieldInt(f, 2);
             if (page < 0 or page >= pages.items.len or pages.items[@intCast(page)] == null) continue;
@@ -115,59 +117,108 @@ fn parseLr2(a: std.mem.Allocator, io: std.Io, text: []const u8, dir: []const u8)
     return font;
 }
 
-fn bmValue(line: []const u8, key: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < line.len) {
-        while (i < line.len and line[i] == ' ') i += 1;
-        const name_start = i;
-        while (i < line.len and line[i] != ' ' and line[i] != '=') i += 1;
-        const name = line[name_start..i];
-        if (i >= line.len or line[i] != '=') continue;
-        i += 1;
-        const value_start = i;
-        const quoted = i < line.len and line[i] == '"';
-        if (quoted) i += 1;
-        while (i < line.len and line[i] != (if (quoted) @as(u8, '"') else ' ')) i += 1;
-        if (std.mem.eql(u8, name, key)) return if (quoted) line[value_start + 1 .. i] else line[value_start..i];
-        if (quoted and i < line.len) i += 1;
-    }
-    return null;
-}
+const BmKv = struct { key: []const u8, val: []const u8 };
 
-fn bmInt(line: []const u8, key: []const u8) i64 {
-    return std.fmt.parseInt(i64, bmValue(line, key) orelse return 0, 10) catch 0;
+const BmIter = struct {
+    line: []const u8,
+    i: usize = 0,
+
+    fn next(it: *BmIter) ?BmKv {
+        while (it.i < it.line.len) {
+            while (it.i < it.line.len and it.line[it.i] == ' ') it.i += 1;
+            const name_start = it.i;
+            while (it.i < it.line.len and it.line[it.i] != ' ' and it.line[it.i] != '=') it.i += 1;
+            const name = it.line[name_start..it.i];
+            if (it.i >= it.line.len or it.line[it.i] != '=') continue;
+            it.i += 1;
+            const value_start = it.i;
+            const quoted = it.i < it.line.len and it.line[it.i] == '"';
+            if (quoted) it.i += 1;
+            while (it.i < it.line.len and it.line[it.i] != (if (quoted) @as(u8, '"') else ' ')) it.i += 1;
+            const val = if (quoted) it.line[value_start + 1 .. it.i] else it.line[value_start..it.i];
+            if (quoted and it.i < it.line.len) it.i += 1;
+            return .{ .key = name, .val = val };
+        }
+        return null;
+    }
+};
+
+fn parseIntFast(s: []const u8) i64 {
+    return std.fmt.parseInt(i64, s, 10) catch 0;
 }
 
 fn parseBm(a: std.mem.Allocator, io: std.Io, text: []const u8, dir: []const u8) !?*BitmapFont {
     const font = try a.create(BitmapFont);
     font.* = .{};
+    var cache: lr2csv.WalkCache = .{};
+    try font.glyphs.ensureTotalCapacity(a, @intCast(@min(text.len / 96, 65536)));
     var pages: std.ArrayList(?[]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, " \r\t");
-        if (std.mem.startsWith(u8, line, "info ")) {
-            font.size = @floatFromInt(@abs(bmInt(line, "size")));
-        } else if (std.mem.startsWith(u8, line, "page ")) {
-            try setPage(a, io, &pages, dir, bmInt(line, "id"), bmValue(line, "file") orelse continue);
-        } else if (std.mem.startsWith(u8, line, "char ")) {
-            const page = bmInt(line, "page");
-            const id = bmInt(line, "id");
+        if (std.mem.startsWith(u8, line, "char ")) {
+            var page: i64 = 0;
+            var id: i64 = 0;
+            var x: i64 = 0;
+            var y: i64 = 0;
+            var w: i64 = 0;
+            var h: i64 = 0;
+            var xoff: i64 = 0;
+            var yoff: i64 = 0;
+            var xadv: i64 = 0;
+            var it: BmIter = .{ .line = line[5..] };
+            while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key, "id")) id = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "x")) x = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "y")) y = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "width")) w = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "height")) h = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "xoffset")) xoff = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "yoffset")) yoff = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "xadvance")) xadv = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "page")) page = parseIntFast(kv.val);
+            }
             if (page < 0 or page >= pages.items.len or pages.items[@intCast(page)] == null or id < 0 or id > 0x10ffff) continue;
             try font.glyphs.put(a, @intCast(id), .{
                 .page = @intCast(page),
-                .x = @floatFromInt(bmInt(line, "x")),
-                .y = @floatFromInt(bmInt(line, "y")),
-                .w = @floatFromInt(bmInt(line, "width")),
-                .h = @floatFromInt(bmInt(line, "height")),
-                .x_offset = @floatFromInt(bmInt(line, "xoffset")),
-                .y_offset = @floatFromInt(bmInt(line, "yoffset")),
-                .advance = @floatFromInt(bmInt(line, "xadvance")),
+                .x = @floatFromInt(x),
+                .y = @floatFromInt(y),
+                .w = @floatFromInt(w),
+                .h = @floatFromInt(h),
+                .x_offset = @floatFromInt(xoff),
+                .y_offset = @floatFromInt(yoff),
+                .advance = @floatFromInt(xadv),
             });
         } else if (std.mem.startsWith(u8, line, "kerning ")) {
-            const first = bmInt(line, "first");
-            const second = bmInt(line, "second");
+            var first: i64 = 0;
+            var second: i64 = 0;
+            var amount: i64 = 0;
+            var it: BmIter = .{ .line = line[8..] };
+            while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key, "first")) first = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "second")) second = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "amount")) amount = parseIntFast(kv.val);
+            }
             if (first < 0 or first > 0x10ffff or second < 0 or second > 0x10ffff) continue;
-            try font.kerning.put(a, (@as(u64, @intCast(first)) << 32) | @as(u64, @intCast(second)), @floatFromInt(bmInt(line, "amount")));
+            try font.kerning.put(a, (@as(u64, @intCast(first)) << 32) | @as(u64, @intCast(second)), @floatFromInt(amount));
+        } else if (std.mem.startsWith(u8, line, "info ")) {
+            var it: BmIter = .{ .line = line[5..] };
+            while (it.next()) |kv| if (std.mem.eql(u8, kv.key, "size")) {
+                font.size = @floatFromInt(@abs(parseIntFast(kv.val)));
+                break;
+            };
+        } else if (std.mem.startsWith(u8, line, "page ")) {
+            var id: i64 = 0;
+            var file: ?[]const u8 = null;
+            var it: BmIter = .{ .line = line[5..] };
+            while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key, "id")) id = parseIntFast(kv.val) else if (std.mem.eql(u8, kv.key, "file")) file = kv.val;
+            }
+            try setPage(&cache, a, io, &pages, dir, id, file orelse continue);
+        } else if (std.mem.startsWith(u8, line, "chars ")) {
+            var it: BmIter = .{ .line = line[6..] };
+            while (it.next()) |kv| if (std.mem.eql(u8, kv.key, "count")) {
+                const cnt = parseIntFast(kv.val);
+                if (cnt > 0) try font.glyphs.ensureTotalCapacity(a, @intCast(@min(cnt, 65536)));
+                break;
+            };
+        } else if (std.mem.startsWith(u8, line, "kernings ")) {
+            var it: BmIter = .{ .line = line[9..] };
+            while (it.next()) |kv| if (std.mem.eql(u8, kv.key, "count")) {
+                const cnt = parseIntFast(kv.val);
+                if (cnt > 0) try font.kerning.ensureTotalCapacity(a, @intCast(@min(cnt, 65536)));
+                break;
+            };
         }
     }
     if (font.size <= 0 or font.glyphs.count() == 0) return null;
@@ -180,6 +231,7 @@ fn parseBmBinary(a: std.mem.Allocator, io: std.Io, bytes: []const u8, dir: []con
     if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "BMF\x03")) return null;
     const font = try a.create(BitmapFont);
     font.* = .{};
+    var cache: lr2csv.WalkCache = .{};
     var pages: std.ArrayList(?[]const u8) = .empty;
     var chars: []const u8 = "";
     var at: usize = 4;
@@ -198,7 +250,7 @@ fn parseBmBinary(a: std.mem.Allocator, io: std.Io, bytes: []const u8, dir: []con
                 var names = std.mem.splitScalar(u8, block, 0);
                 var id: i64 = 0;
                 while (names.next()) |name| : (id += 1) {
-                    if (name.len > 0) try setPage(a, io, &pages, dir, id, name);
+                    if (name.len > 0) try setPage(&cache, a, io, &pages, dir, id, name);
                 }
             },
             // Pages may come later, so glyphs are read after the loop.

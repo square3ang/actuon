@@ -156,6 +156,9 @@ pub const State = struct {
     graph_most: u16 = 1,
     graph_judged: [graph_bins][6]u16 = @splat(@splat(0)),
     hits_seen: u32 = 0,
+    bpm_changes: [128]struct { time_us: i64, bpm: f64 } = undefined,
+    bpm_change_len: usize = 0,
+    bpm_change_overflow: bool = false,
     /// Owned by the result screen.
     ir_board: ?*ir.Board = null,
 
@@ -202,6 +205,24 @@ pub const State = struct {
         st.hidden = cfg.hiddenShown();
         st.notes = ch.notes;
         st.timelines = ch.timelines;
+        st.bpm_change_len = 0;
+        st.bpm_change_overflow = false;
+        if (ch.timelines.len > 0) {
+            var prev_bpm = ch.timelines[0].bpm;
+            st.bpm_changes[0] = .{ .time_us = ch.timelines[0].time_us, .bpm = prev_bpm };
+            st.bpm_change_len = 1;
+            for (ch.timelines[1..]) |tl| {
+                if (tl.bpm == prev_bpm) continue;
+                prev_bpm = tl.bpm;
+                if (st.bpm_change_len < st.bpm_changes.len) {
+                    st.bpm_changes[st.bpm_change_len] = .{ .time_us = tl.time_us, .bpm = prev_bpm };
+                    st.bpm_change_len += 1;
+                } else {
+                    st.bpm_change_overflow = true;
+                    break;
+                }
+            }
+        }
         st.graph_end_us = if (ch.last_note_us > 0) ch.last_note_us else ch.last_time_us;
         st.note_counts = @splat(0);
         st.graph_totals = @splat(0);
@@ -297,7 +318,6 @@ pub const State = struct {
     pub fn opt(st: *State, id: i32) bool {
         const sn = &st.snap;
         const sc = &sn.score;
-        const rate = st.scoreRate();
         if (st.versusPlayer(id, m.versus_present)) |_| return true;
         if (id >= m.versus_present and id < m.versus_present + room.max_players) return false;
         if (st.select) |se| switch (id) {
@@ -367,12 +387,12 @@ pub const State = struct {
             162 => st.mode == .beat14,
             163 => st.mode == .beat10,
             164 => st.mode == .popn9,
-            200...207 => rankIndex(rate) == id - 200,
+            200...207 => rankIndex(st.scoreRate()) == id - 200,
             230...239 => @as(i32, @intFromFloat(sn.gauge / 10)) == id - 230,
             240 => sn.gauge >= 100,
             1240 => sn.gauge >= sn.gauge_border,
             241...246 => sn.last_judge == id - 241,
-            340...347 => rankIndex(rate) == id - 340,
+            340...347 => rankIndex(st.scoreRate()) == id - 340,
             1242 => sn.last_fast_us > 0 and sn.last_judge > 0,
             1243 => sn.last_fast_us < 0 and sn.last_judge > 0,
             2241 => sc.count(.pg) > 0,
@@ -429,14 +449,12 @@ pub const State = struct {
         const sn = &st.snap;
         const sc = &sn.score;
         const n: i64 = st.total_notes;
-        const rate10k: i64 = @intFromFloat(st.scoreRate() * 10000);
         const judged = struct {
             fn f(s: *const core.sim.Score, j: usize) i64 {
                 return s.counts[j][0] + s.counts[j][1];
             }
         }.f;
         if (st.select) |se| {
-            const secs = @divTrunc(st.length_us, 1_000_000);
             if (id >= m.button_index) if (optionButton(&se.cfg, id - m.button_index)) |v| return v;
             switch (id) {
                 m.button_index + 11 => return se.mode_index,
@@ -444,14 +462,12 @@ pub const State = struct {
                 71 => return se.ex,
                 76 => return if (se.miss >= 0) se.miss else null,
                 77 => return se.played,
-                1163 => return @divTrunc(secs, 60),
-                1164 => return @mod(secs, 60),
+                1163 => return @divTrunc(@divTrunc(st.length_us, 1_000_000), 60),
+                1164 => return @mod(@divTrunc(st.length_us, 1_000_000), 60),
                 75, 78, 79, 110, 111, 112, 113, 114 => return null,
                 else => {},
             }
         }
-        const left: i64 = @divTrunc(@max(st.length_us - sn.time_us, 0), 1_000_000);
-        const elapsed: i64 = @divTrunc(@max(sn.time_us, 0), 1_000_000);
         return switch (id) {
             71, 101, 171 => sc.exScore(),
             72 => n * 2,
@@ -495,17 +511,17 @@ pub const State = struct {
             160 => @intFromFloat(st.bpm),
             96 => st.playlevel,
             100 => if (n > 0) @divTrunc(@as(i64, sc.exScore()) * 200000 + n, n * 2) else 0,
-            102, 155 => @divTrunc(rate10k, 100),
-            103, 156 => @mod(rate10k, 100),
+            102, 155 => @divTrunc(@as(i64, @intFromFloat(st.scoreRate() * 10000)), 100),
+            103, 156 => @mod(@as(i64, @intFromFloat(st.scoreRate() * 10000)), 100),
             107 => @intFromFloat(sn.gauge),
             407 => @intFromFloat(@mod(sn.gauge * 10, 10)),
             150, 170 => st.best_ex,
             108, 128, 172 => @as(i64, sc.exScore()) - st.best_ex,
             152 => @as(i64, sc.exScore()) - @as(i64, @intFromFloat(@as(f32, @floatFromInt(st.best_ex)) * st.judgedShare())),
-            161 => @divTrunc(elapsed, 60),
-            162 => @mod(elapsed, 60),
-            163 => @divTrunc(left, 60),
-            164 => @mod(left, 60),
+            161 => @divTrunc(@divTrunc(@max(sn.time_us, 0), 1_000_000), 60),
+            162 => @mod(@divTrunc(@max(sn.time_us, 0), 1_000_000), 60),
+            163 => @divTrunc(@divTrunc(@max(st.length_us - sn.time_us, 0), 1_000_000), 60),
+            164 => @mod(@divTrunc(@max(st.length_us - sn.time_us, 0), 1_000_000), 60),
             312 => st.green_ms,
             313 => st.green_ms * 3 / 5,
             14 => @intFromFloat(st.cover * 1000),
@@ -597,6 +613,50 @@ pub const State = struct {
     }
 };
 
+const LaneCache = struct {
+    judge_y: f32 = 0,
+    lane_h: f32 = 0,
+    hidden_y: f32 = std.math.inf(f32),
+    note_f: i32 = 0,
+    mine_f: i32 = 0,
+    ln_start_f: i32 = 0,
+    ln_end_f: i32 = 0,
+    ln_body_f: i32 = 0,
+    ln_active_f: i32 = 0,
+};
+
+fn drawSkinLn(r: *const m.Renderer, notes: *const m.NoteSet, chart: *const core.types.Chart, snap: *const Snapshot, sc: play.Scroll, note: core.types.Note, lc: LaneCache, k: m.Key, yy: f32) void {
+    if (note.pair < 0) return;
+    const pair: usize = @intCast(note.pair);
+    // As beatoraja, the head waits on the line until the end passes, held or not.
+    if (chart.notes[pair].time_us < sc.t) return;
+    const active = snap.holding[note.lane] == note.pair;
+    const end = chart.notes[pair];
+    const end_y = lc.judge_y - sc.share(end.time_us, end.y) * lc.lane_h;
+    const body_bot = @min(if (notes.ln_osu) yy - k.h / 2 else yy - k.h, lc.hidden_y);
+    var b = k;
+    b.y = if (notes.ln_osu) end_y - k.h / 2 else end_y;
+    b.h = body_bot - b.y;
+    if (b.h > 0) {
+        const use_active = active and notes.ln_active[note.lane].tex >= 0;
+        const body = if (use_active) &notes.ln_active[note.lane] else &notes.ln_body[note.lane];
+        const body_f = if (use_active) lc.ln_active_f else lc.ln_body_f;
+        const cut: ?[4]f32 = if (notes.ln_body_span > 0) .{ 0, 0, 1, @min(b.h / notes.ln_body_span, 1) } else null;
+        r.blit(body, body_f, b, 1, 0, cut);
+    }
+    if (yy <= lc.hidden_y) r.blit(&notes.ln_start[note.lane], lc.ln_start_f, k, 1, 0, null);
+    // Only an LN judged on release ends in a note of its own.
+    if ((note.ln_type != .ln or notes.ln_osu) and end_y <= lc.hidden_y) {
+        var e = k;
+        e.y = end_y - e.h;
+        if (notes.ln_end_flip) {
+            e.y += e.h;
+            e.h = -e.h;
+        }
+        r.blit(&notes.ln_end[note.lane], lc.ln_end_f, e, 1, 0, null);
+    }
+}
+
 fn drawNotes(r: *const m.Renderer, s: *Session, view: *play.View, snap: *const Snapshot, cfg: *const config.Config) void {
     const chart = &s.chart;
     const notes = &r.s.notes;
@@ -606,22 +666,62 @@ fn drawNotes(r: *const m.Renderer, s: *Session, view: *play.View, snap: *const S
     const aids = s.params.assist.picked;
     const sc = play.scrollAt(view, s.gpa, chart, cfg, aids, t);
     drawAssistLines(r, chart, sc, cfg, aids);
-    view.first_note = play.skipPastNotes(chart, view.first_note, t);
+    view.prepareChart(chart);
+    view.first_note = view.advanceFirstNote(chart, t);
+    const open_lane = cfg.openLane();
+    var lanes: [core.types.max_lanes]LaneCache = @splat(.{});
+    var max_vis_share: f32 = 0;
+    for (notes.lane, 0..) |maybe_rect, lane| {
+        const rect = maybe_rect orelse continue;
+        const judge_y = rect[1] - r.ctx.lift_px;
+        const lane_h = rect[1] * open_lane;
+        if (lane_h > 0) max_vis_share = @max(max_vis_share, (judge_y + rect[3]) / lane_h);
+        lanes[lane] = .{
+            .judge_y = judge_y,
+            .lane_h = lane_h,
+            .hidden_y = if (r.ctx.hidden_px > 0) judge_y - r.ctx.hidden_px else std.math.inf(f32),
+            .note_f = r.frameOf(&notes.note[lane]),
+            .mine_f = r.frameOf(&notes.mine[lane]),
+            .ln_start_f = r.frameOf(&notes.ln_start[lane]),
+            .ln_end_f = r.frameOf(&notes.ln_end[lane]),
+            .ln_body_f = r.frameOf(&notes.ln_body[lane]),
+            .ln_active_f = r.frameOf(&notes.ln_active[lane]),
+        };
+    }
     const base: m.Key = .{};
+    const monotonic = sc.per_us != null or (!view.has_neg_scroll and sc.per_y >= 0);
+    if (!view.long_ln_overflow) {
+        for (view.long_lns[0..view.long_ln_count]) |i| {
+            if (i >= view.first_note) break;
+            const note = chart.notes[i];
+            if (chart.notes[@intCast(note.pair)].time_us < t) continue;
+            if (sc.hidden(note.time_us)) continue;
+            const lane_rect = notes.lane[note.lane] orelse continue;
+            const lc = lanes[note.lane];
+            const yy = @min(lc.judge_y - sc.share(note.time_us, note.y) * lc.lane_h, lc.judge_y);
+            var k = base;
+            k.x = lane_rect[0];
+            k.w = lane_rect[2];
+            k.h = lane_rect[3];
+            k.y = yy - k.h;
+            drawSkinLn(r, notes, chart, snap, sc, note, lc, k, yy);
+        }
+    }
     var note_rows: play.RowSkip = .{};
     var mine_rows: play.RowSkip = .{};
     for (chart.notes[view.first_note..], view.first_note..) |note, i| {
         const lane_rect = notes.lane[note.lane] orelse continue;
-        const judge_y = lane_rect[1] - r.ctx.lift_px;
-        const lane_h = lane_rect[1] * cfg.openLane();
-        // A skin without a hidden cover still hides.
-        const hidden_y = if (r.ctx.hidden_px > 0) judge_y - r.ctx.hidden_px else std.math.inf(f32);
         // As beatoraja, nothing falls past the judge line; an LN's head waits on it until the end passes.
         if (note.time_us < t and note.kind != .ln_start) continue;
-        const yy = @min(judge_y - sc.share(note.time_us, note.y) * lane_h, judge_y);
-        if (yy < -lane_rect[3] and note.kind != .ln_start) {
-            if (note.time_us > t + 60_000_000) break;
-            continue;
+        const lc = lanes[note.lane];
+        const share = sc.share(note.time_us, note.y);
+        const yy = @min(lc.judge_y - share * lc.lane_h, lc.judge_y);
+        if (yy < -lane_rect[3]) {
+            if (monotonic and share > max_vis_share and (note.kind != .ln_start or snap.holding[note.lane] != note.pair)) break;
+            if (note.kind != .ln_start) {
+                if (note.time_us > t + 60_000_000) break;
+                continue;
+            }
         }
         if (sc.hidden(note.time_us)) continue;
         var k = base;
@@ -630,43 +730,15 @@ fn drawNotes(r: *const m.Renderer, s: *Session, view: *play.View, snap: *const S
         k.h = lane_rect[3];
         k.y = yy - k.h;
         switch (note.kind) {
-            .normal => if (yy <= hidden_y) {
+            .normal => if (yy <= lc.hidden_y) {
                 // MARK NOTE leaves a hit note's ghost until it reaches the line.
                 if (view.render_state[i] == 0) {
                     if (note_rows.seen(note.lane, k.y * r.sy)) continue;
-                    r.blit(&notes.note[note.lane], r.frameOf(&notes.note[note.lane]), k, 1, 0, null);
+                    r.blit(&notes.note[note.lane], lc.note_f, k, 1, 0, null);
                 } else if (aids.mark_note) r.g.rect(k.x * r.sx, k.y * r.sy, k.w * r.sx, k.h * r.sy, gfx.white.alpha(70));
             },
-            .mine => if (view.render_state[i] == 0 and yy <= hidden_y and !mine_rows.seen(note.lane, k.y * r.sy)) r.blit(&notes.mine[note.lane], r.frameOf(&notes.mine[note.lane]), k, 1, 0, null),
-            .ln_start => {
-                if (note.pair < 0) continue;
-                const pair: usize = @intCast(note.pair);
-                // As beatoraja, the head waits on the line until the end passes, held or not.
-                if (chart.notes[pair].time_us < t) continue;
-                const active = snap.holding[note.lane] == note.pair;
-                const end = chart.notes[pair];
-                const end_y = judge_y - sc.share(end.time_us, end.y) * lane_h;
-                const body_bot = @min(if (notes.ln_osu) yy - k.h / 2 else yy - k.h, hidden_y);
-                var b = k;
-                b.y = if (notes.ln_osu) end_y - k.h / 2 else end_y;
-                b.h = body_bot - b.y;
-                if (b.h > 0) {
-                    const body = if (active and notes.ln_active[note.lane].tex >= 0) &notes.ln_active[note.lane] else &notes.ln_body[note.lane];
-                    const cut: ?[4]f32 = if (notes.ln_body_span > 0) .{ 0, 0, 1, @min(b.h / notes.ln_body_span, 1) } else null;
-                    r.blit(body, r.frameOf(body), b, 1, 0, cut);
-                }
-                if (yy <= hidden_y) r.blit(&notes.ln_start[note.lane], r.frameOf(&notes.ln_start[note.lane]), k, 1, 0, null);
-                // Only an LN judged on release ends in a note of its own.
-                if ((note.ln_type != .ln or notes.ln_osu) and end_y <= hidden_y) {
-                    var e = k;
-                    e.y = end_y - e.h;
-                    if (notes.ln_end_flip) {
-                        e.y += e.h;
-                        e.h = -e.h;
-                    }
-                    r.blit(&notes.ln_end[note.lane], r.frameOf(&notes.ln_end[note.lane]), e, 1, 0, null);
-                }
-            },
+            .mine => if (view.render_state[i] == 0 and yy <= lc.hidden_y and !mine_rows.seen(note.lane, k.y * r.sy)) r.blit(&notes.mine[note.lane], lc.mine_f, k, 1, 0, null),
+            .ln_start => drawSkinLn(r, notes, chart, snap, sc, note, lc, k, yy),
             .ln_end => {},
         }
     }
@@ -692,8 +764,9 @@ fn drawAssistLines(r: *const m.Renderer, chart: *const core.types.Chart, sc: pla
         g.rect(left * r.sx, y0 * r.sy, (right - left) * r.sx, (judge_y - area[0] * lane_h - y0) * r.sy, gfx.cyan.alpha(40));
     }
     if (!aids.bpm_guide) return;
-    for (chart.timelines, 0..) |tl, i| {
-        if (!play.bpmChanges(chart, i) or tl.time_us < sc.t or sc.hidden(tl.time_us)) continue;
+    const start = play.firstTimelineAt(chart.timelines, sc.t);
+    for (chart.timelines[start..], start..) |tl, i| {
+        if (!play.bpmChanges(chart, i) or sc.hidden(tl.time_us)) continue;
         const yy = judge_y - sc.share(tl.time_us, tl.y) * lane_h;
         if (yy < 0) break;
         g.rect(left * r.sx, yy * r.sy, (right - left) * r.sx, 2, gfx.amber);
@@ -754,15 +827,27 @@ fn drawBpmGraph(g: *gfx.Gfx, st: *const State, d: c.SDL_FRect) void {
     }.f;
     var bpm = st.timelines[0].bpm;
     var from: f32 = d.x;
-    for (st.timelines) |tl| {
-        if (tl.bpm == bpm) continue;
-        const x = d.x + d.w * std.math.clamp(@as(f32, @floatFromInt(tl.time_us)) / @as(f32, @floatFromInt(st.graph_end_us)), 0, 1);
-        const y0 = yOf(d, bpm, st.min_bpm, span);
-        const y1 = yOf(d, tl.bpm, st.min_bpm, span);
-        g.rect(from, y0, x - from, 2, col);
-        g.rect(x, @min(y0, y1), 2, @abs(y1 - y0), col);
-        from = x;
-        bpm = tl.bpm;
+    if (!st.bpm_change_overflow and st.bpm_change_len > 0) {
+        for (st.bpm_changes[1..st.bpm_change_len]) |ch| {
+            const x = d.x + d.w * std.math.clamp(@as(f32, @floatFromInt(ch.time_us)) / @as(f32, @floatFromInt(st.graph_end_us)), 0, 1);
+            const y0 = yOf(d, bpm, st.min_bpm, span);
+            const y1 = yOf(d, ch.bpm, st.min_bpm, span);
+            g.rect(from, y0, x - from, 2, col);
+            g.rect(x, @min(y0, y1), 2, @abs(y1 - y0), col);
+            from = x;
+            bpm = ch.bpm;
+        }
+    } else {
+        for (st.timelines) |tl| {
+            if (tl.bpm == bpm) continue;
+            const x = d.x + d.w * std.math.clamp(@as(f32, @floatFromInt(tl.time_us)) / @as(f32, @floatFromInt(st.graph_end_us)), 0, 1);
+            const y0 = yOf(d, bpm, st.min_bpm, span);
+            const y1 = yOf(d, tl.bpm, st.min_bpm, span);
+            g.rect(from, y0, x - from, 2, col);
+            g.rect(x, @min(y0, y1), 2, @abs(y1 - y0), col);
+            from = x;
+            bpm = tl.bpm;
+        }
     }
     g.rect(from, yOf(d, bpm, st.min_bpm, span), d.x + d.w - from, 2, col);
 }

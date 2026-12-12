@@ -46,6 +46,7 @@ const Parser = struct {
     resolution: ?usize = null,
     fills: [resolutions.len]u32 = @splat(0),
     bar: ?*Bars = null,
+    walk_cache: WalkCache = .{},
 };
 
 /// beatoraja's SkinBar.BAR_COUNT.
@@ -76,19 +77,21 @@ const Dst = struct {
 };
 
 fn int(s: []const u8) i32 {
-    var buf: [16]u8 = undefined;
-    var n: usize = 0;
+    var acc: i64 = 0;
+    var neg = false;
+    var digits: usize = 0;
     for (s) |ch| {
         // LR2 reads "781.5" as 781.
         if (ch == '.') break;
-        if ((ch >= '0' and ch <= '9') or (ch == '-' and n == 0)) {
-            if (n < buf.len) {
-                buf[n] = ch;
-                n += 1;
-            }
+        if (ch == '-' and digits == 0 and !neg) {
+            neg = true;
+        } else if (ch >= '0' and ch <= '9') {
+            if (acc < 10_000_001) acc = acc * 10 + (ch - '0');
+            digits += 1;
         }
     }
-    return m.skinValue(std.fmt.parseInt(i64, buf[0..n], 10) catch 0);
+    if (digits == 0) return 0;
+    return m.skinValue(if (neg) -acc else acc);
 }
 
 /// Depth alone lets each file include many: the count stops the fan-out.
@@ -106,7 +109,7 @@ fn vals(str: []const []const u8) [24]i32 {
 }
 
 fn resolve(p: *Parser, raw: []const u8) ?[]const u8 {
-    return resolvePath(p.a, p.io, p.root, p.files.items, raw);
+    return resolvePathCached(&p.walk_cache, p.a, p.io, p.root, p.files.items, raw);
 }
 
 /// Null when the path leaves the skin folder.
@@ -125,37 +128,61 @@ fn skinRel(a: std.mem.Allocator, raw: []const u8) ?[]const u8 {
 
 /// A wildcard no #CUSTOMFILE names takes the first match.
 fn resolvePath(a: std.mem.Allocator, io: std.Io, root: []const u8, files: []const std.json.Value, raw: []const u8) ?[]const u8 {
-    const rel = skinRel(a, raw) orelse return null;
-    return walk(a, io, root, jsonskin.resolveWild(a, io, root, files, rel) catch return null);
+    var cache: WalkCache = .{};
+    return resolvePathCached(&cache, a, io, root, files, raw);
 }
 
-pub fn walk(a: std.mem.Allocator, io: std.Io, root: []const u8, rel: []const u8) ?[]const u8 {
-    var cur: []const u8 = root;
-    var it = std.mem.tokenizeScalar(u8, rel, '/');
-    while (it.next()) |seg| {
-        const entries = fs.list(a, io, cur) catch return null;
-        var found: ?[]const u8 = null;
-        if (std.mem.indexOfScalar(u8, seg, '*')) |star| {
-            const pre = seg[0..star];
-            const suf = seg[star + 1 ..];
-            var best: ?[]const u8 = null;
-            for (entries) |e| {
-                if (e.name.len < pre.len + suf.len) continue;
-                if (!std.ascii.startsWithIgnoreCase(e.name, pre) or !std.ascii.endsWithIgnoreCase(e.name, suf)) continue;
-                if (best == null or std.mem.lessThan(u8, e.name, best.?)) best = e.name;
-            }
-            found = best;
-        } else {
-            for (entries) |e| if (std.ascii.eqlIgnoreCase(e.name, seg)) {
-                found = e.name;
-                break;
+fn resolvePathCached(cache: *WalkCache, a: std.mem.Allocator, io: std.Io, root: []const u8, files: []const std.json.Value, raw: []const u8) ?[]const u8 {
+    const rel = skinRel(a, raw) orelse return null;
+    return cache.walk(a, io, root, jsonskin.resolveWild(a, io, root, files, rel) catch return null);
+}
+
+/// Caches directory listings and real root across one skin load to avoid repeated readdir syscalls.
+pub const WalkCache = struct {
+    dirs: std.StringHashMapUnmanaged([]const fs.Entry) = .empty,
+    real_root: ?[]const u8 = null,
+
+    pub fn walk(c: *WalkCache, a: std.mem.Allocator, io: std.Io, root: []const u8, rel: []const u8) ?[]const u8 {
+        var cur: []const u8 = root;
+        var it = std.mem.tokenizeScalar(u8, rel, '/');
+        while (it.next()) |seg| {
+            const entries = c.dirs.get(cur) orelse blk: {
+                const listed = fs.list(a, io, cur) catch return null;
+                c.dirs.put(a, cur, listed) catch {};
+                break :blk listed;
             };
+            var found: ?[]const u8 = null;
+            if (std.mem.indexOfScalar(u8, seg, '*')) |star| {
+                const pre = seg[0..star];
+                const suf = seg[star + 1 ..];
+                var best: ?[]const u8 = null;
+                for (entries) |e| {
+                    if (e.name.len < pre.len + suf.len) continue;
+                    if (!std.ascii.startsWithIgnoreCase(e.name, pre) or !std.ascii.endsWithIgnoreCase(e.name, suf)) continue;
+                    if (best == null or std.mem.lessThan(u8, e.name, best.?)) best = e.name;
+                }
+                found = best;
+            } else {
+                for (entries) |e| if (std.ascii.eqlIgnoreCase(e.name, seg)) {
+                    found = e.name;
+                    break;
+                };
+            }
+            cur = std.fs.path.join(a, &.{ cur, found orelse return null }) catch return null;
         }
-        cur = std.fs.path.join(a, &.{ cur, found orelse return null }) catch return null;
+        const real_root = c.real_root orelse blk: {
+            const r = fs.realPath(a, io, root) catch return null;
+            c.real_root = r;
+            break :blk r;
+        };
+        const real = fs.realPath(a, io, cur) catch return null;
+        return if (db.isUnder(real, real_root)) cur else null;
     }
-    const real_root = fs.realPath(a, io, root) catch return null;
-    const real = fs.realPath(a, io, cur) catch return null;
-    return if (db.isUnder(real, real_root)) cur else null;
+};
+
+pub fn walk(a: std.mem.Allocator, io: std.Io, root: []const u8, rel: []const u8) ?[]const u8 {
+    var cache: WalkCache = .{};
+    return cache.walk(a, io, root, rel);
 }
 
 fn laneOf(mode: core.types.Mode, code: i32) ?u8 {
@@ -329,11 +356,13 @@ fn applyDst(p: *Parser, o: *m.Object, dst: *Dst, v: [24]i32) !void {
         o.center = @intCast(std.math.clamp(v[15], 0, 9));
         o.loop = v[16];
         o.timer = v[17];
-        const ops = try p.a.alloc(i32, 3);
-        ops[0] = v[18];
-        ops[1] = v[19];
-        ops[2] = v[20];
-        o.ops = ops;
+        var ops_buf: [3]i32 = undefined;
+        var ops_n: usize = 0;
+        for (v[18..21]) |op| if (op != 0) {
+            ops_buf[ops_n] = op;
+            ops_n += 1;
+        };
+        o.ops = if (ops_n > 0) try p.a.dupe(i32, ops_buf[0..ops_n]) else &.{};
         dst.offset_ids = v[21..24].*;
         if (std.mem.indexOfScalar(i32, &dst.offset_ids, m.offset_lift) != null) o.lifted = true;
     }
@@ -421,31 +450,27 @@ fn line(p: *Parser, raw: []const u8) Error!void {
         return;
     }
     if (p.skip) return;
-    const v = vals(str);
     if (eq(cmd, "CUSTOMOPTION")) {
         if (str.len > 2) try p.skin.enabled.put(p.a, int(str[2]) + pickedItem(p, str), {});
+        return;
     } else if (eq(cmd, "CUSTOMFILE")) {
         if (str.len < 3) return;
         var o: std.json.ObjectMap = .empty;
         try o.put(p.a, "path", .{ .string = skinRel(p.a, str[2]) orelse return });
         try o.put(p.a, "def", .{ .string = p.conf.file.map.get(str[1]) orelse if (str.len > 3) str[3] else "" });
         try p.files.append(p.a, .{ .object = o });
+        return;
     } else if (eq(cmd, "CUSTOMOFFSET")) {
         // 0 fills the DST fields a line leaves empty, so it can never name an offset.
         if (str.len > 2 and int(str[2]) != 0) if (p.conf.offset.map.get(str[1])) |o| try p.offsets.put(p.a, int(str[2]), o);
-    } else if (eq(cmd, "STARTINPUT")) {
-        p.skin.input_ms = v[1];
-    } else if (eq(cmd, "SCENETIME")) {
-        p.skin.scene_ms = v[1];
-    } else if (eq(cmd, "FADEOUT")) {
-        p.skin.fadeout_ms = v[1];
-    } else if (eq(cmd, "LOADEND")) {
-        p.skin.loadend_ms = v[1];
+        return;
     } else if (eq(cmd, "SETOPTION")) {
         if (str.len > 2 and int(str[2]) != 0) try p.skin.enabled.put(p.a, int(str[1]), {});
+        return;
     } else if (eq(cmd, "RESOLUTION")) {
         const i = if (str.len > 1) int(str[1]) else -1;
         if (i >= 0 and i < resolutions.len) p.resolution = @intCast(i);
+        return;
     } else if (eq(cmd, "INCLUDE")) {
         if (str.len < 2 or p.depth > 8) return;
         const path = resolve(p, str[1]) orelse return;
@@ -454,10 +479,23 @@ fn line(p: *Parser, raw: []const u8) Error!void {
         p.depth += 1;
         defer p.depth -= 1;
         try runFile(p, path);
+        return;
     } else if (eq(cmd, "IMAGE")) {
         try p.images.append(p.a, if (str.len > 1) resolve(p, str[1]) else null);
+        return;
     } else if (eq(cmd, "LR2FONT")) {
         try p.fonts.append(p.a, if (str.len > 1) if (resolve(p, str[1])) |path| bitfont.loadCapped(p.a, p.io, path, &p.fonts_loaded) else null else null);
+        return;
+    }
+    const v = vals(str);
+    if (eq(cmd, "STARTINPUT")) {
+        p.skin.input_ms = v[1];
+    } else if (eq(cmd, "SCENETIME")) {
+        p.skin.scene_ms = v[1];
+    } else if (eq(cmd, "FADEOUT")) {
+        p.skin.fadeout_ms = v[1];
+    } else if (eq(cmd, "LOADEND")) {
+        p.skin.loadend_ms = v[1];
     } else if (eq(cmd, "SRC_IMAGE")) {
         p.current = null;
         try begin(p, runtimeImage(v[2]) orelse .{ .kind = .image, .src = srcOf(v) });

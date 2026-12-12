@@ -239,8 +239,8 @@ fn timerStart(ctx: *const Ctx, id: i32) i64 {
 
 fn opOk(s: *const Skin, ctx: *const Ctx, op: i32) bool {
     if (op == 0) return true;
-    const abs = @abs(op);
-    const on = s.enabled.contains(@intCast(abs)) or ctx.st.opt(@intCast(abs));
+    const abs: i32 = @intCast(@abs(op));
+    const on = (s.enabled.count() > 0 and s.enabled.contains(abs)) or ctx.st.opt(abs);
     return if (op > 0) on else !on;
 }
 
@@ -252,20 +252,31 @@ fn lerp(a: f32, b: f32, t: f32) f32 {
 pub fn sample(keys: []const Key, t_in: i64, loop: i32) ?Key {
     if (keys.len == 0) return null;
     const first = keys[0].time;
+    if (t_in < first) return null;
+    if (keys.len == 1) return if (t_in > first and loop < 0) null else keys[0];
     const last = keys[keys.len - 1].time;
     var t = t_in;
-    if (t < first) return null;
     if (t > last) {
         if (loop < 0) return null;
         if (loop >= last) {
-            t = last;
+            return keys[keys.len - 1];
         } else {
             const span = last - loop;
             t = loop + @mod(t - loop, @as(i64, @max(span, 1)));
         }
     }
     var i: usize = 0;
-    while (i + 1 < keys.len and keys[i + 1].time <= t) i += 1;
+    if (keys.len > 8) {
+        var lo: usize = 0;
+        var hi: usize = keys.len - 1;
+        while (lo < hi) {
+            const mid = lo + (hi - lo + 1) / 2;
+            if (keys[mid].time <= t) lo = mid else hi = mid - 1;
+        }
+        i = lo;
+    } else {
+        while (i + 1 < keys.len and keys[i + 1].time <= t) i += 1;
+    }
     const a = keys[i];
     if (i + 1 >= keys.len) return a;
     const b = keys[i + 1];
@@ -400,17 +411,21 @@ pub const Renderer = struct {
         const dy = @max(src.divy, 1);
         const full_w: f32 = if (src.w < 0) size[0] else @floatFromInt(src.w);
         const full_h: f32 = if (src.h < 0) size[1] else @floatFromInt(src.h);
-        const fw = full_w / @as(f32, @floatFromInt(dx));
-        const fh = full_h / @as(f32, @floatFromInt(dy));
-        var sr: c.SDL_FRect = .{
-            .x = @as(f32, @floatFromInt(src.x)) + fw * @as(f32, @floatFromInt(@mod(frame, dx))),
-            .y = @as(f32, @floatFromInt(src.y)) + fh * @as(f32, @floatFromInt(@divTrunc(frame, dx))),
-            .w = fw,
-            .h = fh,
+        var sr: c.SDL_FRect = if (dx == 1 and dy == 1)
+            .{ .x = @floatFromInt(src.x), .y = @floatFromInt(src.y), .w = full_w, .h = full_h }
+        else blk: {
+            const fw = full_w / @as(f32, @floatFromInt(dx));
+            const fh = full_h / @as(f32, @floatFromInt(dy));
+            break :blk .{
+                .x = @as(f32, @floatFromInt(src.x)) + fw * @as(f32, @floatFromInt(@mod(frame, dx))),
+                .y = @as(f32, @floatFromInt(src.y)) + fh * @as(f32, @floatFromInt(@divTrunc(frame, dx))),
+                .w = fw,
+                .h = fh,
+            };
         };
         if (crop) |cr| {
-            sr.x += cr[0] * fw;
-            sr.y += cr[1] * fh;
+            sr.x += cr[0] * sr.w;
+            sr.y += cr[1] * sr.h;
             sr.w *= cr[2];
             sr.h *= cr[3];
         }
@@ -587,6 +602,8 @@ pub const Renderer = struct {
         const types = o.nodes.len / per_type;
         const ty: usize = @intCast(std.math.clamp(r.ctx.st.num(gauge_type) orelse 0, 0, @as(i64, @intCast(types)) - 1));
         const nodes = o.nodes[ty * per_type ..][0..per_type];
+        var node_frames: [6]i32 = undefined;
+        for (0..per_type) |j| node_frames[j] = r.frameOf(&nodes[j]);
         const pw = k.w / @as(f32, @floatFromInt(parts));
         const lit: i32 = @intFromFloat(@ceil(pct * @as(f32, @floatFromInt(parts))));
         var kk = k;
@@ -597,12 +614,12 @@ pub const Renderer = struct {
             const tip = per_type == 6 and idx == lit - 1;
             const node: usize = if (tip) (if (red) 4 else 5) else if (idx < lit) (if (red) 0 else 1) else (if (red) 2 else 3);
             kk.x = k.x + pw * @as(f32, @floatFromInt(idx));
-            r.blit(&nodes[node], r.frameOf(&nodes[node]), kk, o.blend, o.center, null);
+            r.blit(&nodes[node], node_frames[node], kk, o.blend, o.center, null);
         }
     }
 
     pub fn visible(r: *const Renderer, o: *const Object) ?Key {
-        for (o.ops) |op| if (!opOk(r.s, r.ctx, op)) return null;
+        for (o.ops) |op| if (op != 0 and !opOk(r.s, r.ctx, op)) return null;
         if (o.lua_draw != 0 and r.ctx.lua_call_bool != null and !r.ctx.lua_call_bool.?(r.ctx, r.s, o.lua_draw)) return null;
         const st = if (o.lua_timer != 0 and r.ctx.lua_call_num != null) blk: {
             const v = r.ctx.lua_call_num.?(r.ctx, r.s, o.lua_timer);

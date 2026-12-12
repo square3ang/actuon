@@ -145,6 +145,16 @@ pub fn skipPastNotes(chart: *const core.types.Chart, first: usize, t: i64) usize
     return i;
 }
 
+pub fn firstTimelineAt(timelines: []const core.types.Timeline, t: i64) usize {
+    var lo: usize = 0;
+    var hi: usize = timelines.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (timelines[mid].time_us < t) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
 /// Notes of one kind on one lane in the same pixel row overdraw each other, so only the first is drawn:
 /// a slow section of a dense chart would otherwise send more quads than the frame's GPU upload holds.
 pub const RowSkip = struct {
@@ -194,6 +204,60 @@ pub const View = struct {
     timing: [24]i32 = @splat(0),
     timing_n: u32 = 0,
     timing_at: i64 = -1,
+    chart_ready: bool = false,
+    chart_notes_ptr: ?[*]const Note = null,
+    chart_tl_ptr: ?[*]const core.types.Timeline = null,
+    has_neg_scroll: bool = false,
+    long_lns: [64]usize = undefined,
+    long_ln_count: usize = 0,
+    long_ln_overflow: bool = false,
+
+    pub fn prepareChart(v: *View, chart: *const core.types.Chart) void {
+        if (v.chart_ready and v.chart_notes_ptr == chart.notes.ptr and v.chart_tl_ptr == chart.timelines.ptr) return;
+        v.chart_ready = true;
+        v.chart_notes_ptr = chart.notes.ptr;
+        v.chart_tl_ptr = chart.timelines.ptr;
+        v.has_neg_scroll = false;
+        v.long_ln_count = 0;
+        v.long_ln_overflow = false;
+        for (chart.timelines) |tl| {
+            if (tl.scroll < 0 or tl.speed < 0) {
+                v.has_neg_scroll = true;
+                break;
+            }
+        }
+        for (chart.notes, 0..) |n, i| {
+            if (n.kind != .ln_start or n.pair < 0) continue;
+            if (chart.notes[@intCast(n.pair)].time_us - n.time_us > 2_000_000) {
+                if (v.long_ln_count < v.long_lns.len) {
+                    v.long_lns[v.long_ln_count] = i;
+                    v.long_ln_count += 1;
+                } else {
+                    v.long_ln_overflow = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn advanceFirstNote(v: *View, chart: *const core.types.Chart, t: i64) usize {
+        if (v.long_ln_overflow) return skipPastNotes(chart, v.first_note, t);
+        const cutoff = t - 2_000_000;
+        const notes = chart.notes;
+        var i = v.first_note;
+        if (i >= notes.len or notes[i].time_us >= cutoff) return i;
+        if (i + 32 < notes.len and notes[i + 32].time_us < cutoff) {
+            var lo = i + 32;
+            var hi = notes.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (notes[mid].time_us < cutoff) lo = mid + 1 else hi = mid;
+            }
+            return lo;
+        }
+        while (i < notes.len and notes[i].time_us < cutoff) : (i += 1) {}
+        return i;
+    }
 
     pub fn refBpm(v: *View, gpa: std.mem.Allocator, chart: *const core.types.Chart, hs_fix: u8) f64 {
         if (v.ref_hs_fix != hs_fix) {
@@ -338,10 +402,11 @@ fn drawGear(g: *gfx.Gfx, l: *const Lanes, s: *Session, snap: *const session_mod.
 
 fn drawBarLines(g: *gfx.Gfx, l: *const Lanes, chart: *const core.types.Chart, sc: Scroll, bpm_guide: bool) void {
     const u = g.h / 720;
-    for (chart.timelines, 0..) |tl, i| {
+    const start = firstTimelineAt(chart.timelines, sc.t);
+    for (chart.timelines[start..], start..) |tl, i| {
         const guide = bpm_guide and bpmChanges(chart, i);
         if (!tl.bar and !guide) continue;
-        if (tl.time_us < sc.t or sc.hidden(tl.time_us)) continue;
+        if (sc.hidden(tl.time_us)) continue;
         const yy = l.judge_y - sc.share(tl.time_us, tl.y) * l.lane_h;
         if (yy < top_y) break;
         if (guide) {
@@ -351,19 +416,52 @@ fn drawBarLines(g: *gfx.Gfx, l: *const Lanes, chart: *const core.types.Chart, sc
     }
 }
 
+fn drawLn(g: *gfx.Gfx, v: *const View, l: *const Lanes, chart: *const core.types.Chart, snap: *const session_mod.Snapshot, sc: Scroll, note: Note, i: usize, yy: f32, nh: f32, u: f32, col: gfx.Color) void {
+    if (note.pair < 0) return;
+    const pair: usize = @intCast(note.pair);
+    if (v.render_state[pair] != 0) return;
+    const started = v.render_state[i] != 0;
+    const lane = note.lane;
+    const held = snap.holding[lane] == note.pair;
+    if (started and !held and note.ln_type == .ln) return;
+    const end = chart.notes[pair];
+    const end_y = l.judge_y - sc.share(end.time_us, end.y) * l.lane_h;
+    const y0 = if (held) l.judge_y else yy;
+    if (end_y < g.h and y0 > top_y) {
+        g.rect(l.xs[lane] + 5 * u, end_y, l.ws[lane] - 10 * u, y0 - end_y, col.alpha(if (held) 210 else 110));
+    }
+    if (!started and !held) drawNote(g, l.xs[lane], yy - nh, l.ws[lane], nh, col);
+    // Only CN and HCN judge the release, so only they get a note to aim the release at.
+    if (note.ln_type != .ln) drawNote(g, l.xs[lane], end_y - nh, l.ws[lane], nh, col);
+}
+
 fn drawNotes(g: *gfx.Gfx, v: *View, l: *const Lanes, chart: *const core.types.Chart, snap: *const session_mod.Snapshot, sc: Scroll, mark: bool) void {
     const u = g.h / 720;
     const t = sc.t;
-    v.first_note = skipPastNotes(chart, v.first_note, t);
+    v.prepareChart(chart);
+    v.first_note = v.advanceFirstNote(chart, t);
     const nh: f32 = 11 * u;
+    const monotonic = sc.per_us != null or (!v.has_neg_scroll and sc.per_y >= 0);
+    if (!v.long_ln_overflow) {
+        for (v.long_lns[0..v.long_ln_count]) |i| {
+            if (i >= v.first_note) break;
+            const note = chart.notes[i];
+            if (chart.notes[@intCast(note.pair)].time_us < t - 2_000_000) continue;
+            if (sc.hidden(note.time_us)) continue;
+            const yy = l.judge_y - sc.share(note.time_us, note.y) * l.lane_h;
+            drawLn(g, v, l, chart, snap, sc, note, i, yy, nh, u, noteColor(l.mode, note.lane));
+        }
+    }
     var note_rows: RowSkip = .{};
     var mine_rows: RowSkip = .{};
     for (chart.notes[v.first_note..], v.first_note..) |note, i| {
         const yy = l.judge_y - sc.share(note.time_us, note.y) * l.lane_h;
-        if (yy < top_y - nh and note.kind != .ln_start) {
-            // Notes are time ordered and y grows with time except under negative #SCROLL.
-            if (note.time_us > t + 60_000_000) break;
-            continue;
+        if (yy < top_y - nh) {
+            if (monotonic and (note.kind != .ln_start or snap.holding[note.lane] != note.pair)) break;
+            if (note.kind != .ln_start) {
+                if (note.time_us > t + 60_000_000) break;
+                continue;
+            }
         }
         if (sc.hidden(note.time_us)) continue;
         const lane = note.lane;
@@ -376,23 +474,7 @@ fn drawNotes(g: *gfx.Gfx, v: *View, l: *const Lanes, chart: *const core.types.Ch
             .mine => if (v.render_state[i] == 0 and !mine_rows.seen(lane, yy)) {
                 g.rect(l.xs[lane] + 1, yy - nh * 0.7, l.ws[lane] - 1, nh * 0.5, gfx.danger);
             },
-            .ln_start => {
-                if (note.pair < 0) continue;
-                const pair: usize = @intCast(note.pair);
-                if (v.render_state[pair] != 0) continue;
-                const started = v.render_state[i] != 0;
-                const held = snap.holding[lane] == note.pair;
-                if (started and !held and note.ln_type == .ln) continue;
-                const end = chart.notes[pair];
-                const end_y = l.judge_y - sc.share(end.time_us, end.y) * l.lane_h;
-                const y0 = if (held) l.judge_y else yy;
-                if (end_y < g.h and y0 > top_y) {
-                    g.rect(l.xs[lane] + 5 * u, end_y, l.ws[lane] - 10 * u, y0 - end_y, col.alpha(if (held) 210 else 110));
-                }
-                if (!started and !held) drawNote(g, l.xs[lane], yy - nh, l.ws[lane], nh, col);
-                // Only CN and HCN judge the release, so only they get a note to aim the release at.
-                if (note.ln_type != .ln) drawNote(g, l.xs[lane], end_y - nh, l.ws[lane], nh, col);
-            },
+            .ln_start => drawLn(g, v, l, chart, snap, sc, note, i, yy, nh, u, col),
             .ln_end => {},
         }
     }
@@ -794,4 +876,28 @@ test "a long note outlasting the margin is not skipped" {
     const chart: core.types.Chart = .{ .arena = undefined, .notes = @constCast(&notes) };
     try std.testing.expectEqual(@as(usize, 0), skipPastNotes(&chart, 0, 8_000_000));
     try std.testing.expectEqual(@as(usize, 2), skipPastNotes(&chart, 0, 12_000_000));
+}
+
+test "timeline search, long LN tracking, and negative scroll detection" {
+    const tls = [_]core.types.Timeline{
+        .{ .time_us = 0, .y = 0, .section = 0, .bpm = 120, .stop_us = 0, .scroll = 1, .speed = 1, .bar = true },
+        .{ .time_us = 2_000_000, .y = 1, .section = 1, .bpm = 120, .stop_us = 0, .scroll = 1, .speed = 1, .bar = true },
+        .{ .time_us = 5_000_000, .y = 2.5, .section = 2.5, .bpm = 120, .stop_us = 0, .scroll = -1, .speed = 1, .bar = true },
+    };
+    try std.testing.expectEqual(@as(usize, 0), firstTimelineAt(&tls, -1));
+    try std.testing.expectEqual(@as(usize, 1), firstTimelineAt(&tls, 1));
+    try std.testing.expectEqual(@as(usize, 1), firstTimelineAt(&tls, 2_000_000));
+    try std.testing.expectEqual(@as(usize, 3), firstTimelineAt(&tls, 6_000_000));
+
+    var notes: [40]Note = undefined;
+    for (&notes, 0..) |*n, i| n.* = .{ .time_us = @intCast(i * 250_000), .y = @floatFromInt(i), .wav = -1, .lane = 0, .kind = .normal };
+    notes[0] = .{ .time_us = 0, .y = 0, .wav = -1, .lane = 0, .kind = .ln_start, .pair = 39 };
+    notes[39] = .{ .time_us = 9_750_000, .y = 39, .wav = -1, .lane = 0, .kind = .ln_end, .pair = 0 };
+    const chart: core.types.Chart = .{ .arena = undefined, .timelines = @constCast(&tls), .notes = &notes };
+    var v: View = .{ .render_state = &.{} };
+    v.prepareChart(&chart);
+    try std.testing.expect(v.has_neg_scroll);
+    try std.testing.expectEqual(@as(usize, 1), v.long_ln_count);
+    try std.testing.expectEqual(@as(usize, 0), v.long_lns[0]);
+    try std.testing.expectEqual(@as(usize, 36), v.advanceFirstNote(&chart, 11_000_000));
 }
