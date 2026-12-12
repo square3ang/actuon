@@ -65,7 +65,8 @@ pub const Config = struct {
     volume: f32 = 0.8,
     key_volume: f32 = 1,
     bg_volume: f32 = 1,
-    bgm_volume: f32 = 0.5,
+    bgm_volume: f32 = 1,
+    bgm_volume_migrated: bool = false,
     sfx_volume: f32 = 0.8,
     /// Added to input timestamps: positive means "the player hits late, forgive it".
     judge_offset_ms: i32 = 0,
@@ -348,6 +349,7 @@ pub fn load(a: std.mem.Allocator, io: std.Io) Loaded {
         return .{ .file = setAside(a, p, e) };
     };
     cfg.clampCovers();
+    if (!cfg.bgm_volume_migrated) cfg.bgm_volume = (Config{}).bgm_volume;
     clampOptions(&cfg);
     cfg.download_url = migrateDownloadUrl(cfg.download_url);
     dropPlainIr(&cfg);
@@ -377,7 +379,9 @@ pub fn save(gpa: std.mem.Allocator, io: std.Io, file: File, cfg: Config) !void {
     if (file == .stuck) return error.ConfigUnreadable;
     const p = try path(gpa);
     defer gpa.free(p);
-    const text = try std.json.Stringify.valueAlloc(gpa, cfg, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    var saved = cfg;
+    saved.bgm_volume_migrated = true;
+    const text = try std.json.Stringify.valueAlloc(gpa, saved, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
     defer gpa.free(text);
     try fs.writeAtomic(gpa, io, p, text);
 }
@@ -430,6 +434,25 @@ test "each mode keeps its own keys, and old configs carry over" {
     try std.testing.expect(bindings(&cfg, .beat7)[200] == null);
     try std.testing.expectEqual(@as(u8, 0), bindings(&cfg, .beat7)[100].?.lane);
     try std.testing.expect(bindings(&cfg, .beat5)[100] == null);
+}
+
+test "old menu volumes reset to full once, then respect the player's choice" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try fs.mkdirs(io, try fs.dataDir(a));
+    const p = try path(a);
+    defer fs.remove(io, p);
+    inline for (.{ "0", "0.7" }) |old| {
+        try fs.write(io, p, "{\"bgm_volume\":" ++ old ++ ",\"sfx_volume\":0.25}");
+        var loaded = load(a, io);
+        try std.testing.expectEqual(@as(f32, 1), loaded.cfg.bgm_volume);
+        try std.testing.expectEqual(@as(f32, 0.25), loaded.cfg.sfx_volume);
+        loaded.cfg.bgm_volume = 0;
+        try save(a, io, loaded.file, loaded.cfg);
+        try std.testing.expectEqual(@as(f32, 0), load(a, io).cfg.bgm_volume);
+    }
 }
 
 test "a broken config is kept aside instead of being overwritten" {

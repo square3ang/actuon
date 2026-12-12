@@ -303,11 +303,13 @@ pub const App = struct {
         a.decide_bgm_on = true;
     }
 
-    /// Rendered off the main thread so startup doesn't wait on the reverb.
     fn sfxThread(ud: ?*anyopaque) callconv(.c) c_int {
         const a: *App = @ptrCast(@alignCast(ud));
         for (std.enums.values(menu_sound.Sfx), 0..) |which, i| {
-            a.sfx_data[i] = menu_sound.renderSfx(a.gpa, which, a.engine.rate) catch &.{};
+            a.sfx_data[i] = menu_sound.loadSfx(a.gpa, which, a.engine.rate) catch |err| {
+                std.log.warn("menu sound {t}: {t}", .{ which, err });
+                continue;
+            };
         }
         a.sfx_ready.store(true, .release);
         return 0;
@@ -315,18 +317,21 @@ pub const App = struct {
 
     fn bgmThread(ud: ?*anyopaque) callconv(.c) c_int {
         const a: *App = @ptrCast(@alignCast(ud));
-        a.bgm_data = menu_sound.renderBgm(a.gpa, a.engine.rate) catch return 0;
+        a.bgm_data = menu_sound.loadBgm(a.gpa, a.engine.rate) catch |err| {
+            std.log.warn("menu music: {t}", .{err});
+            return 0;
+        };
         a.bgm_ready.store(true, .release);
         return 0;
     }
 
-    /// Only once the engine has stopped and run has joined the threads that render these.
+    /// Only once the engine has stopped and run has joined the decoder threads.
     fn freeMenuSounds(a: *App) void {
         for (a.sfx_data) |d| a.gpa.free(d);
         a.gpa.free(a.bgm_data);
     }
 
-    /// The loop renders when a menu first shows, so a chart launched from the command line never pays for it.
+    /// Decode on first menu use so a chart launched from the command line never pays for it.
     fn tickBgm(a: *App) void {
         a.sounds.tick();
         if (a.scene != .result) if (a.res.music_slot) |s| {

@@ -75,6 +75,11 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("logo", .{ .root_source_file = b.path("assets/brand/logo.png") });
     mod.addAnonymousImport("app_icon", .{ .root_source_file = b.path("assets/brand/icon.png") });
     mod.addAnonymousImport("backdrop", .{ .root_source_file = b.path("assets/backgrounds/rogland_clear_night.jpg") });
+    mod.addAnonymousImport("menu_music", .{ .root_source_file = b.path("assets/audio/select.ogg") });
+    for (std.enums.values(@import("src/audio/menu_sound.zig").Sfx)) |sound| {
+        const file = b.fmt("{s}.flac", .{@tagName(sound)});
+        mod.addAnonymousImport(file, .{ .root_source_file = b.path(b.fmt("assets/audio/{s}", .{file})) });
+    }
     mod.addAnonymousImport("font_medium", .{ .root_source_file = b.path("assets/fonts/SUITE-Medium.ttf") });
     mod.addAnonymousImport("font_heavy", .{ .root_source_file = b.path("assets/fonts/SUITE-ExtraBold.ttf") });
     mod.addAnonymousImport("font_cjk_medium", .{ .root_source_file = b.path("assets/fonts/NotoSansCJK-Medium.ttc") });
