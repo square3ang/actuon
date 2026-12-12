@@ -246,10 +246,92 @@ pub const Session = struct {
         return core.parse(gpa, .of(path), data, .{ .selected_random = selected, .seed = seed, .unlimited = true });
     }
 
+    /// One directory listing shared across load workers so case-mismatched or missing keysounds stay O(1).
+    pub const DirIndex = struct {
+        exact: std.StringHashMapUnmanaged([]const u8) = .empty,
+        ci_name: std.StringHashMapUnmanaged([]const u8) = .empty,
+        ci_stem: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+        pub fn init(a: std.mem.Allocator, io: std.Io, dir: []const u8) !DirIndex {
+            var idx: DirIndex = .{};
+            const entries = try fs.list(a, io, dir);
+            try idx.exact.ensureTotalCapacity(a, @intCast(entries.len));
+            try idx.ci_name.ensureTotalCapacity(a, @intCast(entries.len));
+            for (entries) |e| {
+                if (e.is_dir) continue;
+                try idx.exact.put(a, e.name, e.name);
+                const lower = try std.ascii.allocLowerString(a, e.name);
+                const g = try idx.ci_name.getOrPut(a, lower);
+                if (!g.found_existing) g.value_ptr.* = e.name;
+                if (std.mem.lastIndexOfScalar(u8, lower, '.')) |dot| {
+                    const ext = lower[dot + 1 ..];
+                    const matches_ext = for (audio_exts) |x| {
+                        if (std.mem.eql(u8, ext, x)) break true;
+                    } else false;
+                    if (matches_ext) {
+                        const sg = try idx.ci_stem.getOrPut(a, lower[0..dot]);
+                        if (!sg.found_existing) sg.value_ptr.* = e.name;
+                    }
+                }
+            }
+            return idx;
+        }
+
+        pub fn resolve(idx: *const DirIndex, a: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8) !?[]u8 {
+            if (rel.len == 0 or std.fs.path.isAbsolute(rel) or fs.climbs(rel)) return null;
+            if (std.mem.indexOfAny(u8, rel, "/\\") != null) return fs.resolveAsset(a, io, dir, rel, audio_exts);
+            if (idx.exact.get(rel)) |hit| return try std.fs.path.join(a, &.{ dir, hit });
+            const stem = rel[0 .. std.mem.lastIndexOfScalar(u8, rel, '.') orelse rel.len];
+            var buf: [512]u8 = undefined;
+            for (audio_exts) |x| {
+                const cand = if (stem.len + 1 + x.len <= buf.len)
+                    std.fmt.bufPrint(&buf, "{s}.{s}", .{ stem, x }) catch unreachable
+                else
+                    try std.fmt.allocPrint(a, "{s}.{s}", .{ stem, x });
+                if (idx.exact.get(cand)) |hit| return try std.fs.path.join(a, &.{ dir, hit });
+            }
+            const lower = if (rel.len <= buf.len) blk: {
+                for (rel, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+                break :blk buf[0..rel.len];
+            } else try std.ascii.allocLowerString(a, rel);
+            if (idx.ci_name.get(lower)) |hit| return try std.fs.path.join(a, &.{ dir, hit });
+            if (idx.ci_stem.get(lower[0..stem.len])) |hit| return try std.fs.path.join(a, &.{ dir, hit });
+            return null;
+        }
+    };
+
+    fn referencedWavs(a: std.mem.Allocator, chart: *const Chart) ![]usize {
+        if (chart.wavs.len == 0) return &.{};
+        const used = try a.alloc(bool, chart.wavs.len);
+        @memset(used, false);
+        for (chart.notes) |n| if (n.wav >= 0 and @as(usize, @intCast(n.wav)) < used.len) {
+            used[@intCast(n.wav)] = true;
+        };
+        for (chart.bg) |b| if (b.wav >= 0 and @as(usize, @intCast(b.wav)) < used.len) {
+            used[@intCast(b.wav)] = true;
+        };
+        for (chart.hidden) |h| if (h.wav >= 0 and @as(usize, @intCast(h.wav)) < used.len) {
+            used[@intCast(h.wav)] = true;
+        };
+        var count: usize = 0;
+        for (used) |u| if (u) {
+            count += 1;
+        };
+        const refs = try a.alloc(usize, count);
+        var out_i: usize = 0;
+        for (used, 0..) |u, idx| if (u) {
+            refs[out_i] = idx;
+            out_i += 1;
+        };
+        return refs;
+    }
+
     const LoadJob = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         dir: []const u8,
+        dir_index: *const DirIndex,
+        refs: []const usize,
         chart: *const Chart,
         samples: []decode.Sample,
         rate: u32,
@@ -261,21 +343,24 @@ pub const Session = struct {
 
     fn loadWorker(ud: ?*anyopaque) callconv(.c) c_int {
         const job: *LoadJob = @ptrCast(@alignCast(ud));
-        // Heap, not a fixed buffer: resolving a differently cased name lists the whole folder.
-        var arena = std.heap.ArenaAllocator.init(job.gpa);
-        defer arena.deinit();
+        var path_arena = std.heap.ArenaAllocator.init(job.gpa);
+        defer path_arena.deinit();
+        // Per-worker buffer reused across keysounds so parallel reads stay off the shared allocator.
+        var read_arena = std.heap.ArenaAllocator.init(job.gpa);
+        defer read_arena.deinit();
         while (true) {
-            _ = arena.reset(.retain_capacity);
-            const i = job.next.fetchAdd(1, .monotonic);
-            if (i >= job.chart.wavs.len or job.cancel.load(.monotonic)) return 0;
+            _ = path_arena.reset(.retain_capacity);
+            _ = read_arena.reset(.{ .retain_with_limit = 4 << 20 });
+            const slot = job.next.fetchAdd(1, .monotonic);
+            if (slot >= job.refs.len or job.cancel.load(.monotonic)) return 0;
             defer _ = job.progress.fetchAdd(1, .monotonic);
-            const p = fs.resolveAsset(arena.allocator(), job.io, job.dir, job.chart.wavs[i], audio_exts) catch null;
+            const i = job.refs[slot];
+            const p = job.dir_index.resolve(path_arena.allocator(), job.io, job.dir, job.chart.wavs[i]) catch null;
             if (p) |path| {
-                const bytes = fs.readAlloc(job.gpa, job.io, path, 1 << 29) catch {
+                const bytes = fs.readAlloc(read_arena.allocator(), job.io, path, 1 << 29) catch {
                     _ = job.failed.fetchAdd(1, .monotonic);
                     continue;
                 };
-                defer job.gpa.free(bytes);
                 job.samples[i] = decode.decode(job.gpa, bytes, path, job.rate, job.cancel) catch blk: {
                     _ = job.failed.fetchAdd(1, .monotonic);
                     break :blk .{};
@@ -308,7 +393,10 @@ pub const Session = struct {
             try applyPractice(&chart, p);
             played.start_us = @max(scaled(p.start_us, p.freq) - preroll_us, 0);
         }
-        total.store(chart.wavs.len, .release);
+        var load_arena = std.heap.ArenaAllocator.init(gpa);
+        defer load_arena.deinit();
+        const refs = try referencedWavs(load_arena.allocator(), &chart);
+        total.store(refs.len, .release);
         parsed.chart = chart;
         parsed.ready.store(true, .release);
 
@@ -321,14 +409,19 @@ pub const Session = struct {
         const dir = try gpa.dupe(u8, std.fs.path.dirname(params.path) orelse ".");
         errdefer gpa.free(dir);
 
-        var next: std.atomic.Value(usize) = .init(0);
-        var failed: std.atomic.Value(u32) = .init(0);
-        var job: LoadJob = .{ .gpa = gpa, .io = io, .dir = dir, .chart = &chart, .samples = samples, .rate = decodeRate(engine.rate, params), .next = &next, .progress = progress, .failed = &failed, .cancel = &parsed.cancel };
-        var threads: [31]?*c.SDL_Thread = @splat(null);
-        const extra: usize = @intCast(std.math.clamp(c.SDL_GetNumLogicalCPUCores() - 1, 0, threads.len));
-        for (threads[0..extra]) |*t| t.* = c.SDL_CreateThread(loadWorker, "load", &job);
-        _ = loadWorker(&job);
-        for (threads) |t| if (t != null) c.SDL_WaitThread(t, null);
+        var load_warnings: u32 = 0;
+        if (refs.len > 0 and !parsed.cancel.load(.acquire)) {
+            const dir_index = try DirIndex.init(load_arena.allocator(), io, dir);
+            var next: std.atomic.Value(usize) = .init(0);
+            var failed: std.atomic.Value(u32) = .init(0);
+            var job: LoadJob = .{ .gpa = gpa, .io = io, .dir = dir, .dir_index = &dir_index, .refs = refs, .chart = &chart, .samples = samples, .rate = decodeRate(engine.rate, params), .next = &next, .progress = progress, .failed = &failed, .cancel = &parsed.cancel };
+            var threads: [31]?*c.SDL_Thread = @splat(null);
+            const extra: usize = @intCast(std.math.clamp(c.SDL_GetNumLogicalCPUCores() - 1, 0, threads.len));
+            for (threads[0..@min(extra, refs.len -| 1)]) |*t| t.* = c.SDL_CreateThread(loadWorker, "load", &job);
+            _ = loadWorker(&job);
+            for (threads) |t| if (t != null) c.SDL_WaitThread(t, null);
+            load_warnings = failed.load(.monotonic);
+        }
         if (parsed.cancel.load(.acquire)) return error.Canceled;
 
         chart.last_time_us = playEnd(&chart, samples, engine.rate, params.practice != null);
@@ -359,7 +452,7 @@ pub const Session = struct {
             .bind = config.bindings(cfg, chart.mode),
             .lock = lock,
             .end_us = if (params.practice != null) std.math.maxInt(i64) else chart.last_time_us +| post_us,
-            .load_warnings = failed.load(.monotonic),
+            .load_warnings = load_warnings,
         };
         errdefer s.events.deinit(gpa);
         try s.events.ensureTotalCapacity(gpa, chart.total_notes * 4 + 4096);
@@ -895,4 +988,34 @@ test "a canceled load fails and frees what it made" {
     parsed.cancel.store(true, .release);
     try std.testing.expectError(error.Canceled, Session.create(gpa, std.testing.io, engine, &cfg, .{ .path = "tests/charts/stop.bms" }, &progress, &total, &parsed));
     try std.testing.expectEqual(@as(usize, 0), progress.load(.acquire));
+}
+
+test "DirIndex matches resolveAsset precedence and rejects escapes, and referencedWavs skips unused WAVs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try fs.mkdirs(io, try std.fmt.allocPrint(a, "{s}/sub", .{dir}));
+    try fs.write(io, try std.fmt.allocPrint(a, "{s}/Exact.wav", .{dir}), "");
+    try fs.write(io, try std.fmt.allocPrint(a, "{s}/Alt.ogg", .{dir}), "");
+    try fs.write(io, try std.fmt.allocPrint(a, "{s}/mixed.flac", .{dir}), "");
+    try fs.write(io, try std.fmt.allocPrint(a, "{s}/sub/deep.ogg", .{dir}), "");
+
+    const idx = try Session.DirIndex.init(a, io, dir);
+    try std.testing.expect(std.mem.endsWith(u8, (try idx.resolve(a, io, dir, "Exact.wav")).?, "/Exact.wav"));
+    try std.testing.expect(std.mem.endsWith(u8, (try idx.resolve(a, io, dir, "Alt.wav")).?, "/Alt.ogg"));
+    try std.testing.expect(std.mem.endsWith(u8, (try idx.resolve(a, io, dir, "MIXED.WAV")).?, "/mixed.flac"));
+    try std.testing.expect(std.mem.endsWith(u8, (try idx.resolve(a, io, dir, "sub/deep.wav")).?, "/sub/deep.ogg"));
+    try std.testing.expectEqual(null, try idx.resolve(a, io, dir, "../Exact.wav"));
+    try std.testing.expectEqual(null, try idx.resolve(a, io, dir, "/etc/passwd"));
+    try std.testing.expectEqual(null, try idx.resolve(a, io, dir, ""));
+
+    var chart = try core.bms.parse(gpa, "#BPM 120\n#WAV01 used_note.wav\n#WAV02 unused.wav\n#WAV03 used_bg.wav\n#WAV04 used_hid.wav\n#00111:01\n#00101:03\n#00131:04\n", .{});
+    defer chart.deinit();
+    const refs = try Session.referencedWavs(a, &chart);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 3 }, refs);
 }
