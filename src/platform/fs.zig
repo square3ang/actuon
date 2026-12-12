@@ -244,7 +244,11 @@ pub fn resolveAsset(a: std.mem.Allocator, io: Io, dir: []const u8, rel: []const 
     // The usual case, .wav in the chart and .ogg on disk, needs no listing of a folder that may hold thousands.
     for (exts) |x| {
         if (dot_pos != null and std.mem.eql(u8, base_ext, x)) continue;
-        const direct = std.fmt.bufPrint(&path_buf, "{s}/{s}.{s}", .{ std.mem.trimEnd(u8, search, "/\\"), stem, x }) catch null;
+        const trimmed = std.mem.trimEnd(u8, search, "/\\");
+        const direct = if (trimmed.len == 0)
+            std.fmt.bufPrint(&path_buf, "{s}.{s}", .{ stem, x }) catch null
+        else
+            std.fmt.bufPrint(&path_buf, "{s}/{s}.{s}", .{ trimmed, stem, x }) catch null;
         if (direct) |cand| {
             if (exists(io, cand)) return try a.dupe(u8, cand);
         } else {
@@ -311,6 +315,10 @@ test "an asset path cannot leave the chart folder" {
     const a = arena.allocator();
     // These all exist, so only the escape check can turn them down.
     try std.testing.expect(try resolveAsset(a, io, "tests/charts", "stop.bms", &.{}) != null);
+    // Empty dir + bare name keeps candidate paths relative instead of producing "/stem.ext".
+    const rel_ext = try resolveAsset(a, io, "", "build.wav", &.{"zig"});
+    try std.testing.expectEqualStrings("build.zig", rel_ext.?);
+    try std.testing.expectEqual(null, try resolveAsset(a, io, "", "bin.wav", &.{"sh"}));
     try std.testing.expectEqual(null, try resolveAsset(a, io, "tests/charts", "../charts/stop.bms", &.{}));
     try std.testing.expectEqual(null, try resolveAsset(a, io, "tests/charts", "sub/../../charts/stop.bms", &.{}));
     const absolute = try Dir.cwd().realPathFileAlloc(io, "tests/charts/stop.bms", a);

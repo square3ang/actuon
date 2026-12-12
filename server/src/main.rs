@@ -611,6 +611,23 @@ fn format_of(url: &str) -> Result<u8, ApiError> {
 
 const MAX_CHILD_STDOUT: usize = 64 << 10;
 
+struct ChildGuard {
+    child: Option<std::process::Child>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+    }
+}
+
 /// Runs this binary as a child: a chart that crashes or hangs the parser must not take the server down.
 fn run_child(
     args: &[std::ffi::OsString],
@@ -632,7 +649,8 @@ fn run_child(
         .stdout
         .take()
         .ok_or(ApiError::new(500, "internal error"))?;
-    let writer = if input.len() <= 60_000 {
+    // Cap inline write to PIPE_BUF (4096 B) so a hanging child can never block before the timeout loop.
+    let writer = if input.len() <= 4096 {
         let _ = stdin.write_all(&input);
         drop(stdin);
         None
@@ -641,12 +659,9 @@ fn run_child(
             let _ = stdin.write_all(&input);
         }))
     };
-    let abort = |child: &mut std::process::Child, writer: Option<std::thread::JoinHandle<()>>| {
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
+    let mut guard = ChildGuard {
+        child: Some(child),
+        writer,
     };
     let started = Instant::now();
     let mut out = Vec::with_capacity(256);
@@ -655,7 +670,6 @@ fn run_child(
     loop {
         let rem = VERIFY_TIMEOUT.saturating_sub(started.elapsed());
         if rem.is_zero() {
-            abort(&mut child, writer);
             return Err(ApiError::new(422, "verification timed out"));
         }
         let mut pfd = libc::pollfd {
@@ -670,7 +684,6 @@ fn run_child(
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            abort(&mut child, writer);
             return Err(ApiError::new(500, "internal error"));
         }
         if rc == 0 {
@@ -681,24 +694,23 @@ fn run_child(
             break;
         }
         if out.len() + n > MAX_CHILD_STDOUT {
-            abort(&mut child, writer);
             return Err(ApiError::new(422, rejected));
         }
         out.extend_from_slice(&chunk[..n]);
     }
     let mut backoff = Duration::from_micros(100);
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = guard.child.as_mut().expect("child").try_wait()? {
             break status;
         }
         if started.elapsed() > VERIFY_TIMEOUT {
-            abort(&mut child, writer);
             return Err(ApiError::new(422, "verification timed out"));
         }
         std::thread::sleep(backoff);
         backoff = (backoff * 2).min(Duration::from_millis(5));
     };
-    if let Some(w) = writer {
+    guard.child = None;
+    if let Some(w) = guard.writer.take() {
         let _ = w.join();
     }
     if !status.success() {
@@ -924,14 +936,16 @@ fn ranking(req: &Req, db: &Connection, sha: &str, url: &str) -> ApiResult {
         .and_then(|o| o.parse().ok())
         .unwrap_or(0)
         .max(0);
-    let (verified_total, total, clears) = clears_and_totals(db, sha)?;
+    // Single deferred WAL snapshot so totals, rank, and verified/claim pagination stay consistent.
+    let tx = db.unchecked_transaction()?;
+    let (verified_total, total, clears) = clears_and_totals(&tx, sha)?;
     let rank = match me {
-        Some(uid) => user_rank(db, sha, uid, Some(verified_total))?,
+        Some(uid) => user_rank(&tx, sha, uid, Some(verified_total))?,
         None => 0,
     };
     let mut scores = Vec::with_capacity(limit.min(total.saturating_sub(offset).max(0)) as usize);
     if offset < verified_total {
-        let mut st = db.prepare_cached(&format!(
+        let mut st = tx.prepare_cached(&format!(
             "SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.user FROM score s
              JOIN user u ON u.id=s.user WHERE s.sha256=?1 ORDER BY {SCORE_ORDER} LIMIT ?2 OFFSET ?3"
         ))?;
@@ -952,7 +966,7 @@ fn ranking(req: &Req, db: &Connection, sha: &str, url: &str) -> ApiResult {
     let remaining = limit - scores.len() as i64;
     if remaining > 0 && offset + (scores.len() as i64) < total {
         let claim_offset = (offset - verified_total).max(0);
-        let mut st = db.prepare_cached(&format!(
+        let mut st = tx.prepare_cached(&format!(
             "SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.user FROM claim s
              JOIN user u ON u.id=s.user WHERE s.sha256=?1
              AND NOT EXISTS (SELECT 1 FROM score sc WHERE sc.user=s.user AND sc.sha256=s.sha256)
@@ -972,11 +986,12 @@ fn ranking(req: &Req, db: &Connection, sha: &str, url: &str) -> ApiResult {
             });
         }
     }
-    let (title, artist) = db
+    let (title, artist) = tx
         .prepare_cached("SELECT title,artist FROM chart WHERE sha256=?1")?
         .query_row([sha], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .optional()?
         .unwrap_or_default();
+    tx.commit()?;
     json_ok(&RankingResp {
         scores,
         offset,
