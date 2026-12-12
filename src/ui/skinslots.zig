@@ -10,6 +10,7 @@ const skinconf = @import("skinconf.zig");
 const skin_mod = @import("../skin/skin.zig");
 const Drop = @import("dropdown.zig").Drop;
 const App = app_mod.App;
+const testing = @import("testing.zig");
 const Slot = config.SkinSlot;
 
 pub const slots = std.enums.values(Slot);
@@ -20,7 +21,6 @@ pub const State = struct {
     choices: [slots.len][]const []const u8 = @splat(&.{}),
     /// 0 is Default skin; 1..slots.len are per-screen slots.
     row: usize = 0,
-    first: usize = 0,
     drop: Drop = .{},
     drop_slot: usize = 0,
     io: std.Io = undefined,
@@ -51,8 +51,7 @@ pub fn slotName(slot: Slot) []const u8 {
 pub fn ensureStarted(a: *App) void {
     if (a.skinslots.arena != null) return;
     const row = a.skinslots.row;
-    const first = a.skinslots.first;
-    a.skinslots = .{ .arena = .init(a.gpa), .io = a.io, .row = row, .first = first };
+    a.skinslots = .{ .arena = .init(a.gpa), .io = a.io, .row = row };
     const s = &a.skinslots;
     s.thread = c.SDL_CreateThread(listChoices, "skinslots", s);
     if (s.thread == null) _ = listChoices(s);
@@ -234,7 +233,7 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     _ = g.text(tr("GLOBAL DEFAULT"), px + 20 * u, 62 * u, g.scaled(13), gfx.dim);
     {
         const y = 84 * u;
-        const rh = 40 * u;
+        const rh = 50 * u;
         const on = a.set.inside and s.row == 0;
         const hover = settings.drawRow(a, rx, y, rw, rh, on);
         const ty = y + (rh - 22 * u) / 2;
@@ -262,43 +261,37 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         }
     }
 
-    g.rect(px + 20 * u, 134 * u, pw - 40 * u, u, gfx.rule);
-    _ = g.text(tr("PER-SCREEN OVERRIDES & OPTIONS"), px + 20 * u, 144 * u, g.scaled(13), gfx.dim);
+    g.rect(px + 20 * u, 144 * u, pw - 40 * u, u, gfx.rule);
+    _ = g.text(tr("PER-SCREEN OVERRIDES & OPTIONS"), px + 20 * u, 154 * u, g.scaled(13), gfx.dim);
     if (hasOverrides(&a.cfg)) {
         const reset_label = tr("Reset all overrides");
         const reset_w = g.measure(reset_label, g.scaled(12)) + 16 * u;
         const reset_x = px + pw - 14 * u - reset_w;
-        if (g.ghost(reset_x, 141 * u, reset_w, 24 * u, reset_label, g.scaled(12), gfx.amber, gfx.white)) resetOverrides(a);
+        if (g.ghost(reset_x, 151 * u, reset_w, 24 * u, reset_label, g.scaled(12), gfx.amber, gfx.white)) resetOverrides(a);
     }
 
     var buf: [1024]u8 = undefined;
-    const top = 172 * u;
+    const top = 182 * u;
     const bottom = help_y - 12 * u;
     if (loading(s)) {
         _ = g.text(tr("Loading..."), px + 18 * u, top + 8 * u, g.scaled(16), gfx.dim);
         return;
     }
 
-    const row_h = 38 * u;
-    const fit: usize = @max(@as(usize, @intFromFloat((bottom - top) / row_h)), 1);
-    if (s.row > 0) {
-        const idx = s.row - 1;
-        if (idx < s.first) s.first = idx;
-        if (idx >= s.first + fit) s.first = idx + 1 - fit;
-    }
-    s.first = @min(s.first, slots.len -| fit);
+    const end = if (s.failed != null) bottom - 22 * u else bottom;
+    const row_h = (end - top) / slots.len;
     const options_w = 84 * u;
     const right = rx + rw - 14 * u - options_w - 12 * u;
 
-    for (slots[s.first..@min(s.first + fit, slots.len)], s.first..) |slot, i| {
-        const y = top + @as(f32, @floatFromInt(i - s.first)) * row_h;
-        const rh = row_h - 4 * u;
+    for (slots, 0..) |slot, i| {
+        const y = top + @as(f32, @floatFromInt(i)) * row_h;
+        const rh = row_h - 6 * u;
         const on = a.set.inside and s.row == i + 1;
         const hover = settings.drawRow(a, rx, y, rw, rh, on);
 
         const ox = rx + rw - 8 * u - options_w;
-        const oy = y + 4 * u;
-        const oh = rh - 8 * u;
+        const oh = @min(34 * u, rh - 8 * u);
+        const oy = y + (rh - oh) / 2;
         const hot = on or g.hit(ox, oy, options_w, oh);
         if (hot) g.round(ox, oy, options_w, oh, oh / 2, gfx.accent);
         g.textCentered(tr("Options"), ox + options_w / 2, oy + (oh - 18 * u) / 2, g.scaled(13), if (hot) gfx.ink else gfx.sky);
@@ -309,13 +302,13 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         }
 
         const ty = y + (rh - 22 * u) / 2;
-        _ = g.text(slotName(slot), rx + 12 * u, ty, g.scaled(15), if (a.set.inside or hover) gfx.white else gfx.dim);
+        _ = g.text(slotName(slot), rx + 12 * u, ty, g.scaled(16), if (a.set.inside or hover) gfx.white else gfx.dim);
         const v = a.cfg.skins.get(slot);
         const value = if (v.len == 0)
             i18n.bufPrint(&buf, "Default ({s})", .{defaultName(a)}) catch tr("Default")
         else if (std.mem.eql(u8, v, config.builtin_skin)) tr("Built-in") else shown(&buf, v);
-        const vw = @min(g.measure(value, g.scaled(15)), @max(right - (rx + 180 * u), 60 * u));
-        g.textClip(value, right - 22 * u - vw, ty, vw, g.scaled(15), if (on) gfx.white else gfx.dim);
+        const vw = @min(g.measure(value, g.scaled(16)), @max(right - (rx + 180 * u), 60 * u));
+        g.textClip(value, right - 22 * u - vw, ty, vw, g.scaled(16), if (on) gfx.white else gfx.dim);
         g.chevron(right - 6 * u, y + rh / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
         if (s.drop.open and s.drop_slot == i) s.drop.anchor(y, rh, right);
 
@@ -338,6 +331,22 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     if (s.failed) |e| _ = g.text(i18n.bufPrint(&buf, "Could not list the skins: {t}", .{e}) catch "", px + 18 * u, bottom - 18 * u, g.scaled(13), gfx.amber);
 }
 
+test "the last slot fills the space above help and leaves room for a listing error" {
+    const a = try testing.open();
+    defer testing.close(a);
+    a.skinslots.arena = .init(a.gpa);
+    defer close(a);
+    a.skinslots.done.store(true, .release);
+    a.g = .{ .gpa = a.arena.allocator(), .win = undefined, .max_texture = 0, .w = 1920, .h = 1080, .mx = 500, .my = 930, .clicked = true };
+    drawInline(a, 268, 1635, 972);
+    try std.testing.expectEqual(slots.len, a.skinslots.row);
+    a.skinslots.failed = error.NoPrefPath;
+    a.g.clicked = true;
+    a.g.my = 946;
+    drawInline(a, 268, 1635, 972);
+    try std.testing.expect(a.g.clicked);
+}
+
 test "cycling passes default, built-in and each file, and wraps" {
     const files = [_][]const u8{ "a", "b" };
     try std.testing.expectEqualStrings(config.builtin_skin, cycled("", &files, 1));
@@ -347,7 +356,6 @@ test "cycling passes default, built-in and each file, and wraps" {
 }
 
 test "skins are listed on a thread, close cleans up, and reset clears overrides" {
-    const testing = @import("testing.zig");
     const a = try testing.open();
     defer testing.close(a);
     ensureStarted(a);
