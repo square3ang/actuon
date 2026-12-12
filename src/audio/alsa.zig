@@ -81,8 +81,11 @@ pub const Out = struct {
     }
 
     pub fn write(o: *Out, stereo: []const f32, scratch: []u8) void {
-        const bytes = interleave(scratch, stereo, o.channels, o.format);
         const frame_bytes: usize = o.channels * @as(usize, if (o.format == .s16) 2 else 4);
+        const bytes: []const u8 = if (o.channels == 2 and o.format == .f32 and @import("builtin").cpu.arch.endian() == .little)
+            std.mem.sliceAsBytes(stereo)
+        else
+            interleave(scratch, stereo, o.channels, o.format);
         writeWith(RealOps, o.pcm, bytes, frame_bytes, o.period, o.rate, &o.spins);
     }
 
@@ -237,16 +240,65 @@ fn interleave(dst: []u8, stereo: []const f32, channels: u32, format: Format) []u
     const frames = stereo.len / 2;
     const size: usize = if (format == .s16) 2 else 4;
     const out = dst[0 .. frames * channels * size];
-    @memset(out, 0);
-    for (0..frames) |i| for (0..2) |ch| {
-        const v = stereo[i * 2 + ch];
-        const at = out[(i * channels + ch) * size ..][0..size];
+    if (channels == 2 and @import("builtin").cpu.arch.endian() == .little) {
+        const V = @Vector(4, f32);
+        const lo: V = @splat(-1);
+        const hi: V = @splat(1);
         switch (format) {
-            .f32 => std.mem.writeInt(u32, at[0..4], @bitCast(v), .little),
-            .s32 => std.mem.writeInt(i32, at[0..4], @intFromFloat(std.math.clamp(v, -1, 1) * 2147483520.0), .little),
-            .s16 => std.mem.writeInt(i16, at[0..2], @intFromFloat(std.math.clamp(v, -1, 1) * 32767.0), .little),
+            .f32 => {
+                @memcpy(out, std.mem.sliceAsBytes(stereo));
+                return out;
+            },
+            .s32 => {
+                const scale: V = @splat(2147483520.0);
+                const sp = stereo.ptr;
+                const op = out.ptr;
+                var i: usize = 0;
+                while (i + 4 <= stereo.len) : (i += 4) {
+                    const v: V = sp[i..][0..4].*;
+                    const ints: @Vector(4, i32) = @intFromFloat(@min(@max(v, lo), hi) * scale);
+                    op[i * 4 ..][0..16].* = @bitCast(ints);
+                }
+                while (i < stereo.len) : (i += 1) {
+                    std.mem.writeInt(i32, op[i * 4 ..][0..4], @intFromFloat(std.math.clamp(sp[i], -1, 1) * 2147483520.0), .little);
+                }
+                return out;
+            },
+            .s16 => {
+                const scale: V = @splat(32767.0);
+                const sp = stereo.ptr;
+                const op = out.ptr;
+                var i: usize = 0;
+                while (i + 4 <= stereo.len) : (i += 4) {
+                    const v: V = sp[i..][0..4].*;
+                    const ints: @Vector(4, i16) = @intFromFloat(@min(@max(v, lo), hi) * scale);
+                    op[i * 2 ..][0..8].* = @bitCast(ints);
+                }
+                while (i < stereo.len) : (i += 1) {
+                    std.mem.writeInt(i16, op[i * 2 ..][0..2], @intFromFloat(std.math.clamp(sp[i], -1, 1) * 32767.0), .little);
+                }
+                return out;
+            },
         }
-    };
+    }
+    @memset(out, 0);
+    switch (format) {
+        .f32 => for (0..frames) |i| {
+            const base = i * channels * 4;
+            std.mem.writeInt(u32, out[base..][0..4], @bitCast(stereo[i * 2]), .little);
+            std.mem.writeInt(u32, out[base + 4 ..][0..4], @bitCast(stereo[i * 2 + 1]), .little);
+        },
+        .s32 => for (0..frames) |i| {
+            const base = i * channels * 4;
+            std.mem.writeInt(i32, out[base..][0..4], @intFromFloat(std.math.clamp(stereo[i * 2], -1, 1) * 2147483520.0), .little);
+            std.mem.writeInt(i32, out[base + 4 ..][0..4], @intFromFloat(std.math.clamp(stereo[i * 2 + 1], -1, 1) * 2147483520.0), .little);
+        },
+        .s16 => for (0..frames) |i| {
+            const base = i * channels * 2;
+            std.mem.writeInt(i16, out[base..][0..2], @intFromFloat(std.math.clamp(stereo[i * 2], -1, 1) * 32767.0), .little);
+            std.mem.writeInt(i16, out[base + 2 ..][0..2], @intFromFloat(std.math.clamp(stereo[i * 2 + 1], -1, 1) * 32767.0), .little);
+        },
+    }
     return out;
 }
 

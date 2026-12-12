@@ -143,13 +143,33 @@ fn mixHits(out: []f32, data: []const f32, hits: []const Hit, start_us: i64, rate
         if (h.dur_us > 0) to = @min(to, at +| engine.usToFrames(h.dur_us, rate));
         if (k + 1 < hits.len) to = @min(to, at +| engine.usToFrames(hits[k + 1].time_us -| h.time_us, rate));
         const from = @max(at, 0, at -| src);
-        var f = from;
-        while (f < to) : (f += 1) {
-            const s: usize = @intCast(src + f - at);
-            const o: usize = @intCast(f);
-            out[o * 2] += data[s * 2];
-            out[o * 2 + 1] += data[s * 2 + 1];
+        if (from >= to) continue;
+        const count: usize = @intCast(to - from);
+        const s0: usize = @intCast(src + from - at);
+        const o0: usize = @intCast(from);
+        const dst = out[o0 * 2 ..][0 .. count * 2];
+        const src_s = data[s0 * 2 ..][0 .. count * 2];
+        var i: usize = 0;
+        while (i + 16 <= dst.len) : (i += 16) {
+            const d0: @Vector(4, f32) = dst[i..][0..4].*;
+            const d1: @Vector(4, f32) = dst[i + 4 ..][0..4].*;
+            const d2: @Vector(4, f32) = dst[i + 8 ..][0..4].*;
+            const d3: @Vector(4, f32) = dst[i + 12 ..][0..4].*;
+            const a0: @Vector(4, f32) = src_s[i..][0..4].*;
+            const a1: @Vector(4, f32) = src_s[i + 4 ..][0..4].*;
+            const a2: @Vector(4, f32) = src_s[i + 8 ..][0..4].*;
+            const a3: @Vector(4, f32) = src_s[i + 12 ..][0..4].*;
+            dst[i..][0..4].* = d0 + a0;
+            dst[i + 4 ..][0..4].* = d1 + a1;
+            dst[i + 8 ..][0..4].* = d2 + a2;
+            dst[i + 12 ..][0..4].* = d3 + a3;
         }
+        while (i + 4 <= dst.len) : (i += 4) {
+            const d: @Vector(4, f32) = dst[i..][0..4].*;
+            const a: @Vector(4, f32) = src_s[i..][0..4].*;
+            dst[i..][0..4].* = d + a;
+        }
+        while (i < dst.len) : (i += 1) dst[i] += src_s[i];
     }
 }
 
@@ -157,6 +177,27 @@ fn fade(out: []f32, rate: u32) void {
     const frames = out.len / 2;
     const in_n: usize = @intCast(engine.usToFrames(fade_in_us, rate));
     const out_n: usize = @intCast(engine.usToFrames(fade_out_us, rate));
+    const in_end = @min(in_n, frames);
+    const out_start = frames -| out_n;
+    if (in_end <= out_start) {
+        if (in_n > 0) {
+            const inv_in = 1.0 / @as(f32, @floatFromInt(in_n));
+            for (0..in_end) |f| {
+                const g = @as(f32, @floatFromInt(f)) * inv_in;
+                out[f * 2] *= g;
+                out[f * 2 + 1] *= g;
+            }
+        }
+        if (out_n > 0) {
+            const inv_out = 1.0 / @as(f32, @floatFromInt(out_n));
+            for (out_start..frames) |f| {
+                const g = @as(f32, @floatFromInt(frames - 1 - f)) * inv_out;
+                out[f * 2] *= g;
+                out[f * 2 + 1] *= g;
+            }
+        }
+        return;
+    }
     for (0..frames) |f| {
         const g_in = @as(f32, @floatFromInt(@min(f, in_n))) / @as(f32, @floatFromInt(in_n));
         const g_out = @as(f32, @floatFromInt(@min(frames - 1 - f, out_n))) / @as(f32, @floatFromInt(out_n));

@@ -67,6 +67,8 @@ pub const Engine = struct {
     schedule: []const Sched = &.{},
     sched_pos: usize = 0,
     voices: [max_voices]Voice = @splat(.{}),
+    voice_wav: [max_voices]i32 = @splat(-1),
+    active_voices: usize = 0,
     ui_voices: [ui_slots]UiVoice = @splat(.{}),
     frame: std.atomic.Value(i64) = .init(0),
     paused: bool = false,
@@ -388,7 +390,7 @@ pub const Engine = struct {
         e.samples = samples;
         e.schedule = schedule;
         e.sched_pos = 0;
-        for (&e.voices) |*v| v.* = .{};
+        e.clearVoices();
         e.frame.store(start_frame, .release);
         e.clock_valid.store(false, .release);
     }
@@ -441,10 +443,63 @@ pub const Engine = struct {
         e.push(.{ .ui_stop = slot });
     }
 
+    fn clearVoices(e: *Engine) void {
+        for (e.voices[0..e.active_voices]) |*v| v.* = .{};
+        @memset(e.voice_wav[0..e.active_voices], -1);
+        e.active_voices = 0;
+    }
+
+    fn removeVoice(e: *Engine, idx: usize) void {
+        e.active_voices -= 1;
+        const last = e.active_voices;
+        if (idx != last) {
+            e.voices[idx] = e.voices[last];
+            e.voice_wav[idx] = e.voice_wav[last];
+        }
+        e.voices[last].data = &.{};
+        e.voice_wav[last] = -1;
+    }
+
+    fn findVoiceWav(e: *const Engine, wav: i32) ?usize {
+        const n = e.active_voices;
+        const needle: @Vector(8, i32) = @splat(wav);
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const v: @Vector(8, i32) = e.voice_wav[i..][0..8].*;
+            const eq = v == needle;
+            if (@reduce(.Or, eq)) {
+                const bits: u8 = @bitCast(eq);
+                return i + @ctz(bits);
+            }
+        }
+        while (i < n) : (i += 1) if (e.voice_wav[i] == wav) return i;
+        return null;
+    }
+
     fn mixUi(e: *Engine, out: [*]f32, frames: usize) void {
         const step = 1 / @as(f32, @floatFromInt(e.rate));
         const master = e.gain.load(.monotonic);
         for (&e.ui_voices) |*v| {
+            if (v.data.len == 0) continue;
+            if (v.gain == v.target and !v.stopping) {
+                const g = v.gain * master;
+                var i: usize = 0;
+                while (i < frames) {
+                    if (v.pos >= v.data.len) {
+                        if (!v.loop) {
+                            v.data = &.{};
+                            break;
+                        }
+                        v.pos = 0;
+                    }
+                    const avail = (v.data.len - v.pos) / 2;
+                    const n = @min(frames - i, avail);
+                    if (g != 0) mixAdd(out[i * 2 ..][0 .. n * 2], v.data[v.pos..][0 .. n * 2], g);
+                    v.pos += n * 2;
+                    i += n;
+                }
+                continue;
+            }
             for (0..frames) |i| {
                 if (v.data.len == 0) break;
                 if (v.pos >= v.data.len) {
@@ -475,18 +530,23 @@ pub const Engine = struct {
         const end: usize = if (len > 0) @min(begin + @as(usize, len) * 2, data.len) else data.len;
         if (begin >= end) return;
         // Retrigger of the same keysound replaces its voice, as in LR2/beatoraja.
-        var slot: ?*Voice = null;
-        var oldest: ?*Voice = null;
-        for (&e.voices) |*v| {
-            if (v.data.len == 0) {
-                if (slot == null) slot = v;
-            } else if (v.wav == wav) {
-                slot = v;
-                break;
-            } else if (oldest == null or v.pos > oldest.?.pos) oldest = v;
-        }
-        const v = slot orelse oldest orelse return;
-        v.* = .{ .data = data[begin..end], .wav = wav, .delay = delay, .gain = gain };
+        const idx = if (e.findVoiceWav(wav)) |found| found else if (e.active_voices < max_voices) blk: {
+            const slot = e.active_voices;
+            e.active_voices += 1;
+            break :blk slot;
+        } else blk: {
+            var oldest: usize = 0;
+            var best_pos = e.voices[0].pos;
+            for (e.voices[1..max_voices], 1..) |v, k| {
+                if (v.pos > best_pos) {
+                    best_pos = v.pos;
+                    oldest = k;
+                }
+            }
+            break :blk oldest;
+        };
+        e.voices[idx] = .{ .data = data[begin..end], .wav = wav, .delay = delay, .gain = gain };
+        e.voice_wav[idx] = wav;
     }
 
     fn processCmds(e: *Engine) void {
@@ -495,14 +555,16 @@ pub const Engine = struct {
         while (t != h) : (t +%= 1) {
             switch (e.cmd_buf[t % e.cmd_buf.len]) {
                 .play => |p| if (!e.paused) e.startVoice(p.wav, p.start, p.len, 0, e.key_gain.load(.monotonic)),
-                .stop_wav => |w| for (&e.voices) |*v| {
-                    if (v.wav == w) v.data = &.{};
+                .stop_wav => |w| {
+                    var i = e.active_voices;
+                    while (i > 0) {
+                        i -= 1;
+                        if (e.voice_wav[i] == w) e.removeVoice(i);
+                    }
                 },
-                .stop_all => for (&e.voices) |*v| {
-                    v.data = &.{};
-                },
+                .stop_all => e.clearVoices(),
                 .seek => |f| {
-                    for (&e.voices) |*v| v.data = &.{};
+                    e.clearVoices();
                     e.frame.store(f, .release);
                     var lo: usize = 0;
                     var hi: usize = e.schedule.len;
@@ -549,38 +611,62 @@ pub const Engine = struct {
             e.mixSong(n);
             e.addSong(out + hold * 2, heard, n);
         }
-        for (out[0 .. frames * 2]) |*s| {
-            const x = s.*;
-            if (x > 1 or x < -1) s.* = std.math.clamp(x, -1.5, 1.5) * (1 - std.math.clamp(x, -1.5, 1.5) * std.math.clamp(x, -1.5, 1.5) / 6.75);
-        }
+        softClip(out[0 .. frames * 2]);
     }
 
     fn mixSong(e: *Engine, frames: usize) void {
-        @memset(e.song_buf[0 .. frames * 2], 0);
         const f0 = e.frame.load(.monotonic);
         const f1 = f0 + @as(i64, @intCast(frames));
-        const key_gain = e.key_gain.load(.monotonic);
-        const bg_gain = e.bg_gain.load(.monotonic);
-        const master = e.gain.load(.monotonic);
+        e.mixSongInto(e.song_buf[0 .. frames * 2], frames, f0, e.key_gain.load(.monotonic), e.bg_gain.load(.monotonic), e.gain.load(.monotonic), true);
+        e.frame.store(f1, .release);
+    }
+
+    fn mixSongInto(e: *Engine, dst_buf: []f32, frames: usize, f0: i64, key_gain: f32, bg_gain: f32, master: f32, zero_buf: bool) void {
+        if (zero_buf) @memset(dst_buf, 0);
+        const f1 = f0 + @as(i64, @intCast(frames));
         while (e.sched_pos < e.schedule.len and e.schedule[e.sched_pos].frame < f1) : (e.sched_pos += 1) {
             const s = e.schedule[e.sched_pos];
             const delay: u32 = if (s.frame > f0) @intCast(s.frame - f0) else 0;
             e.startVoice(s.wav, s.start, s.len, delay, if (s.premixed) 1 else if (s.key) key_gain else bg_gain);
         }
-        for (&e.voices) |*v| {
-            if (v.data.len == 0) continue;
+        var batch_src: [4][*]const f32 = undefined;
+        var batch_gain: [4]f32 = undefined;
+        var batch_n: usize = 0;
+        const n_samples = frames * 2;
+        var i: usize = 0;
+        while (i < e.active_voices) {
+            const v = &e.voices[i];
+            if (v.delay == 0 and v.data.len - v.pos >= n_samples) {
+                batch_src[batch_n] = v.data.ptr + v.pos;
+                batch_gain[batch_n] = v.gain * master;
+                batch_n += 1;
+                v.pos += n_samples;
+                if (v.pos >= v.data.len) {
+                    e.removeVoice(i);
+                } else {
+                    i += 1;
+                }
+                if (batch_n == 4) {
+                    mixAdd4(dst_buf, batch_src, batch_gain);
+                    batch_n = 0;
+                }
+                continue;
+            }
             const skip: usize = @min(v.delay, frames);
             v.delay -= @intCast(skip);
             const avail = (v.data.len - v.pos) / 2;
             const n = @min(frames - skip, avail);
-            const src = v.data[v.pos..][0 .. n * 2];
-            const dst = e.song_buf[skip * 2 ..][0 .. n * 2];
-            const g = v.gain * master;
-            for (dst, src) |*d, s| d.* += s * g;
-            v.pos += n * 2;
-            if (v.pos >= v.data.len) v.data = &.{};
+            if (n > 0) {
+                mixAdd(dst_buf[skip * 2 ..][0 .. n * 2], v.data[v.pos..][0 .. n * 2], v.gain * master);
+                v.pos += n * 2;
+            }
+            if (v.pos >= v.data.len) {
+                e.removeVoice(i);
+            } else {
+                i += 1;
+            }
         }
-        e.frame.store(f1, .release);
+        for (0..batch_n) |b| mixAdd(dst_buf, batch_src[b][0..n_samples], batch_gain[b]);
     }
 
     /// Renders `schedule` offline under the live voice rules, for charts too dense to mix in real time.
@@ -588,19 +674,17 @@ pub const Engine = struct {
         const e = try Engine.create(gpa);
         defer e.destroy();
         e.rate = rate;
-        e.key_gain.store(key_gain, .monotonic);
-        e.bg_gain.store(bg_gain, .monotonic);
         e.load(samples, schedule, 0);
         const out = try gpa.alloc(f32, frames * 2);
+        @memset(out, 0);
         var done: usize = 0;
         while (done < frames) {
             // A sound retriggered within one call would overwrite its earlier start, so each call stops at the next sound.
-            var n: usize = @min(frames - done, feed_max);
+            var n: usize = frames - done;
             var k = e.sched_pos;
-            while (k < schedule.len and schedule[k].frame == @as(i64, @intCast(done))) k += 1;
+            while (k < schedule.len and schedule[k].frame <= @as(i64, @intCast(done))) k += 1;
             if (k < schedule.len) n = @min(n, @as(usize, @intCast(schedule[k].frame - @as(i64, @intCast(done)))));
-            e.mixSong(n);
-            @memcpy(out[done * 2 ..][0 .. n * 2], e.song_buf[0 .. n * 2]);
+            e.mixSongInto(out[done * 2 ..][0 .. n * 2], n, @intCast(done), key_gain, bg_gain, 1, false);
             done += n;
         }
         return out;
@@ -610,7 +694,7 @@ pub const Engine = struct {
     fn addSong(e: *const Engine, out: [*]f32, frames: usize, n: usize) void {
         if (n == frames or frames < 2 or n < 2) {
             const m = @min(frames, n);
-            for (out[0 .. m * 2], e.song_buf[0 .. m * 2]) |*d, s| d.* += s;
+            addSlice(out[0 .. m * 2], e.song_buf[0 .. m * 2]);
             return;
         }
         const step = @as(f64, @floatFromInt(n - 1)) / @as(f64, @floatFromInt(frames - 1));
@@ -682,6 +766,128 @@ pub const Engine = struct {
         return usToFrames(us, e.rate);
     }
 };
+
+fn mixAdd(dst: []f32, src: []const f32, gain: f32) void {
+    const n = @min(dst.len, src.len);
+    const dp = dst.ptr;
+    const sp = src.ptr;
+    const g: @Vector(4, f32) = @splat(gain);
+    var i: usize = 0;
+    while (i + 16 <= n) : (i += 16) {
+        const d0: @Vector(4, f32) = dp[i..][0..4].*;
+        const d1: @Vector(4, f32) = dp[i + 4 ..][0..4].*;
+        const d2: @Vector(4, f32) = dp[i + 8 ..][0..4].*;
+        const d3: @Vector(4, f32) = dp[i + 12 ..][0..4].*;
+        const s0: @Vector(4, f32) = sp[i..][0..4].*;
+        const s1: @Vector(4, f32) = sp[i + 4 ..][0..4].*;
+        const s2: @Vector(4, f32) = sp[i + 8 ..][0..4].*;
+        const s3: @Vector(4, f32) = sp[i + 12 ..][0..4].*;
+        dp[i..][0..4].* = d0 + s0 * g;
+        dp[i + 4 ..][0..4].* = d1 + s1 * g;
+        dp[i + 8 ..][0..4].* = d2 + s2 * g;
+        dp[i + 12 ..][0..4].* = d3 + s3 * g;
+    }
+    while (i + 4 <= n) : (i += 4) {
+        const d: @Vector(4, f32) = dp[i..][0..4].*;
+        const s: @Vector(4, f32) = sp[i..][0..4].*;
+        dp[i..][0..4].* = d + s * g;
+    }
+    while (i < n) : (i += 1) dp[i] += sp[i] * gain;
+}
+
+/// Fuses 4 full-length voices per pass over `dst` to cut L1 destination load/store traffic by 4x.
+fn mixAdd4(dst: []f32, srcs: [4][*]const f32, gains: [4]f32) void {
+    const n = dst.len;
+    const dp = dst.ptr;
+    const p0 = srcs[0];
+    const p1 = srcs[1];
+    const p2 = srcs[2];
+    const p3 = srcs[3];
+    const g0: @Vector(4, f32) = @splat(gains[0]);
+    const g1: @Vector(4, f32) = @splat(gains[1]);
+    const g2: @Vector(4, f32) = @splat(gains[2]);
+    const g3: @Vector(4, f32) = @splat(gains[3]);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        var d0: @Vector(4, f32) = dp[i..][0..4].*;
+        var d1: @Vector(4, f32) = dp[i + 4 ..][0..4].*;
+        d0 += @as(@Vector(4, f32), p0[i..][0..4].*) * g0;
+        d1 += @as(@Vector(4, f32), p0[i + 4 ..][0..4].*) * g0;
+        d0 += @as(@Vector(4, f32), p1[i..][0..4].*) * g1;
+        d1 += @as(@Vector(4, f32), p1[i + 4 ..][0..4].*) * g1;
+        d0 += @as(@Vector(4, f32), p2[i..][0..4].*) * g2;
+        d1 += @as(@Vector(4, f32), p2[i + 4 ..][0..4].*) * g2;
+        d0 += @as(@Vector(4, f32), p3[i..][0..4].*) * g3;
+        d1 += @as(@Vector(4, f32), p3[i + 4 ..][0..4].*) * g3;
+        dp[i..][0..4].* = d0;
+        dp[i + 4 ..][0..4].* = d1;
+    }
+    while (i + 4 <= n) : (i += 4) {
+        var d: @Vector(4, f32) = dp[i..][0..4].*;
+        d += @as(@Vector(4, f32), p0[i..][0..4].*) * g0;
+        d += @as(@Vector(4, f32), p1[i..][0..4].*) * g1;
+        d += @as(@Vector(4, f32), p2[i..][0..4].*) * g2;
+        d += @as(@Vector(4, f32), p3[i..][0..4].*) * g3;
+        dp[i..][0..4].* = d;
+    }
+    while (i < n) : (i += 1) {
+        dp[i] += p0[i] * gains[0] + p1[i] * gains[1] + p2[i] * gains[2] + p3[i] * gains[3];
+    }
+}
+
+fn addSlice(dst: []f32, src: []const f32) void {
+    const n = @min(dst.len, src.len);
+    const dp = dst.ptr;
+    const sp = src.ptr;
+    var i: usize = 0;
+    while (i + 16 <= n) : (i += 16) {
+        const d0: @Vector(4, f32) = dp[i..][0..4].*;
+        const d1: @Vector(4, f32) = dp[i + 4 ..][0..4].*;
+        const d2: @Vector(4, f32) = dp[i + 8 ..][0..4].*;
+        const d3: @Vector(4, f32) = dp[i + 12 ..][0..4].*;
+        const s0: @Vector(4, f32) = sp[i..][0..4].*;
+        const s1: @Vector(4, f32) = sp[i + 4 ..][0..4].*;
+        const s2: @Vector(4, f32) = sp[i + 8 ..][0..4].*;
+        const s3: @Vector(4, f32) = sp[i + 12 ..][0..4].*;
+        dp[i..][0..4].* = d0 + s0;
+        dp[i + 4 ..][0..4].* = d1 + s1;
+        dp[i + 8 ..][0..4].* = d2 + s2;
+        dp[i + 12 ..][0..4].* = d3 + s3;
+    }
+    while (i + 4 <= n) : (i += 4) {
+        const d: @Vector(4, f32) = dp[i..][0..4].*;
+        const s: @Vector(4, f32) = sp[i..][0..4].*;
+        dp[i..][0..4].* = d + s;
+    }
+    while (i < n) : (i += 1) dp[i] += sp[i];
+}
+
+fn softClip(buf: []f32) void {
+    const V = @Vector(4, f32);
+    const one: V = @splat(1);
+    const lo: V = @splat(-1.5);
+    const hi: V = @splat(1.5);
+    const k: V = @splat(6.75);
+    const n = buf.len;
+    const bp = buf.ptr;
+    var i: usize = 0;
+    while (i + 4 <= n) : (i += 4) {
+        const x: V = bp[i..][0..4].*;
+        const over = @abs(x) > one;
+        if (@reduce(.Or, over)) {
+            const cl = @min(@max(x, lo), hi);
+            const shaped = cl * (one - cl * cl / k);
+            bp[i..][0..4].* = @select(f32, over, shaped, x);
+        }
+    }
+    while (i < n) : (i += 1) {
+        const x = bp[i];
+        if (x > 1 or x < -1) {
+            const cl = std.math.clamp(x, -1.5, 1.5);
+            bp[i] = cl * (1 - cl * cl / 6.75);
+        }
+    }
+}
 
 test "a device's name tells one API from another only on Windows" {
     var buf: [device_key_max]u8 = undefined;
@@ -888,4 +1094,47 @@ test "oversized callbacks chunk safely, single-frame slew does not trap, and hug
     try std.testing.expectEqual(@as(i64, @intCast(@divFloor(@as(i128, std.math.minInt(i64)) * 48000, 1_000_000))), e.usToFrame(std.math.minInt(i64)));
     try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), usToFrames(std.math.maxInt(i64), 2_000_000));
     try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), usToFrames(std.math.minInt(i64), 2_000_000));
+}
+
+test "active voice compaction, retrigger, stopWav, softClip, and premix match live mixing" {
+    const gpa = std.testing.allocator;
+    const d0 = [_]f32{ 0.5, -0.5, 0.25, -0.25, 0.1, -0.1, 0.05, -0.05 };
+    const d1 = [_]f32{ 0.3, 0.3, 0.2, 0.2, 0.1, 0.1, 0.05, 0.05 };
+    const samples = [_]decode.Sample{ .{ .data = @constCast(&d0) }, .{ .data = @constCast(&d1) } };
+    const sched = [_]Sched{
+        .{ .frame = 0, .wav = 0 },
+        .{ .frame = 1, .wav = 1, .key = true },
+        .{ .frame = 2, .wav = 0 },
+    };
+    const pm = try Engine.premix(gpa, 48000, &samples, &sched, 8, 0.8, 0.6);
+    defer gpa.free(pm);
+    const e = try Engine.create(gpa);
+    defer e.destroy();
+    e.samples = &samples;
+    e.schedule = &sched;
+    e.key_gain.store(0.8, .monotonic);
+    e.bg_gain.store(0.6, .monotonic);
+    var live: [16]f32 = @splat(0);
+    for (0..8) |f| e.mix(live[f * 2 ..].ptr, 1);
+    for (pm, live) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
+
+    e.startVoice(0, 0, 0, 0, 1);
+    e.startVoice(1, 0, 0, 0, 1);
+    try std.testing.expectEqual(@as(usize, 2), e.active_voices);
+    e.stopWav(0);
+    e.processCmds();
+    try std.testing.expectEqual(@as(usize, 1), e.active_voices);
+    try std.testing.expectEqual(@as(i32, 1), e.voice_wav[0]);
+
+    var clip_buf = [_]f32{ -2.0, -1.25, -0.5, 0.0, 0.5, 1.25, 2.0 };
+    var expected = clip_buf;
+    for (&expected) |*s| {
+        const x = s.*;
+        if (x > 1 or x < -1) {
+            const cl = std.math.clamp(x, -1.5, 1.5);
+            s.* = cl * (1 - cl * cl / 6.75);
+        }
+    }
+    softClip(&clip_buf);
+    try std.testing.expectEqualSlices(f32, &expected, &clip_buf);
 }

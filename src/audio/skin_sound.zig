@@ -103,6 +103,7 @@ pub const Player = struct {
     /// Fixed, as workers read it while the main thread adds.
     entries: [max_entries]*Entry = undefined,
     len: usize = 0,
+    pending_count: usize = 0,
     queued: ?*c.SDL_Semaphore = null,
     next: std.atomic.Value(usize) = .init(0),
     quit: std.atomic.Value(bool) = .init(false),
@@ -166,9 +167,15 @@ pub const Player = struct {
         const e = p.entry(path) orelse return;
         switch (op) {
             .cache => {},
-            .play, .loop => e.pending = .{ .loop = op == .loop, .gain = gain },
+            .play, .loop => {
+                if (e.pending == null) p.pending_count += 1;
+                e.pending = .{ .loop = op == .loop, .gain = gain };
+            },
             .stop => {
-                e.pending = null;
+                if (e.pending != null) {
+                    e.pending = null;
+                    p.pending_count -= 1;
+                }
                 if (e.loop_slot) |s| p.engine.uiStop(s);
                 p.releaseLoop(e);
             },
@@ -177,10 +184,12 @@ pub const Player = struct {
 
     /// The engine's command queue takes one producer, this thread.
     pub fn tick(p: *Player) void {
+        if (p.pending_count == 0) return;
         for (p.entries[0..p.len]) |e| {
             const want = e.pending orelse continue;
             if (!e.ready.load(.acquire)) continue;
             e.pending = null;
+            p.pending_count -= 1;
             if (e.data.len == 0) continue;
             const s = if (want.loop and e.loop_slot != null) e.loop_slot.? else nextSlot(p.slot);
             p.engine.uiPlay(s, e.data, want.loop, want.gain);
@@ -188,6 +197,7 @@ pub const Player = struct {
                 e.loop_slot = s;
                 active_loops |= @as(u16, 1) << @intCast(s);
             }
+            if (p.pending_count == 0) break;
         }
     }
 
