@@ -290,7 +290,7 @@ pub fn drawPlayBoard(a: *App) void {
     const v = &a.versus;
     if (!v.in_round) return;
     if (v.view.status == .lost) {
-        a.g.textCentered(tr("Connection to the room was lost"), a.g.w / 2, 12 * a.g.h / 720, a.g.scaled(14), gfx.amber);
+        a.g.textCentered(tr("Connection to the room was lost"), a.g.w / 2, 12 * a.g.unit(), a.g.scaled(14), gfx.amber);
     }
     if (v.view.count < 2) return;
     if (a.play_skin) |sk| {
@@ -298,13 +298,13 @@ pub fn drawPlayBoard(a: *App) void {
         if (v.view.count == 2 and skinShowsTarget(sk)) return;
     } else if (v.view.count == 2) return; // the built-in deck shows the one opponent as its target
 
-    drawBoard(a, if (a.cfg.versus_panel_left) 12 * a.g.h / 720 else a.g.w - 232 * a.g.h / 720, 84 * a.g.h / 720);
+    drawBoard(a, if (a.cfg.versus_panel_left) 12 * a.g.unit() else a.g.w - 232 * a.g.unit(), 84 * a.g.unit());
 }
 
 fn drawBoard(a: *App, x: f32, y: f32) void {
     const g = &a.g;
     const v = &a.versus;
-    const u = g.h / 720;
+    const u = g.unit();
     const row_h = 20 * u;
     var order: [room_mod.max_players]*const room_mod.Player = undefined;
     const list = sorted(&v.view, &order);
@@ -331,10 +331,10 @@ pub fn drawResult(a: *App) void {
     const v = &a.versus;
     if (!v.in_round) return;
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const w = if (a.result_skin != null) 330 * u else @min(g.w * 0.36, 420 * u);
     const x = if (a.result_skin != null) 30 * u else g.w * 0.2465 - w / 2;
-    const y = if (a.result_skin != null) 124 * u else result_list_top * u;
+    const y = if (a.result_skin != null) 124 * u else result_list_top * u + g.bodyInset();
     const row_h = result_row * u;
     var order: [room_mod.max_players]*const room_mod.Player = undefined;
     const list = sorted(&v.view, &order);
@@ -387,7 +387,7 @@ fn seatOf(p: *const room_mod.Player, v: *const room_mod.View, top: ?*const room_
 pub fn draw(a: *App) void {
     const g = &a.g;
     const v = &a.versus;
-    const u = g.h / 720;
+    const u = g.unit();
     result.drawFrame(a, tr("Versus"));
     if (v.room == null) return drawLounge(a);
     if (v.view.status == .joined) return drawRoom(a);
@@ -398,8 +398,8 @@ pub fn draw(a: *App) void {
         .failed => tr("Could not reach the room"),
         .lost => tr("Connection to the room was lost"),
     };
-    g.textCentered(tr("Room"), g.w / 2, 289 * u, g.scaled(32), gfx.white);
-    g.textCentered(say, g.w / 2, 354 * u, g.scaled(20), if (v.view.status == .connecting) gfx.sky else gfx.amber);
+    g.textCentered(tr("Room"), g.w / 2, g.h / 2 - 71 * u, g.scaled(32), gfx.white);
+    g.textCentered(say, g.w / 2, g.h / 2 - 6 * u, g.scaled(20), if (v.view.status == .connecting) gfx.sky else gfx.amber);
     select.drawCommands(a, &.{.{ .sc = c.SDL_SCANCODE_ESCAPE, .label = tr("Esc Leave") }});
 }
 
@@ -407,8 +407,9 @@ pub fn draw(a: *App) void {
 fn drawLounge(a: *App) void {
     const g = &a.g;
     const v = &a.versus;
-    const u = g.h / 720;
+    const u = g.unit();
     const song = select.selectedSong(&a.sel);
+    const body = g.slide(0, g.bodyInset());
     if (song) |s| drawChart(a, s);
     const rw = g.w * 0.462;
     const rx = if (song != null) g.w * 0.498 else (g.w - rw) / 2;
@@ -440,6 +441,7 @@ fn drawLounge(a: *App) void {
             a.click_key = c.SDL_SCANCODE_RETURN;
         }
     }
+    body.end(g);
     drawHelp(a, if (v.join_row) tr("Type the code the host shares, then press Enter.") else tr("Opens a room for the selected chart, or with none for now. Others join with its code."), v.message);
     if (v.joining) {
         select.drawCommands(a, &.{
@@ -455,20 +457,21 @@ fn drawLounge(a: *App) void {
 
 fn drawHelp(a: *App, help: []const u8, message: []const u8) void {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const text = if (message.len > 0) message else help;
     const w = @min(g.measure(text, g.scaled(16)), g.w * 0.92);
-    g.textClip(text, (g.w - w) / 2, 649 * u, w, g.scaled(16), if (message.len > 0) gfx.amber else gfx.white);
+    g.textClip(text, (g.w - w) / 2, g.h - 71 * u, w, g.scaled(16), if (message.len > 0) gfx.amber else gfx.white);
 }
 
 fn drawRoom(a: *App) void {
     const g = &a.g;
     const v = &a.versus;
-    const u = g.h / 720;
+    const u = g.unit();
     const code_w = g.measure(&v.view.code, g.scaled(32));
     g.textRight(&v.view.code, g.w * 0.96, 13 * u, g.scaled(32), gfx.accent);
     g.textRight(tr("Room code"), g.w * 0.96 - 16 * u - code_w, 26 * u, g.scaled(14), gfx.dim);
 
+    const body = g.slide(0, g.bodyInset());
     const rx = g.w * 0.498;
     const rw = g.w * 0.462;
     const label_w = g.text(tr("Players"), rx, 110 * u, g.scaled(24), gfx.white).w;
@@ -484,6 +487,7 @@ fn drawRoom(a: *App) void {
     g.round(rx, sy, rw, h, h / 2, if (!active) gfx.plate else if (g.hit(rx, sy, rw, h)) gfx.hover else gfx.accent);
     g.textCentered(if (v.view.host) tr("Start") else tr("Waiting for the host"), rx + rw / 2, sy + 15 * u, g.scaled(16), if (active) gfx.ink else gfx.dim);
     if (active and g.clickIn(rx, sy, rw, h)) a.click_key = c.SDL_SCANCODE_RETURN;
+    body.end(g);
     drawHelp(a, tr("Everyone plays with the same seed, in LN mode, with no assist options."), if (v.view.order_failed) tr("The room did not take that") else v.message);
 
     const board = if (a.cfg.versus_panel_left) tr("L Score board: left") else tr("L Score board: right");
@@ -502,7 +506,7 @@ fn drawRoom(a: *App) void {
 
 fn drawPlayer(a: *App, p: *const room_mod.Player, top_player: ?*const room_mod.Player, x: f32, y: f32, w: f32) void {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const v = &a.versus.view;
     const seat = seatOf(p, v, top_player);
     var buf: [13]u8 = undefined;
@@ -532,7 +536,7 @@ fn drawPlayer(a: *App, p: *const room_mod.Player, top_player: ?*const room_mod.P
 fn drawChart(a: *App, chart: ?db_mod.Song) void {
     const g = &a.g;
     const v = &a.versus;
-    const u = g.h / 720;
+    const u = g.unit();
     const x = g.w * 0.04;
     const w = g.w * 0.413;
     const song = chart orelse {

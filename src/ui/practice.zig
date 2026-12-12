@@ -85,7 +85,7 @@ pub fn draw(a: *App) void {
     const p = &a.practice;
     if (!p.open) return;
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const w = 460 * u;
     const row_h = 52 * u;
     const h = 140 * u + row_h * row_count;

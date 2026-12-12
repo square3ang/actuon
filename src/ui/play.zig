@@ -210,7 +210,7 @@ pub const View = struct {
         const t = snap.time_us - @as(i64, cfg.visual_offset_ms) * 1000;
         if (t < v.last_t) v.first_note = 0;
         v.last_t = t;
-        const u = g.h / 720;
+        const u = g.unit();
         if (v.density_max == 0) {
             v.density = session_mod.noteDensity(chart);
             v.density_max = @max(1, std.mem.max(u16, &v.density));
@@ -431,7 +431,7 @@ fn drawController(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapsho
 }
 
 fn drawGaugeInfo(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot, cfg: *const config.Config) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const info_y = l.pad_y + l.pad_h + 4 * u;
     const pad = 12 * u;
     drawGauge(g, l.left + pad, info_y, l.w - pad * 2, 14 * u, snap.gauge, snap.gauge_border, @backingInt(snap.gauge_type) >= 3);
@@ -444,7 +444,7 @@ fn drawGaugeInfo(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot
 }
 
 fn drawJudgePop(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const cx = l.left + l.w / 2;
     if (snap.last_judge != 255 and snap.time_us - snap.judge_at_us < 600_000) {
         const j = snap.last_judge;
@@ -477,12 +477,12 @@ fn drawBomb(g: *gfx.Gfx, snap: *const session_mod.Snapshot, lane: u8, cx: f32, y
 fn drawTurntable(g: *gfx.Gfx, cx: f32, cy: f32, r: f32, held: bool) void {
     const col = if (held) gfx.danger else gfx.danger.alpha(110);
     g.disc(cx, cy, r, gfx.well);
-    g.ring(cx, cy, r, 2 * g.h / 720, 0, std.math.tau, col);
+    g.ring(cx, cy, r, 2 * g.unit(), 0, std.math.tau, col);
     g.disc(cx, cy, r * 0.3, col);
 }
 
 fn drawKey(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, col: gfx.Color, held: bool) void {
-    g.round(x, y, w, h, 4 * g.h / 720, if (held) col else gfx.mix(col, gfx.well, 0.72));
+    g.round(x, y, w, h, 4 * g.unit(), if (held) col else gfx.mix(col, gfx.well, 0.72));
 }
 
 const scratch_red: gfx.Color = .{ .r = 235, .g = 48, .b = 62 };
@@ -525,7 +525,7 @@ fn drawGauge(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, value: f32, border: f3
 }
 
 fn drawScoreGraph(g: *gfx.Gfx, ex: u32, passed: u32, best: u32, notes: u32, x: f32, y: f32, w: f32, h: f32) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const top = y + 24 * u;
     const bot = y + h;
     const gh = bot - top;
@@ -552,7 +552,7 @@ fn drawScoreGraph(g: *gfx.Gfx, ex: u32, passed: u32, best: u32, notes: u32, x: f
 
 fn drawTitleBar(g: *gfx.Gfx, s: *Session, snap: *const session_mod.Snapshot, x: f32, w: f32, narrow: bool, status: []const u8) f32 {
     const chart = &s.chart;
-    const u = g.h / 720;
+    const u = g.unit();
     var buf: [64]u8 = undefined;
     const now_s: u64 = @intCast(@divTrunc(@max(snap.time_us, 0), 1_000_000));
     const total_s: u64 = @intCast(@divTrunc(@max(chart.last_time_us, 0), 1_000_000));
@@ -588,7 +588,7 @@ fn drawTitleBar(g: *gfx.Gfx, s: *Session, snap: *const session_mod.Snapshot, x: 
 
 fn drawStage(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapshot, t: i64, x: f32, w: f32, stage_y: f32, stage_h: f32) void {
     const chart = &s.chart;
-    const u = g.h / 720;
+    const u = g.unit();
     const radius = 28 * u;
     if (v.bga) |b| {
         b.draw(chart, t, snap.last_judge, snap.judge_at_us, .{ .x = x, .y = stage_y, .w = w, .h = stage_h }, .{ .stretch = 1 });
@@ -607,7 +607,7 @@ fn drawStage(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapsh
 }
 
 fn drawReadouts(g: *gfx.Gfx, chart: *const core.types.Chart, snap: *const session_mod.Snapshot, x: f32, w: f32, read_y: f32, narrow: bool) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const sc = &snap.score;
     const labels = [_][]const u8{ tr("EX score"), "BPM", tr("Max combo"), "BP" };
     const values = [_]u32{ sc.exScore(), @intFromFloat(@max(chart.bpmAt(snap.time_us), 0)), sc.max_combo, sc.missCount() };
@@ -635,7 +635,7 @@ fn drawReadouts(g: *gfx.Gfx, chart: *const core.types.Chart, snap: *const sessio
 }
 
 fn drawNotesGraph(g: *gfx.Gfx, v: *View, gx: f32, gtop: f32, gw: f32, graph_h: f32, frac: f32) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const gbot = gtop + graph_h - 26 * u;
     const bw = gw / @as(f32, @floatFromInt(v.density.len));
     for (v.density, 0..) |d, i| {
@@ -661,7 +661,7 @@ fn drawNotesGraph(g: *gfx.Gfx, v: *View, gx: f32, gtop: f32, gw: f32, graph_h: f
 }
 
 fn drawJudgeCounts(g: *gfx.Gfx, snap: *const session_mod.Snapshot, jx: f32, graph_y: f32, c_w: f32, graph_h: f32) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const sc = &snap.score;
     var buf: [64]u8 = undefined;
     var early: u32 = 0;
@@ -684,7 +684,7 @@ fn drawJudgeCounts(g: *gfx.Gfx, snap: *const session_mod.Snapshot, jx: f32, grap
 
 fn drawDeck(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapshot, t: i64, x: f32, w: f32, status: []const u8) void {
     const chart = &s.chart;
-    const u = g.h / 720;
+    const u = g.unit();
     if (w < 120 * u) return;
     const narrow = w < 360 * u;
     const sc = &snap.score;
@@ -692,11 +692,11 @@ fn drawDeck(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapsho
     const frac: f32 = if (chart.last_time_us > 0) std.math.clamp(@as(f32, @floatFromInt(snap.time_us)) / @as(f32, @floatFromInt(chart.last_time_us)), 0, 1) else 0;
 
     const stage_y = drawTitleBar(g, s, snap, x, w, narrow, status);
-    const read_y = if (narrow) 292 * u else 528 * u;
+    const read_y = g.h - (if (narrow) @as(f32, 428) else 192) * u;
     drawStage(g, v, s, snap, t, x, w, stage_y, read_y - stage_y - 18 * u);
     drawReadouts(g, chart, snap, x, w, read_y, narrow);
 
-    const graph_y = if (narrow) 440 * u else 608 * u;
+    const graph_y = g.h - (if (narrow) @as(f32, 280) else 112) * u;
     g.rect(x, graph_y - 14 * u, w, u, gfx.rule);
     g.rect(x, graph_y - 14 * u, w * frac, 2 * u, gfx.accent);
     const graph_h = 96 * u;
@@ -709,8 +709,8 @@ fn drawDeck(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapsho
     g.textRight(delta, x + a_w, graph_y, size, if (pace >= 0) gfx.sky else gfx.amber);
     drawScoreGraph(g, sc.exScore(), sc.passed, v.target_ex, chart.total_notes, x, graph_y, a_w, graph_h);
     if (narrow) {
-        drawNotesGraph(g, v, x, 548 * u, w, 52 * u, frac);
-        drawJudgeCounts(g, snap, x, 608 * u, w, graph_h);
+        drawNotesGraph(g, v, x, g.h - 172 * u, w, 52 * u, frac);
+        drawJudgeCounts(g, snap, x, g.h - 112 * u, w, graph_h);
         return;
     }
     const c_w = w * 0.22;

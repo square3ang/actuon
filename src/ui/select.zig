@@ -1006,7 +1006,7 @@ fn clearSearch(a: *App) void {
 }
 
 fn keyHint(g: *gfx.Gfx, label: []const u8, x: f32, cy: f32, w: f32, col: gfx.Color) void {
-    const u = g.h / 720;
+    const u = g.unit();
     g.outline(x, cy - 11 * u, w, 22 * u, 5 * u, u, col.alpha(102));
     g.textCentered(label, x + w / 2, centeredY(cy, 0, g.scaled(14)), g.scaled(14), col);
 }
@@ -1014,14 +1014,14 @@ fn keyHint(g: *gfx.Gfx, label: []const u8, x: f32, cy: f32, w: f32, col: gfx.Col
 fn drawHeader(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
-    const u = g.h / 720;
+    const u = g.unit();
     const bar_h = 72 * u;
     const cy = bar_h / 2;
     const gap = g.w * 0.04;
     const compact = g.w < 800 * u;
     g.rect(0, bar_h - 1, g.w, 1, gfx.rule);
     if (s.logo == null) s.logo = gfx.loadTexture(g, @embedFile("logo"));
-    const lw = @min(g.w * 0.078, 110 * u);
+    const lw = @min(g.w * 0.078, 98 * u);
     if (s.logo) |t| {
         const lh = lw * t.h / t.w;
         if (g.clickIn(gap, 0, lw, bar_h)) {
@@ -1142,7 +1142,7 @@ fn drawStatusPill(a: *App) void {
     else
         return;
     if (msg.len == 0) return;
-    const u = g.h / 720;
+    const u = g.unit();
     const sz = g.scaled(13);
     const pw = @min(g.measure(msg, sz) + 28 * u, g.w * 0.5);
     const ph = 24 * u;
@@ -1155,7 +1155,7 @@ fn drawStatusPill(a: *App) void {
 fn drawCollection(a: *App, x: f32, w: f32) void {
     const g = &a.g;
     const s = &a.sel;
-    const u = g.h / 720;
+    const u = g.unit();
     const y = 97 * u;
     const h = 40 * u;
     const sz = g.scaled(14);
@@ -1213,14 +1213,28 @@ fn lampName(clear: u8) []const u8 {
     return if (clear == 0 or clear >= result.clear_names.len) tr("Unplayed") else result.clear_names[clear];
 }
 
+fn visibleRows(g: *const gfx.Gfx) usize {
+    return @intFromFloat(@round((g.h / g.unit() - 261) / 76));
+}
+
+test "desktop song wheel shows more charts without squeezing short windows" {
+    var g: gfx.Gfx = .{ .gpa = std.testing.allocator, .win = undefined, .max_texture = 0 };
+    for ([_]f32{ 540, 720, 1080, 2160 }, [_]usize{ 6, 7, 8, 8 }) |h, rows| {
+        g.h = h;
+        try std.testing.expectEqual(rows, visibleRows(&g));
+        try std.testing.expect(g.scaled(14) >= 11);
+    }
+}
+
 fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
-    const u = g.h / 720;
+    const u = g.unit();
     const width = g.w * 0.96 - wheel_x;
     const top = 151 * u;
     const bottom = dock_y - 22 * u;
-    const row_h = (bottom - top) / 6;
+    const rows = visibleRows(g);
+    const row_h = (bottom - top) / @as(f32, @floatFromInt(rows));
     drawCollection(a, wheel_x, width);
     if (s.rows.len == 0) {
         const empty = if (s.search.len > 0) tr("No charts match.") else if (a.cfg.roots.len == 0) (if (a.cfg.beatoraja_select) tr("No library folders yet. Press 6 to add one.") else tr("No library folders yet. Press F10 to add one.")) else tr("Nothing here.");
@@ -1232,9 +1246,9 @@ fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
     if (@abs(s.scroll - target) > 5) s.scroll = target;
     s.scroll = scrollStep(s.scroll, target, @as(f32, @floatFromInt(scroll_now -| s.scroll_at_ns)) / std.time.ns_per_s);
     s.scroll_at_ns = scroll_now;
-    const start = std.math.clamp(s.scroll - 2, 0, @as(f32, @floatFromInt(s.rows.len -| 6)));
+    const start = std.math.clamp(s.scroll - @as(f32, @floatFromInt((rows - 1) / 2)), 0, @as(f32, @floatFromInt(s.rows.len -| rows)));
     const first: usize = @intFromFloat(start);
-    tickCardArt(a, 5);
+    tickCardArt(a, rows - 1);
     const now = c.SDL_GetTicks();
     if (s.highlight != s.cursor) {
         s.highlight = s.cursor;
@@ -1243,7 +1257,7 @@ fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
     const progress = gfx.fast(now - s.highlight_at);
     g.clip(0, top, g.w, bottom - top);
     defer g.unclip();
-    for (s.rows[first..@min(first + 7, s.rows.len)], first..) |row, i| {
+    for (s.rows[first..@min(first + rows + 1, s.rows.len)], first..) |row, i| {
         const on = i == s.cursor;
         const pop = if (on) progress else 0;
         const cy = top + (@as(f32, @floatFromInt(i)) - start + 0.5) * row_h;
@@ -1302,7 +1316,7 @@ fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
 const board_delay_ms = 400;
 
 pub fn drawMetadata(g: *gfx.Gfx, song: db_mod.Song, x: f32, cy: f32, w: f32) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const len_s: u64 = @intCast(@divTrunc(@max(song.length_ms, 0), 1000));
     var buf: [3][48]u8 = undefined;
     var notes: [13]u8 = undefined;
@@ -1365,7 +1379,7 @@ pub fn drawMetadata(g: *gfx.Gfx, song: db_mod.Song, x: f32, cy: f32, w: f32) voi
 pub fn drawCover(a: *App, row: Row, x: f32, y: f32, w: f32, h: f32, favorite_button: bool) void {
     const g = &a.g;
     const s = &a.sel;
-    const u = g.h / 720;
+    const u = g.unit();
     const r = @min(w * 0.06, 30 * u);
     g.round(x, y, w, h, r, gfx.plate);
     const now = c.SDL_GetTicks();
@@ -1427,16 +1441,17 @@ pub fn drawCover(a: *App, row: Row, x: f32, y: f32, w: f32, h: f32, favorite_but
 fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
-    const u = g.h / 720;
+    const u = g.unit();
     const x = g.w * 0.04;
     const w = wheel_x - x * 2;
     const row = if (s.cursor < s.rows.len) s.rows[s.cursor] else return;
-    const top = 94 * u;
-    const bottom = dock_y - 180 * u;
+    const extra = g.bodyInset();
+    const top = 94 * u + extra * 0.45;
+    const bottom = dock_y - 180 * u - extra * 0.6;
     drawCover(a, row, x, top, w, bottom - top, true);
     const song = selectedSong(s) orelse return;
-    drawMetadata(g, song, x, bottom + 30 * u, w);
-    const y = bottom + 60 * u;
+    const y = bottom + 60 * u + extra * 0.3;
+    drawMetadata(g, song, x, (bottom + y) / 2, w);
     g.rect(x, y, w, 1, gfx.rule);
     const small = g.scaled(14);
     const left = x + 4 * u;
@@ -1487,7 +1502,7 @@ fn drawGraph(a: *App, x: f32, bottom: f32, w: f32) void {
     const bins = &a.preview.graph;
     const peak = std.mem.max(u16, bins);
     if (peak == 0) return;
-    const u = a.g.h / 720;
+    const u = a.g.unit();
     const step = w / bins.len;
     const scale = 44 * u / @as(f32, @floatFromInt(peak));
     for (bins, 0..) |n, i| {
@@ -1499,7 +1514,7 @@ fn drawGraph(a: *App, x: f32, bottom: f32, w: f32) void {
 fn drawDock(a: *App, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
-    const u = g.h / 720;
+    const u = g.unit();
     const cfg = &a.cfg;
     const bar_h = g.h - dock_y;
     const cy = dock_y + bar_h / 2;
@@ -1581,7 +1596,7 @@ fn drawDock(a: *App, dock_y: f32) void {
     const has_row = s.cursor < s.rows.len;
     const play_label = if (song != null and !a.versus.picking) (if (s.autoplay) tr("Autoplay") else tr("Play")) else if (has_row and s.rows[s.cursor].kind == .missing) tr("download this chart") else tr("open");
     const pw = g.measure(play_label, opt_sz);
-    const bw = @max(pw + 134 * u, g.w * 0.18);
+    const bw = @max(pw + 134 * u, 216 * u);
     const bx = g.w - opt_x - bw;
     const by = cy - 28 * u;
     const hot = g.hit(bx, by, bw, 56 * u);
@@ -1652,7 +1667,7 @@ pub const Cmd = struct { sc: u32, label: []const u8 };
 
 pub fn drawCommands(a: *App, cmds: []const Cmd) void {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const cmd_size = g.scaled(12);
     var labels_w: f32 = 0;
     for (cmds) |cmd| labels_w += g.measure(cmd.label, cmd_size);
@@ -1728,8 +1743,8 @@ pub fn draw(a: *App) void {
             reload(a);
         }
     }
-    const u = g.h / 720;
-    const wheel_x = g.w * 0.4925;
+    const u = g.unit();
+    const wheel_x = g.w * 0.47;
     const dock_y = g.h - 88 * u;
     if (a.select_skin == null) {
         drawHeader(a);
@@ -1824,7 +1839,7 @@ fn keyActions(a: *App, sc: u32) void {
 
 fn sheet(a: *App, label: []const u8, x: f32, w: f32, h: f32) f32 {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const elapsed = c.SDL_GetTicks() - a.sel.sheet_at;
     const y = (g.h - h) / 2 + (1 - gfx.space(elapsed)) * 28 * u;
     g.rect(0, 0, g.w, g.h, gfx.well.alpha(@intFromFloat(200 * gfx.fade(elapsed))));
@@ -1837,7 +1852,7 @@ fn sheet(a: *App, label: []const u8, x: f32, w: f32, h: f32) f32 {
 }
 
 fn dismissSheet(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32) bool {
-    const u = g.h / 720;
+    const u = g.unit();
     return !g.hit(x, y, w, h) or g.hit(x + w - 56 * u, y + 12 * u, 40 * u, 40 * u);
 }
 
@@ -1849,7 +1864,7 @@ fn drawActions(a: *App, click: bool) void {
         return;
     };
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const w = 400 * u;
     const row_h = 46 * u;
     const h = 88 * u + row_h * actions_count;
@@ -1945,7 +1960,7 @@ fn drawQuickOptions(a: *App, click: bool) void {
     if (!s.options_open) return;
     const g = &a.g;
     const cfg = &a.cfg;
-    const u = g.h / 720;
+    const u = g.unit();
     const w = 560 * u;
     const row_h = 46 * u;
     const h = 114 * u + row_h * options_count;
@@ -2025,7 +2040,7 @@ fn drawPanel(a: *App) void {
     const panel = panelOf(&a.sel);
     if (panel == 0) return;
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     var buf: [7][96]u8 = undefined;
     var names: [7][32]u8 = undefined;
     const cfg = &a.cfg;
@@ -2210,7 +2225,7 @@ fn drawSkinned(a: *App, overlay_click: bool) void {
             a.sfx(.move);
         }
     }
-    const u = g.h / 720;
+    const u = g.unit();
     if (s.searching) {
         g.panel(10 * u, 8 * u, g.w - 20 * u, 40 * u, "");
         g.fmtTr(26 * u, 18 * u, g.scaled(16), gfx.cyan, "SEARCH: {s}_", .{a.text.items});
@@ -2230,7 +2245,7 @@ fn drawQuery(a: *App, click: bool) void {
     const g = &a.g;
     const s = &a.sel;
     if (s.query) |q| {
-        const u = g.h / 720;
+        const u = g.unit();
         const w = g.w * 0.6;
         const h = g.h * 0.8;
         const qx = (g.w - w) / 2;

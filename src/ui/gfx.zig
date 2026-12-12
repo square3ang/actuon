@@ -1155,7 +1155,7 @@ pub const Gfx = struct {
     }
 
     pub fn panel(g: *Gfx, x: f32, y: f32, w: f32, h: f32, label: []const u8) void {
-        const u = g.h / 720;
+        const u = g.unit();
         g.round(x, y, w, h, 16 * u, plate);
         if (label.len > 0) _ = g.text(label, x + 10 * u, y + 4 * u, g.scaled(12), dim);
     }
@@ -1190,8 +1190,17 @@ pub const Gfx = struct {
         g.state.clip = null;
     }
 
+    pub fn unit(g: *const Gfx) f32 {
+        // Keep text legible on laptops and fit the full layout below 648p.
+        return @min(g.h / 720, @max(0.9, g.h / 900));
+    }
+
+    pub fn bodyInset(g: *const Gfx) f32 {
+        return (g.h - 720 * g.unit()) / 2;
+    }
+
     pub fn scaled(g: *const Gfx, n: f32) u16 {
-        return @intFromFloat(@round(n * g.h / 720));
+        return @intFromFloat(@round(n * g.unit()));
     }
 
     fn fontIndex(size: u16) usize {

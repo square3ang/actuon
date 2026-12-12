@@ -605,7 +605,7 @@ pub fn keyName(code: u16, buf: []u8) []const u8 {
 }
 
 fn drawSlider(s: *State, it: Item, g: *gfx.Gfx, right: f32, y: f32, h: f32, v: f32, on: bool) ?f32 {
-    const u = g.h / 720;
+    const u = g.unit();
     const w = 220 * u;
     const x = right - w - 72 * u;
     const th = 6 * u;
@@ -627,7 +627,7 @@ fn drawSlider(s: *State, it: Item, g: *gfx.Gfx, right: f32, y: f32, h: f32, v: f
 }
 
 fn drawToggle(g: *gfx.Gfx, right: f32, y: f32, h: f32, v: bool, on: bool) void {
-    const u = g.h / 720;
+    const u = g.unit();
     const w = 48 * u;
     const th = 26 * u;
     const ty = y + (h - th) / 2;
@@ -639,7 +639,7 @@ fn drawToggle(g: *gfx.Gfx, right: f32, y: f32, h: f32, v: bool, on: bool) void {
 
 fn drawChoices(g: *gfx.Gfx, right: f32, y: f32, h: f32, names: []const []const u8, picked: usize, on: bool) ?usize {
     var chosen: ?usize = null;
-    const u = g.h / 720;
+    const u = g.unit();
     const cell = 92 * u;
     const ch = 30 * u;
     const x0 = right - cell * @as(f32, @floatFromInt(names.len));
@@ -657,7 +657,7 @@ fn drawChoices(g: *gfx.Gfx, right: f32, y: f32, h: f32, names: []const []const u
 
 fn drawDropValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, value: []const u8, on: bool) void {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const ty = y + (h - 22 * u) / 2;
     const w = @min(g.measure(value, g.scaled(16)), right - x - 330 * u);
     g.chevron(right - 6 * u, y + h / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
@@ -782,7 +782,7 @@ fn chooseDrop(a: *App, i: usize) void {
 }
 
 pub fn drawArrows(g: *gfx.Gfx, left: f32, right: f32, y: f32, h: f32, on: bool) i32 {
-    const u = g.h / 720;
+    const u = g.unit();
     const cy = y + h / 2;
     var step: i32 = 0;
     for ([_]f32{ left, right }, [_]i32{ -1, 1 }) |edge, dir| {
@@ -800,7 +800,7 @@ pub fn drawArrows(g: *gfx.Gfx, left: f32, right: f32, y: f32, h: f32, on: bool) 
 }
 
 fn drawStepper(g: *gfx.Gfx, right: f32, y: f32, h: f32, value: []const u8, on: bool) i32 {
-    const u = g.h / 720;
+    const u = g.unit();
     const ty = y + (h - 22 * u) / 2;
     // Wide enough for the longest beatoraja option name, SELECT TO UNDER.
     g.textCentered(value, right - 110 * u, ty, g.scaled(16), gfx.white);
@@ -809,7 +809,7 @@ fn drawStepper(g: *gfx.Gfx, right: f32, y: f32, h: f32, value: []const u8, on: b
 
 fn drawKeys(a: *App, it: Item, right: f32, y: f32, h: f32, on: bool) void {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const size = g.scaled(12);
     const bh = 26 * u;
     const by = y + (h - bh) / 2;
@@ -834,7 +834,7 @@ fn drawKeys(a: *App, it: Item, right: f32, y: f32, h: f32, on: bool) void {
 fn drawValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, on: bool) void {
     const g = &a.g;
     const cfg = &a.cfg;
-    const u = g.h / 720;
+    const u = g.unit();
     var buf: [64]u8 = undefined;
     const text_y = y + (h - 22 * u) / 2;
     if (a.set.editing == it) {
@@ -992,7 +992,7 @@ fn focusInset(s: *State, y: f32) f32 {
 
 pub fn drawRow(a: *App, x: f32, y: f32, w: f32, h: f32, on: bool) bool {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const hover = g.hit(x, y, w, h);
     const inset = if (on) focusInset(&a.set, y) * u else 0;
     const fill = if (on) gfx.mix(gfx.plate, gfx.accent, 0.2) else if (hover) gfx.slab else gfx.plate;
@@ -1004,7 +1004,7 @@ pub fn drawRow(a: *App, x: f32, y: f32, w: f32, h: f32, on: bool) bool {
 fn drawNav(a: *App, current: Section, nav_w: f32) void {
     const g = &a.g;
     const s = &a.set;
-    const u = g.h / 720;
+    const u = g.unit();
     _ = g.text(tr("Settings"), 30 * u, 18 * u, g.scaled(32), gfx.white);
     var sy = 76 * u;
     for (std.enums.values(Section)) |sec| {
@@ -1032,7 +1032,7 @@ fn drawNav(a: *App, current: Section, nav_w: f32) void {
 fn drawRows(a: *App, current: Section, px: f32, pw: f32, help_y: f32) void {
     const g = &a.g;
     const s = &a.set;
-    const u = g.h / 720;
+    const u = g.unit();
     var y = 72 * u;
     var rows: f32 = 0;
     for (items) |it| {
@@ -1071,7 +1071,7 @@ fn drawRows(a: *App, current: Section, px: f32, pw: f32, help_y: f32) void {
 fn drawHelp(a: *App, help_y: f32) void {
     const g = &a.g;
     const s = &a.set;
-    const u = g.h / 720;
+    const u = g.unit();
     g.rect(0, help_y, g.w, g.h - help_y, gfx.plate);
     g.rect(0, help_y, g.w, u, gfx.rule);
     const help = if (s.picker_for != null)
@@ -1099,7 +1099,7 @@ fn drawHelp(a: *App, help_y: f32) void {
 pub fn draw(a: *App) void {
     const g = &a.g;
     const s = &a.set;
-    const u = g.h / 720;
+    const u = g.unit();
     pollPicker(a);
     if (select.tickTables(a)) say(a, "{s}", .{a.sel.status});
     if (!g.down or s.drop.open or s.editing != null or s.capture_slot != null) s.dragging = null;
@@ -1451,7 +1451,7 @@ fn toggleTableRow(a: *App) void {
 fn drawTableList(a: *App, item_index: usize, x: f32, w: f32, top: f32, bottom: f32) void {
     const g = &a.g;
     const s = &a.set;
-    const u = g.h / 720;
+    const u = g.unit();
     const rh = 40 * u;
     const count = tableRowCount(a);
     s.table_row = @min(s.table_row, count - 1);
@@ -1750,7 +1750,7 @@ test "scaled stepper arrows consume only their own clicks" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var g: gfx.Gfx = .{ .gpa = arena.allocator(), .win = undefined, .max_texture = 0, .h = 1080, .my = 120 };
-    for ([_]f32{ 665, 840, 1005 }, [_]i32{ -1, 0, 1 }) |x, expected| {
+    for ([_]f32{ 665, 670, 840, 1005 }, [_]i32{ 0, -1, 0, 1 }) |x, expected| {
         g.mx = x;
         g.clicked = true;
         try std.testing.expectEqual(expected, drawArrows(&g, 700, 1000, 100, 50, true));

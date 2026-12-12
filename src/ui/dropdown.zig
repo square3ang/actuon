@@ -16,7 +16,7 @@ pub const Drop = struct {
     right: f32 = 0,
 
     pub fn show(d: *Drop, g: *gfx.Gfx, labels: []const []const u8, cursor: usize) void {
-        const u = g.h / 720;
+        const u = g.unit();
         d.w = 160 * u;
         for (labels) |l| d.w = @max(d.w, g.measure(l, g.scaled(16)) + 32 * u);
         d.labels = labels;
@@ -60,7 +60,7 @@ pub const Drop = struct {
     /// Draw last, over the rest. `click` was held back from the rows beneath.
     pub fn draw(d: *Drop, a: *App, click: bool) ?usize {
         const g = &a.g;
-        const u = g.h / 720;
+        const u = g.unit();
         // Mouse activation can happen after the anchor was drawn.
         if (d.right <= 40 * u) return null;
         const row = 30 * u;
@@ -107,7 +107,7 @@ test "a reopened menu waits for its new anchor and can be picked above it" {
     d.anchor(50, 40, 900);
     d.show(&a.g, &.{ "one", "two" }, 0);
     try std.testing.expect(d.draw(a, true) == null and d.open);
-    d.anchor(600, 50, 400);
+    d.anchor(600, 60, 400);
     try std.testing.expectEqual(@as(?usize, 1), d.draw(a, true));
     try std.testing.expect(!d.open);
 }

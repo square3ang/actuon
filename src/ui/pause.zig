@@ -89,7 +89,7 @@ pub fn tick(a: *App) void {
     const p = &a.pause;
     const g = &a.g;
     const now = c.SDL_GetTicks();
-    const u = g.h / 720;
+    const u = g.unit();
     const cx = g.w / 2;
     const cy = g.h / 2;
     if (p.closing_at) |at| {

@@ -586,7 +586,7 @@ pub const App = struct {
             skin_scene.drawLoading(g, a.play_skin.?, &a.skin_state, elapsed);
         } else {
             if (a.want_decide and a.load_skin_at == 0 and a.cfg.skinFor(.decide).len > 0) return;
-            const u = g.h / 720;
+            const u = g.unit();
             g.textCentered(tr("LOADING"), g.w / 2, g.h / 2 - 32 * u, g.scaled(24), gfx.white);
             if (t > 0) {
                 const y = g.h / 2 + 20 * u;
@@ -766,7 +766,7 @@ pub const App = struct {
             a.view.draw(&a.g, s, &a.cfg, status);
         if (a.pause.open) return pause.tick(a);
         if (a.play_skin != null and status.len > 0) {
-            const u = a.g.h / 720;
+            const u = a.g.unit();
             a.g.textRight(status, a.g.w - 22 * u, 52 * u, a.g.scaled(16), gfx.amber);
         }
         if (s.canSkip(snap)) {
@@ -1064,7 +1064,7 @@ pub const App = struct {
 
     fn drawNotice(a: *App) void {
         if (c.SDL_GetTicks() >= a.notice_until) return;
-        const u = a.g.h / 720;
+        const u = a.g.unit();
         const size = a.g.scaled(14);
         const w = a.g.measure(a.notice, size) + 24 * u;
         a.g.panel(a.g.w - w - 12 * u, 12 * u, w, 32 * u, "");
@@ -1100,7 +1100,7 @@ pub const App = struct {
             const now = c.SDL_GetTicks();
             if (a.last_scene != scene_now) a.scene_shown_at = now;
             const age = now - a.scene_shown_at;
-            const travel = (1 - gfx.slowSpace(age)) * a.g.h / 720;
+            const travel = (1 - gfx.slowSpace(age)) * a.g.unit();
             const slide = switch (scene_now) {
                 .select => if (a.select_skin == null) a.g.slide(-48 * travel, 0) else null,
                 .settings, .versus => a.g.slide(48 * travel, 0),

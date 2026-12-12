@@ -282,7 +282,7 @@ fn drawSkinned(a: *App, sk: *@import("../skin/model.zig").Skin) void {
     skin_scene.drawStatic(g, skin, st, shown);
     // Skins have nowhere to put this, so it goes on top, in a corner they rarely fill.
     if (r.ir_used) {
-        const u = g.h / 720;
+        const u = g.unit();
         const size = g.scaled(14);
         var place: [64]u8 = undefined;
         const label = irLabel(r, &place);
@@ -295,21 +295,21 @@ fn drawSkinned(a: *App, sk: *@import("../skin/model.zig").Skin) void {
 
 pub fn drawFrame(a: *App, title: []const u8) void {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const x = g.w * 0.04;
     g.rect(0, 71 * u, g.w, @max(1, u), gfx.rule);
     g.disc(x + 23 * u, 36 * u, 23 * u, if (g.hit(x, 13 * u, 46 * u, 46 * u)) gfx.slab else gfx.plate);
     g.arrow(x + 23 * u, 36 * u, 18 * u, 2 * u, gfx.dim);
     if (g.clickIn(x, 13 * u, 46 * u, 46 * u)) a.click_key = c.SDL_SCANCODE_ESCAPE;
     _ = g.text(title, x + 72 * u, 19 * u, g.scaled(24), gfx.white);
-    g.rect(0, 632 * u, g.w, 88 * u, gfx.plate);
-    g.rect(0, 632 * u, g.w, @max(1, u), gfx.rule);
+    g.rect(0, g.h - 88 * u, g.w, 88 * u, gfx.plate);
+    g.rect(0, g.h - 88 * u, g.w, @max(1, u), gfx.rule);
 }
 
 fn drawRecord(a: *App) void {
     const g = &a.g;
     const r = &a.res;
-    const u = g.h / 720;
+    const u = g.unit();
     var right = g.w * 0.96;
     if (r.ir_used) {
         var place: [64]u8 = undefined;
@@ -336,7 +336,7 @@ fn drawHeadline(a: *App, age: u64, ex: u32) void {
     const g = &a.g;
     const r = &a.res;
     const st = &a.skin_state;
-    const u = g.h / 720;
+    const u = g.unit();
     const x = g.w * 0.04;
     const w = g.w * 0.413;
     const cx = x + w / 2;
@@ -388,7 +388,7 @@ test "the grade stays between a full versus room and the lamp" {
 fn drawJudges(a: *App, age: u64, ex: u32) void {
     const g = &a.g;
     const r = &a.res;
-    const u = g.h / 720;
+    const u = g.unit();
     const sc = &r.snap.score;
     const x = g.w * 0.498;
     const right = g.w * 0.954;
@@ -447,7 +447,7 @@ fn drawJudges(a: *App, age: u64, ex: u32) void {
 fn drawTiming(a: *App, x: f32, y: f32, w: f32, h: f32) void {
     const g = &a.g;
     const t = &a.res.timing;
-    const u = g.h / 720;
+    const u = g.unit();
     if (a.result_skin != null) g.panel(x, y, w, h, "TIMING");
     if (t.hits == 0) return;
     const side = 150 * u;
@@ -479,9 +479,9 @@ fn canRetry(a: *const App) bool {
 
 fn drawActions(a: *App) void {
     const g = &a.g;
-    const u = g.h / 720;
+    const u = g.unit();
     const pad = g.w * 0.04;
-    const y = 649 * u;
+    const y = g.h - 71 * u;
     const h = 54 * u;
     var key_buf: [32]u8 = undefined;
     const guide = select.guideKey(a, a.cfg.p1[0], "Enter", &key_buf);
@@ -499,7 +499,7 @@ fn drawActions(a: *App) void {
 
     const retry = tr("Play again");
     const rw = g.measure(retry, g.scaled(16)) + 80 * u;
-    if (a.res.timing.hits > 0) drawTiming(a, pad + rw + 24 * u, 643 * u, x - pad - rw - 48 * u, 66 * u);
+    if (a.res.timing.hits > 0) drawTiming(a, pad + rw + 24 * u, y - 6 * u, x - pad - rw - 48 * u, 66 * u);
     if (canRetry(a)) {
         g.round(pad, y, rw, h, h / 2, if (g.hit(pad, y, rw, h)) gfx.rule else gfx.slab);
         _ = g.text(retry, pad + 56 * u, y + 16 * u, g.scaled(16), gfx.white);
@@ -524,8 +524,10 @@ pub fn draw(a: *App) void {
     const age = c.SDL_GetTicks() - a.scene_shown_at;
     drawFrame(a, tr("Play result"));
     drawRecord(a);
+    const body = g.slide(0, g.bodyInset());
     drawHeadline(a, age, ex);
     drawJudges(a, age, ex);
+    body.end(g);
     drawActions(a);
 }
 

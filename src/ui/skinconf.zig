@@ -105,7 +105,7 @@ pub fn key(a: *App, sc: c.SDL_Scancode) void {
 pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     const g = &a.g;
     const s = &a.skinconf;
-    const u = g.h / 720;
+    const u = g.unit();
     if (!isOpen(a)) return;
     const back_label = tr("< Back");
     const back_w = g.measure(back_label, g.scaled(13)) + 16 * u;

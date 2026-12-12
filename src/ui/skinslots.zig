@@ -218,7 +218,7 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     ensureStarted(a);
     const g = &a.g;
     const s = &a.skinslots;
-    const u = g.h / 720;
+    const u = g.unit();
     const open_label = tr("Open folder");
     const open_w = g.measure(open_label, g.scaled(13)) + 20 * u;
     const open_x = px + pw - 14 * u - open_w;
