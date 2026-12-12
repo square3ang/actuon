@@ -49,18 +49,13 @@ const RawLevel = struct {
     text: []const u8 = "",
 
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RawLevel {
-        const tok = try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?);
-        return switch (tok) {
-            .string, .allocated_string => |s| .{ .text = s },
-            .number, .allocated_number => |s| .{ .text = s },
-            .object_begin => {
-                try source.skipValue();
-                return .{};
-            },
-            .array_begin => {
-                try source.skipValue();
-                return .{};
-            },
+        const ty = try source.peekNextTokenType();
+        if (ty != .string and ty != .number) {
+            try source.skipValue();
+            return .{};
+        }
+        return switch (try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?)) {
+            .string, .allocated_string, .number, .allocated_number => |s| .{ .text = s },
             else => .{},
         };
     }
@@ -70,13 +65,12 @@ const RawStr = struct {
     text: []const u8 = "",
 
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RawStr {
-        const tok = try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?);
-        return switch (tok) {
+        if (try source.peekNextTokenType() != .string) {
+            try source.skipValue();
+            return .{};
+        }
+        return switch (try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?)) {
             .string, .allocated_string => |s| .{ .text = s },
-            .object_begin, .array_begin => {
-                try source.skipValue();
-                return .{};
-            },
             else => .{},
         };
     }
@@ -474,8 +468,8 @@ test "non-finite level names sort as text and empty courses are not counted" {
     }
 
     const mixed =
-        \\[null, 42, {"md5":"m1","level":1.5,"title":"t","extra":{"nested":[1,2]},"url":123}]
+        \\[null, 42, {"md5":"m1","level":1.5,"title":"t","extra":{"nested":[1,2]},"url":123}, {"md5":"m2","level":{},"title":["a"],"artist":{"k":1},"url":[1,2]}]
     ;
     const r2 = try store(gpa, d, "https://example.com/t2.html", head, mixed);
-    try std.testing.expectEqual(@as(u32, 1), r2.songs);
+    try std.testing.expectEqual(@as(u32, 2), r2.songs);
 }
