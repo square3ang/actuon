@@ -69,7 +69,20 @@ zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/actuon
 ```
 
-Packaging scripts for each OS are in [`packaging/`](packaging). To release, set `.version` in `build.zig.zon` and push the tag `v` plus that version: CI builds the packages into a draft release. Then sign them on your own machine and publish, and the game offers them under Settings, Online:
+Packaging scripts for each OS are in [`packaging/`](packaging). CI runs on Linux. It runs the test suite natively and cross-compiles the player and tests for Windows x64 and macOS 15+ (Apple Silicon). It starts the Windows package under Wine and checks the macOS bundle's library paths and disk image.
+
+To reproduce a cross-build on Ubuntu, install the host tools from the `cross` job in [CI](.github/workflows/ci.yml), then run:
+
+```sh
+target=macos  # or windows
+deps=$(mktemp -d)
+bash packaging/cross-deps.sh "$target" "$deps"
+packaging/"$target"/package.sh "$deps"
+```
+
+The script verifies downloads against `packaging/<target>/deps.sha256` (MSYS2 UCRT64 packages or Homebrew arm64_sequoia bottles). The macOS build also downloads the macOS 26.1 SDK.
+
+To release, set `.version` in `build.zig.zon` and push the tag `v` plus that version: CI builds the packages into a draft release. Then sign them on your own machine and publish, and the game offers them under Settings, Online:
 
 ```sh
 gh release download v1.2.3 --dir out

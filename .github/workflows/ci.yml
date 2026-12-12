@@ -4,7 +4,6 @@ on:
     tags: ['*']
   pull_request:
   workflow_dispatch:
-# Building naga takes minutes, longest on Windows, so each OS caches the binary under .naga.
 # The public half of the release signing key; the packaging scripts build it in.
 env: { NAGA_VERSION: 30.0.1, ACTUON_UPDATE_KEY: "${{ vars.ACTUON_UPDATE_KEY }}", ZIG_VERSION: 0.17.0, ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026 }
 permissions: { contents: read }
@@ -18,13 +17,7 @@ jobs:
       - run: packaging/linux/build-deps.sh
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - name: Zig
-        run: |
-          curl -fsSLo /tmp/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  /tmp/zig.tar.xz" | sha256sum -c -
-          mkdir -p /usr/local/zig
-          tar -xJf /tmp/zig.tar.xz -C /usr/local/zig --strip-components=1
-          ln -sf /usr/local/zig/zig /usr/local/bin/zig
+      - run: sh .github/setup-zig.sh
       # A tag the binary does not report would offer the same update forever.
       - if: github.ref_type == 'tag'
         run: grep -qF ".version = \"${GITHUB_REF_NAME#v}\"" build.zig.zon
@@ -58,14 +51,8 @@ jobs:
     container: archlinux:latest
     steps:
       - run: pacman -Syu --noconfirm git sqlite rust python base-devel pkgconf rclone
-      - name: Zig
-        run: |
-          curl -fsSLo /tmp/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  /tmp/zig.tar.xz" | sha256sum -c -
-          mkdir -p /usr/local/zig
-          tar -xJf /tmp/zig.tar.xz -C /usr/local/zig --strip-components=1
-          ln -sf /usr/local/zig/zig /usr/local/bin/zig
       - uses: actions/checkout@v4
+      - run: sh .github/setup-zig.sh
       - run: zig build tools -Doptimize=ReleaseSafe
       - run: python3 tests/golden_check.py "$PWD/zig-out/bin/chartdump"
       - name: Parser fuzz
@@ -81,55 +68,58 @@ jobs:
         working-directory: web
       - run: python3 tests/ir_e2e.py server/target/release/actuon-ir zig-out/bin/mkreplay tests/charts/stop.bms "$(mktemp -d)"
       - run: python3 tests/backup_check.py server/backup/backup.sh server/target/release/actuon-ir "$(mktemp -d)"
-  macos:
-    runs-on: macos-latest
+  cross:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [macos, windows]
+    env:
+      TARGET: ${{ matrix.target }}
+      WINEDEBUG: -all
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with: { version: 0.17.0 }
-      - run: brew install sdl3 sdl3_ttf portaudio sqlite lua@5.4 libarchive ffmpeg pkgconf spirv-cross dylibbundler
-      # Homebrew keeps these out of the default pkg-config path.
-      - run: echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig:$(brew --prefix lua@5.4)/lib/pkgconfig:$(brew --prefix sqlite)/lib/pkgconfig" >> "$GITHUB_ENV"
-      - id: naga
-        uses: actions/cache@v4
-        with: { path: .naga, key: "naga-${{ env.NAGA_VERSION }}-${{ runner.os }}" }
-      - if: steps.naga.outputs.cache-hit != 'true'
+      - run: sh .github/setup-zig.sh
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends spirv-cross zip zstd
+          if [ "$TARGET" = windows ]; then
+            sudo apt-get install -y --no-install-recommends wine wine64 xvfb xauth
+          else
+            sudo apt-get install -y llvm zlib1g-dev p7zip-full
+            llvm-config --bindir >> "$GITHUB_PATH"
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: .naga
+          key: naga-${{ env.NAGA_VERSION }}-ubuntu-24.04
+          restore-keys: naga-${{ env.NAGA_VERSION }}-ubuntu-22.04
+      - if: hashFiles('.naga/bin/naga') == ''
         run: cargo install naga-cli --version "$NAGA_VERSION" --locked --root .naga
       - run: echo "$PWD/.naga/bin" >> "$GITHUB_PATH"
-      - run: zig build test
-      - run: packaging/macos/package.sh
-      - uses: actions/upload-artifact@v4
-        with: { name: macos, path: "zig-out/package/actuon.dmg\nzig-out/package/actuon-macos.zip", if-no-files-found: error }
-  windows:
-    runs-on: windows-latest
-    defaults: { run: { shell: 'msys2 {0}' } }
-    steps:
-      - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/cache@v4
         with:
-          msystem: UCRT64
-          # setup-zig puts zig on the runner's PATH, which MSYS2 hides by default.
-          path-type: inherit
-          install: >-
-            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-sdl3-ttf
-            mingw-w64-ucrt-x86_64-portaudio-asio mingw-w64-ucrt-x86_64-sqlite3 mingw-w64-ucrt-x86_64-lua54
-            mingw-w64-ucrt-x86_64-libarchive mingw-w64-ucrt-x86_64-ffmpeg zip
-            mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-spirv-cross
-      - run: grep -qa PaAsio_ /ucrt64/bin/libportaudio*.dll
-      - uses: mlugg/setup-zig@v2
-        with: { version: 0.17.0 }
-      - id: naga
-        uses: actions/cache@v4
-        with: { path: .naga, key: "naga-${{ env.NAGA_VERSION }}-${{ runner.os }}" }
-      - if: steps.naga.outputs.cache-hit != 'true'
-        run: cargo install naga-cli --version "$NAGA_VERSION" --locked --root .naga
-      # MSYS2 paths do not survive GITHUB_PATH, so each step adds naga itself.
-      - run: PATH="$PWD/.naga/bin:$PATH" zig build test
-      - run: PATH="$PWD/.naga/bin:$PATH" packaging/windows/package.sh
-      - uses: actions/upload-artifact@v4
+          path: |
+            ${{ runner.temp }}/deps/*.zst
+            ${{ runner.temp }}/deps/*.tgz
+            ${{ runner.temp }}/deps/*.xz
+            ${{ runner.temp }}/deps/*.deb
+          key: cross-${{ matrix.target }}-${{ hashFiles('packaging/cross-deps.sh', format('packaging/{0}/deps.sha256', matrix.target)) }}
+      - run: bash packaging/cross-deps.sh "$TARGET" "$RUNNER_TEMP/deps"
+      - if: matrix.target == 'windows'
+        run: xvfb-run -a packaging/windows/package.sh "$RUNNER_TEMP/deps"
+      - if: matrix.target == 'macos'
+        run: |
+          packaging/macos/package.sh "$RUNNER_TEMP/deps"
+          7z t zig-out/package/actuon.dmg
+      - if: matrix.target == 'macos'
+        uses: actions/upload-artifact@v4
+        with: { name: macos, path: "zig-out/package/actuon.dmg\nzig-out/package/actuon-macos.zip", if-no-files-found: error }
+      - if: matrix.target == 'windows'
+        uses: actions/upload-artifact@v4
         with: { name: windows, path: zig-out/actuon-windows.zip, if-no-files-found: error }
   release:
-    needs: [linux, server, macos, windows]
+    needs: [linux, server, cross]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions: { contents: write }

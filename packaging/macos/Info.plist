@@ -4,8 +4,8 @@
   <key>CFBundleName</key><string>actuon</string>
   <key>CFBundleExecutable</key><string>actuon</string>
   <key>CFBundleIdentifier</key><string>io.github.square3ang.actuon</string>
-  <key>CFBundleVersion</key><string>0.1.0</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSInputMonitoringUsageDescription</key><string>Reads key and controller timing directly for accurate judgement.</string>

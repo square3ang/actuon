@@ -11,9 +11,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = core })).step);
-
     // Always bounds-checked: the IR server feeds it uploads.
     const capi = b.createModule(.{
         .root_source_file = b.path("src/capi_entry.zig"),
@@ -22,7 +19,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .pic = true,
     });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = capi })).step);
     const core_lib = b.addLibrary(.{
         .name = "actuon_core",
         .linkage = .static,
@@ -128,32 +124,38 @@ pub fn build(b: *std.Build) void {
         mod.linkFramework("CoreServices", .{});
         mod.linkFramework("CoreGraphics", .{});
     }
-    // zig does not search MSYS2's default folders; translate-c gets includes only, as -l fails on coff there.
-    if (os == .windows) {
-        const prefix = std.mem.trim(u8, b.run(&.{ "pkg-config", "--variable=prefix", "sdl3" }), "\r\n");
+    const deps = b.option([]const u8, "deps", "Target library prefix for Windows or macOS cross-builds");
+    const direct = os == .windows or (os == .macos and deps != null);
+    if (direct) {
+        const prefix = deps orelse std.mem.trim(u8, b.run(&.{ "pkg-config", "--variable=prefix", "sdl3" }), "\r\n");
         const include: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) };
         mod.addIncludePath(include);
         translate.addIncludePath(include);
         translate.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include", "lua5.4" }) });
-        // By full path: MSYS2's sdl3.pc lists -mwindows, which zig's pkg-config reader refuses, and -l picks the static libraries.
+        if (os == .macos) {
+            mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "sdk/System/Library/Frameworks" }) });
+            mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "sdk/usr/include" }) });
+            mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "sdk/usr/lib" }) });
+        }
+        // Full paths avoid host pkg-config and static archives beside the import libraries.
+        const suffix = if (os == .windows) ".dll.a" else ".dylib";
         for ([_][]const u8{ "portaudio", "SDL3", "SDL3_ttf", "sqlite3", "lua5.4", "archive", "avformat", "avcodec", "avutil", "swscale", "avfilter" }) |lib|
-            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", b.fmt("lib{s}.dll.a", .{lib}) }) });
-    }
-    // Homebrew's portaudio-2.0.pc lists -framework, which zig's pkg-config reader refuses.
-    if (os == .macos) {
+            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", b.fmt("lib{s}{s}", .{ lib, suffix }) }) });
+    } else if (os == .macos) {
+        // Homebrew's portaudio-2.0.pc lists -framework, which zig's pkg-config reader refuses.
         const portaudio = std.mem.trim(u8, b.run(&.{ "pkg-config", "--variable=prefix", "portaudio-2.0" }), "\n");
         const include: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ portaudio, "include" }) };
         mod.addIncludePath(include);
         translate.addIncludePath(include);
         mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ portaudio, "lib" }) });
         mod.linkSystemLibrary("portaudio", .{ .use_pkg_config = .no });
-    } else if (os != .windows) {
+    } else {
         mod.linkSystemLibrary("portaudio-2.0", .{ .use_pkg_config = .force });
         translate.linkSystemLibrary("portaudio-2.0", .{});
     }
     // sdl3-ttf also brings SDL3; naming both links it twice, which macOS refuses at startup.
     const libs = [_][]const u8{ "sdl3-ttf", "sqlite3", "lua5.4", "libarchive", "libavformat", "libavcodec", "libavutil", "libswscale", "libavfilter" };
-    if (os != .windows) {
+    if (!direct) {
         for (libs) |lib| mod.linkSystemLibrary(lib, .{ .use_pkg_config = .force });
         for (libs) |lib| translate.linkSystemLibrary(lib, .{});
     }
@@ -166,5 +168,11 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run actuon").dependOn(&run.step);
 
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+    const test_step = b.step("test", "Run unit tests");
+    const test_build = b.step("test-build", "Compile tests for a foreign target");
+    for ([_]*std.Build.Module{ core, capi, mod }) |module| {
+        const tests = b.addTest(.{ .root_module = module });
+        test_build.dependOn(&tests.step);
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }
