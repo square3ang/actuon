@@ -33,33 +33,39 @@ pub const Replay = struct {
     events: []const sim_mod.Event = &.{},
 };
 
-fn putVar(w: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u64) !void {
+fn putVarAssume(w: *std.ArrayList(u8), v: u64) void {
     var x = v;
-    while (x >= 0x80) : (x >>= 7) try w.append(gpa, @as(u8, @truncate(x)) | 0x80);
-    try w.append(gpa, @truncate(x));
+    while (x >= 0x80) : (x >>= 7) w.appendAssumeCapacity(@as(u8, @truncate(x)) | 0x80);
+    w.appendAssumeCapacity(@truncate(x));
 }
 
 pub fn encode(gpa: std.mem.Allocator, r: Replay) ![]u8 {
-    var w: std.ArrayList(u8) = .empty;
+    // 74-byte fixed header + varint seed/counts + ~4 bytes per event fits typical replays in one alloc.
+    var w: std.ArrayList(u8) = try .initCapacity(gpa, 128 + r.bms_random.len * 2 + r.events.len * 4);
     errdefer w.deinit(gpa);
-    try w.appendSlice(gpa, magic);
-    try w.append(gpa, version);
-    try w.appendSlice(gpa, &r.sha256);
-    try w.append(gpa, @backingInt(r.gauge));
-    try w.append(gpa, @backingInt(r.random) | @backingInt(r.ln_mode) << ln_mode_shift);
-    try w.append(gpa, @backingInt(r.gas) | @backingInt(r.gas_floor) << floor_shift);
-    try w.append(gpa, @backingInt(r.random2) | flip_bit * @as(u8, @intFromBool(r.flip)));
-    try w.append(gpa, @backingInt(r.algorithm));
-    try putVar(&w, gpa, r.seed);
-    try putVar(&w, gpa, r.bms_random.len);
-    for (r.bms_random) |v| try putVar(&w, gpa, @as(u32, @bitCast(v)));
-    try putVar(&w, gpa, r.events.len);
+    w.appendSliceAssumeCapacity(magic);
+    w.appendAssumeCapacity(version);
+    w.appendSliceAssumeCapacity(&r.sha256);
+    w.appendAssumeCapacity(@backingInt(r.gauge));
+    w.appendAssumeCapacity(@backingInt(r.random) | @backingInt(r.ln_mode) << ln_mode_shift);
+    w.appendAssumeCapacity(@backingInt(r.gas) | @backingInt(r.gas_floor) << floor_shift);
+    w.appendAssumeCapacity(@backingInt(r.random2) | flip_bit * @as(u8, @intFromBool(r.flip)));
+    w.appendAssumeCapacity(@backingInt(r.algorithm));
+    putVarAssume(&w, r.seed);
+    putVarAssume(&w, r.bms_random.len);
+    for (r.bms_random) |v| {
+        try w.ensureUnusedCapacity(gpa, 10);
+        putVarAssume(&w, @as(u32, @bitCast(v)));
+    }
+    try w.ensureUnusedCapacity(gpa, 10);
+    putVarAssume(&w, r.events.len);
     var prev: i64 = 0;
     for (r.events) |e| {
+        try w.ensureUnusedCapacity(gpa, 11);
         const delta = e.time_us - prev;
         prev = e.time_us;
-        try putVar(&w, gpa, @as(u64, @bitCast((delta << 1) ^ (delta >> 63))));
-        try w.append(gpa, e.lane | (@as(u8, e.key & 1) << 6) | (@as(u8, @intFromBool(e.down)) << 7));
+        putVarAssume(&w, @as(u64, @bitCast((delta << 1) ^ (delta >> 63))));
+        w.appendAssumeCapacity(e.lane | (@as(u8, e.key & 1) << 6) | (@as(u8, @intFromBool(e.down)) << 7));
     }
     return w.toOwnedSlice(gpa);
 }
@@ -67,14 +73,33 @@ pub fn encode(gpa: std.mem.Allocator, r: Replay) ![]u8 {
 const Reader = struct {
     b: []const u8,
     i: usize = 0,
-    fn byte(r: *Reader) !u8 {
+    inline fn byte(r: *Reader) !u8 {
         if (r.i >= r.b.len) return error.Truncated;
+        const c = r.b[r.i];
         r.i += 1;
-        return r.b[r.i - 1];
+        return c;
     }
-    fn vari(r: *Reader) !u64 {
+    inline fn vari(r: *Reader) !u64 {
+        if (r.i >= r.b.len) return error.Truncated;
+        const first = r.b[r.i];
+        if (first < 0x80) {
+            r.i += 1;
+            return first;
+        }
+        return r.variSlow();
+    }
+    fn variSlow(r: *Reader) !u64 {
         var v: u64 = 0;
         var shift: u7 = 0;
+        if (r.b.len - r.i >= 10) {
+            while (shift < 64) : (shift += 7) {
+                const c = r.b[r.i];
+                r.i += 1;
+                v |= @as(u64, c & 0x7F) << @intCast(shift);
+                if (c & 0x80 == 0) return v;
+            }
+            return error.BadVarint;
+        }
         while (shift < 64) : (shift += 7) {
             const c = try r.byte();
             v |= @as(u64, c & 0x7F) << @intCast(shift);

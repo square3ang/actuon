@@ -1,5 +1,6 @@
 //! Live reports are only shown: the winner is `final_ex`, set only by a verified replay.
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ pub struct Room {
 #[derive(Default)]
 pub struct Rooms {
     rooms: HashMap<String, Room>,
+    user_room: HashMap<i64, String>,
     last_prune: Option<Instant>,
 }
 
@@ -119,20 +121,30 @@ fn player(user: i64, name: &str, now: Instant) -> Player {
 }
 
 impl Rooms {
-    fn prune(&mut self, now: Instant) {
-        self.last_prune = Some(now);
-        self.rooms.retain(|_, room| {
-            room.players
-                .retain(|p| now.duration_since(p.seen) < PLAYER_TIMEOUT);
-            if let Some(first) = room.players.first() {
-                if !room.players.iter().any(|p| p.user == room.host) {
-                    room.host = first.user;
-                }
+    fn prune_room(room: &mut Room, user_room: &mut HashMap<i64, String>, now: Instant) -> bool {
+        room.players.retain(|p| {
+            if now.duration_since(p.seen) < PLAYER_TIMEOUT {
                 true
             } else {
+                user_room.remove(&p.user);
                 false
             }
         });
+        if let Some(first) = room.players.first() {
+            if !room.players.iter().any(|p| p.user == room.host) {
+                room.host = first.user;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.last_prune = Some(now);
+        let user_room = &mut self.user_room;
+        self.rooms
+            .retain(|_, room| Self::prune_room(room, user_room, now));
     }
 
     fn prune_if_due(&mut self, now: Instant) {
@@ -163,6 +175,7 @@ impl Rooms {
         if self.rooms.len() >= MAX_ROOMS || self.rooms.contains_key(&code) {
             return Err(RoomError::TooMany);
         }
+        self.user_room.insert(user, code.clone());
         self.rooms.insert(
             code,
             Room {
@@ -187,7 +200,12 @@ impl Rooms {
         name: &str,
         now: Instant,
     ) -> Result<(), RoomError> {
-        self.prune(now);
+        self.prune_if_due(now);
+        if let Some(room) = self.rooms.get_mut(code) {
+            if !Self::prune_room(room, &mut self.user_room, now) {
+                self.rooms.remove(code);
+            }
+        }
         let room = self.rooms.get(code).ok_or(RoomError::NotFound)?;
         if !room.players.iter().any(|p| p.user == user) {
             if room.players.len() >= MAX_PLAYERS {
@@ -202,20 +220,29 @@ impl Rooms {
                 joined.done = true;
             }
             room.players.push(joined);
+            self.user_room.insert(user, code.to_string());
         }
         Ok(())
     }
 
     pub fn leave(&mut self, user: i64) {
-        self.rooms.retain(|_, room| {
+        let Some(code) = self.user_room.remove(&user) else {
+            return;
+        };
+        let empty = if let Some(room) = self.rooms.get_mut(&code) {
             room.players.retain(|p| p.user != user);
             if room.host == user {
                 if let Some(first) = room.players.first() {
                     room.host = first.user;
                 }
             }
-            !room.players.is_empty()
-        });
+            room.players.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.rooms.remove(&code);
+        }
     }
 
     fn room_of_host(&mut self, code: &str, user: i64) -> Result<&mut Room, RoomError> {
@@ -278,13 +305,13 @@ impl Rooms {
         Ok(())
     }
 
-    pub fn report(
+    pub fn report_json(
         &mut self,
         code: &str,
         user: i64,
         r: &Report,
         now: Instant,
-    ) -> Result<Value, RoomError> {
+    ) -> Result<String, RoomError> {
         self.prune_if_due(now);
         let room = self.rooms.get_mut(code).ok_or(RoomError::NotFound)?;
         let current = room.round;
@@ -294,12 +321,28 @@ impl Rooms {
             .find(|p| p.user == user)
             .ok_or(RoomError::NotFound)?;
         p.apply(r, current, now);
-        Ok(view(code, room, user, now))
+        Ok(view_json(code, room, user, now))
     }
 
-    pub fn view_of(&self, code: &str, user: i64, now: Instant) -> Result<Value, RoomError> {
+    pub fn view_of_json(&self, code: &str, user: i64, now: Instant) -> Result<String, RoomError> {
         let room = self.rooms.get(code).ok_or(RoomError::NotFound)?;
-        Ok(view(code, room, user, now))
+        Ok(view_json(code, room, user, now))
+    }
+
+    #[cfg(test)]
+    pub fn report(
+        &mut self,
+        code: &str,
+        user: i64,
+        r: &Report,
+        now: Instant,
+    ) -> Result<Value, RoomError> {
+        Ok(serde_json::from_str(&self.report_json(code, user, r, now)?).expect("valid room json"))
+    }
+
+    #[cfg(test)]
+    pub fn view_of(&self, code: &str, user: i64, now: Instant) -> Result<Value, RoomError> {
+        Ok(serde_json::from_str(&self.view_of_json(code, user, now)?).expect("valid room json"))
     }
 
     /// Only the replay check calls this. The seed ties a replay to this round and the first counts, so no old best or retry wins.
@@ -321,20 +364,67 @@ impl Rooms {
     }
 }
 
-fn view(code: &str, room: &Room, me: i64, now: Instant) -> Value {
-    let players: Vec<Value> = room
-        .players
-        .iter()
-        .map(|p| {
-            json!({"id": p.user as u32, "name": p.name, "you": p.user == me, "host": p.user == room.host, "has_chart": p.has_chart, "ex": p.ex, "judged": p.judged, "gauge": p.gauge, "done": p.done, "final_ex": p.final_ex})
-        })
-        .collect();
+#[derive(serde::Serialize)]
+struct PlayerView<'a> {
+    id: u32,
+    name: &'a str,
+    you: bool,
+    host: bool,
+    has_chart: bool,
+    ex: u32,
+    judged: u32,
+    gauge: f32,
+    done: bool,
+    final_ex: Option<u32>,
+}
+
+#[derive(serde::Serialize)]
+struct RoomView<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    code: &'a str,
+    sha256: &'a str,
+    title: &'a str,
+    round: u32,
+    seed: String,
+    starts_in_ms: Option<u64>,
+    host: bool,
+    players: Vec<PlayerView<'a>>,
+}
+
+fn view_json(code: &str, room: &Room, me: i64, now: Instant) -> String {
+    let mut players = Vec::with_capacity(room.players.len());
+    for p in &room.players {
+        players.push(PlayerView {
+            id: p.user as u32,
+            name: &p.name,
+            you: p.user == me,
+            host: p.user == room.host,
+            has_chart: p.has_chart,
+            ex: p.ex,
+            judged: p.judged,
+            gauge: p.gauge,
+            done: p.done,
+            final_ex: p.final_ex,
+        });
+    }
     // A delay, not a time: the clients' clocks are not this server's.
     let starts_in = room
         .starts_at
         .filter(|at| *at > now)
         .map(|at| at.duration_since(now).as_millis() as u64);
-    json!({"type": "room", "code": code, "sha256": room.sha256, "title": room.title, "round": room.round, "seed": room.seed.to_string(), "starts_in_ms": starts_in, "host": room.host == me, "players": players})
+    let view = RoomView {
+        kind: "room",
+        code,
+        sha256: &room.sha256,
+        title: &room.title,
+        round: room.round,
+        seed: room.seed.to_string(),
+        starts_in_ms: starts_in,
+        host: room.host == me,
+        players,
+    };
+    serde_json::to_string(&view).expect("room view serialization is infallible")
 }
 
 #[cfg(test)]

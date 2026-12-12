@@ -58,8 +58,10 @@ const LaneState = struct {
     ln_start_dur: i64 = 0,
     down: [2]bool = .{ false, false },
     pass_cursor: u32 = 0,
+    miss_cursor: u32 = 0,
     mark: u32 = 0,
     scratch: i8 = -1,
+    needs_pass: bool = false,
 };
 
 const no_time = std.math.minInt(i64);
@@ -88,9 +90,11 @@ pub const Sim = struct {
     notes: []Note,
     /// 0 = unjudged, else judge + 1. Only the sim's thread touches it; render draws from a copy taken under a lock.
     state: []u8,
+    lane_buf: []u32,
     lane_notes: [types.max_lanes][]u32,
     lanes: [types.max_lanes]LaneState = @splat(.{}),
     lane_count: u8,
+    active_hcn: u8 = 0,
     sckey: [2]u8 = .{ 0, 0 },
     judge_w: [5]windows.Window,
     end_w: [4]windows.Window,
@@ -98,6 +102,7 @@ pub const Sim = struct {
     judge_end: i64,
     prev_t: i64 = -1,
     grid_t: i64 = 0,
+    next_grid: i64 = 0,
     gauges: [gauge_mod.count]gauge_mod.Gauge,
     gauge_type: gauge_mod.Type,
     gas: options.Gas,
@@ -135,10 +140,13 @@ pub const Sim = struct {
         const state = try gpa.alloc(u8, notes.len);
         errdefer gpa.free(state);
         @memset(state, 0);
+        const lane_buf = try gpa.alloc(u32, chart.notes.len);
+        errdefer gpa.free(lane_buf);
         const keys = chart.mode.keys();
         s.* = .{
             .notes = notes,
             .state = state,
+            .lane_buf = lane_buf,
             .lane_notes = @splat(&.{}),
             .lane_count = keys,
             .judge_w = windows.create(5, windows.note_base, chart.judgerank),
@@ -168,19 +176,28 @@ pub const Sim = struct {
         var counts: [types.max_lanes]u32 = @splat(0);
         // Dropped ends stay off the lanes, so only `processing` and the CN miss pass reach them.
         for (chart.notes) |n| counts[n.lane] += 1;
-        errdefer for (s.lane_notes) |l| gpa.free(l);
-        for (0..keys) |l| s.lane_notes[l] = try gpa.alloc(u32, counts[l]);
+        var off: usize = 0;
+        for (0..keys) |l| {
+            s.lane_notes[l] = lane_buf[off .. off + counts[l]];
+            off += counts[l];
+        }
         @memset(&counts, 0);
         for (chart.notes, 0..) |n, i| {
             s.lane_notes[n.lane][counts[n.lane]] = @intCast(i);
             counts[n.lane] += 1;
+            if (n.kind == .mine or ((n.kind == .ln_start or n.kind == .ln_end) and n.ln_type == .hcn)) {
+                s.lanes[n.lane].needs_pass = true;
+            }
         }
-        for (0..keys) |l| s.lanes[l].scratch = chart.mode.scratchOf(@intCast(l));
+        for (0..keys) |l| {
+            s.lanes[l].scratch = chart.mode.scratchOf(@intCast(l));
+            if (s.autoLane(&s.lanes[l])) s.lanes[l].needs_pass = true;
+        }
         return s;
     }
 
     pub fn destroy(s: *Sim) void {
-        for (s.lane_notes) |l| if (l.len > 0) s.gpa.free(l);
+        s.gpa.free(s.lane_buf);
         s.gpa.free(s.notes);
         s.gpa.free(s.state);
         s.gpa.destroy(s);
@@ -246,11 +263,118 @@ pub const Sim = struct {
         if (s.gauge().value == 0 and s.gas != .continue_play) s.failed = true;
     }
 
+    fn gridCeil(ts: i64, floor_tick: i64) i64 {
+        if (ts <= floor_tick) return floor_tick;
+        if (ts > std.math.maxInt(i64) - 999) return std.math.maxInt(i64);
+        return @divFloor(ts + 999, 1000) * 1000;
+    }
+
+    fn skipDoneMiss(s: *const Sim, ls: *LaneState, list: []const u32) void {
+        while (ls.miss_cursor < list.len) {
+            const idx = list[ls.miss_cursor];
+            const n = s.notes[idx];
+            if (s.state[idx] != 0 or n.kind == .mine or (n.kind == .ln_end and n.ln_type == .ln)) {
+                ls.miss_cursor += 1;
+            } else break;
+        }
+    }
+
+    fn nextEventGrid(s: *Sim) i64 {
+        const min_tick = s.grid_t + 1000;
+        // First tick has prev_t = -1 != grid_t and runs initial checkFailed.
+        if (s.prev_t != s.grid_t) return min_tick;
+        const bad_late = s.judge_w[3][0];
+        var next: i64 = std.math.maxInt(i64);
+        for (0..s.lane_count) |l| {
+            const ls = &s.lanes[l];
+            const list = s.lane_notes[l];
+            if (ls.needs_pass) {
+                if (!s.autoLane(ls)) {
+                    while (ls.pass_cursor < list.len) {
+                        const n = s.notes[list[ls.pass_cursor]];
+                        if (n.kind == .mine or ((n.kind == .ln_start or n.kind == .ln_end) and n.ln_type == .hcn)) break;
+                        ls.pass_cursor += 1;
+                    }
+                }
+                if (ls.pass_cursor < list.len) {
+                    const g = gridCeil(s.notes[list[ls.pass_cursor]].time_us, min_tick);
+                    if (g < next) next = g;
+                }
+            }
+            if (ls.passing >= 0) {
+                const want_inc = pressed(ls) or s.autoLane(ls) or endHeld(s, ls);
+                if (want_inc != ls.increase) return min_tick;
+                if (s.state[@intCast(ls.passing)] != 0) {
+                    const ticks = if (ls.increase)
+                        @divFloor(hcn_duration - ls.passing_count, 1000) + 1
+                    else
+                        @divFloor(hcn_duration + ls.passing_count, 1000) + 1;
+                    const g = s.grid_t + @max(ticks, 1) * 1000;
+                    if (g < next) next = g;
+                }
+            }
+            if (ls.processing >= 0) {
+                const proc = s.notes[@intCast(ls.processing)];
+                if (ls.release_time != no_time) {
+                    const g = gridCeil(ls.release_time, min_tick);
+                    if (g < next) next = g;
+                } else if (proc.ln_type == .ln) {
+                    const g = gridCeil(proc.time_us + 1, min_tick);
+                    if (g < next) next = g;
+                }
+            }
+            s.skipDoneMiss(ls, list);
+            var mi: usize = ls.miss_cursor;
+            while (mi < list.len) : (mi += 1) {
+                const idx = list[mi];
+                const n = s.notes[idx];
+                if (s.state[idx] != 0 or n.kind == .mine or (n.kind == .ln_end and n.ln_type == .ln)) continue;
+                if (n.kind == .ln_start and n.ln_type == .ln and ls.processing == n.pair) continue;
+                const g = gridCeil(n.time_us - bad_late + 1, min_tick);
+                if (g < next) next = g;
+                break;
+            }
+            if (next == min_tick) return min_tick;
+        }
+        return next;
+    }
+
+    fn fastForwardHcn(s: *Sim, dt: i64) void {
+        if (s.active_hcn == 0 or dt == 0) return;
+        for (0..s.lane_count) |l| {
+            const ls = &s.lanes[l];
+            if (ls.passing < 0 or s.state[@intCast(ls.passing)] == 0) continue;
+            if (ls.increase) ls.passing_count += dt else ls.passing_count -= dt;
+        }
+    }
+
     /// Steps the absolute 1 ms grid, so call cadence cannot change the outcome.
     pub fn advance(s: *Sim, t: i64) void {
-        while (s.grid_t + 1000 <= t and !s.failed) {
-            s.grid_t += 1000;
-            s.step(s.grid_t);
+        if (s.failed or s.grid_t + 1000 > t) return;
+        const target = s.grid_t + @divFloor(t - s.grid_t, 1000) * 1000;
+        if (s.next_grid > target and s.active_hcn == 0 and s.prev_t == s.grid_t) {
+            s.grid_t = target;
+            s.prev_t = target;
+            return;
+        }
+        while (s.grid_t < target and !s.failed) {
+            const next_ev = if (s.next_grid > s.grid_t) s.next_grid else s.nextEventGrid();
+            if (next_ev > target) {
+                s.fastForwardHcn(target - s.grid_t);
+                s.grid_t = target;
+                s.prev_t = target;
+                s.next_grid = next_ev;
+                break;
+            }
+            const silent = next_ev - 1000;
+            if (silent > s.grid_t) {
+                s.fastForwardHcn(silent - s.grid_t);
+                s.grid_t = silent;
+                s.prev_t = silent;
+            }
+            s.grid_t = next_ev;
+            s.step(next_ev);
+            s.next_grid = 0;
         }
     }
 
@@ -267,11 +391,12 @@ pub const Sim = struct {
         if (ev.down) s.onPress(ev.lane, key, ev.time_us) else s.onRelease(ev.lane, key, ev.time_us);
         s.endPhase(ev.time_us);
         s.checkFailed();
+        s.next_grid = 0;
     }
 
     fn step(s: *Sim, t: i64) void {
-        for (0..s.lane_count) |l| s.passPhase(@intCast(l), t);
-        s.hcnPhase(t);
+        for (0..s.lane_count) |l| if (s.lanes[l].needs_pass) s.passPhase(@intCast(l), t);
+        if (s.active_hcn > 0) s.hcnPhase(t);
         s.prev_t = t;
         s.endPhase(t);
         s.checkFailed();
@@ -289,9 +414,11 @@ pub const Sim = struct {
                 .ln_start, .ln_end => {
                     if (n.ln_type == .hcn) {
                         if (n.kind == .ln_end) {
+                            if (ls.passing >= 0) s.active_hcn -= 1;
                             ls.passing = -1;
                             ls.passing_count = 0;
                         } else if (n.pair >= 0 and s.notes[@intCast(n.pair)].time_us >= n.time_us) {
+                            if (ls.passing < 0) s.active_hcn += 1;
                             ls.passing = @intCast(idx);
                         }
                     }
@@ -603,15 +730,16 @@ pub const Sim = struct {
                 }
             }
 
-            s.moveMark(lane);
             const list = s.lane_notes[l];
-            var i: usize = ls.mark;
+            s.skipDoneMiss(ls, list);
+            var i: usize = ls.miss_cursor;
             while (i < list.len) : (i += 1) {
                 const idx: i32 = @intCast(list[i]);
                 const n = s.notes[@intCast(idx)];
                 if (!(n.time_us < t + w[3][0])) break;
                 const mj = n.time_us - t;
                 const st = s.state[@intCast(idx)];
+                var held_ln = false;
                 switch (n.kind) {
                     .normal => if (st == 0) s.judgeNote(lane, idx, 4, mj, true),
                     .ln_start => if (st == 0) {
@@ -620,6 +748,8 @@ pub const Sim = struct {
                             s.judgeNote(lane, n.pair, 4, mj, true);
                         } else if (ls.processing != n.pair) {
                             s.judgeNote(lane, idx, 4, mj, true);
+                        } else {
+                            held_ln = true;
                         }
                     },
                     .ln_end => if (st == 0 and n.ln_type != .ln) {
@@ -631,6 +761,7 @@ pub const Sim = struct {
                     },
                     .mine => {},
                 }
+                if (i == ls.miss_cursor and !held_ln) ls.miss_cursor += 1;
             }
         }
     }
@@ -1169,4 +1300,58 @@ test "empty-press keysound picks the latest eligible note before press time" {
     s.input(.{ .time_us = 16_000_000, .lane = 0, .down = true });
     s.input(.{ .time_us = 16_000_100, .lane = 0, .down = false });
     try testing.expectEqual(@as(i32, 3), lastSound(s));
+}
+
+test "event-skipping advance matches 1ms stepping across normal, LN, CN, HCN, mines and GAS" {
+    const cases = [_]struct { ln_hdr: []const u8, gas: options.Gas, auto: bool }{
+        .{ .ln_hdr = "", .gas = .none, .auto = false },
+        .{ .ln_hdr = "#LNMODE 2\n", .gas = .select_to_under, .auto = false },
+        .{ .ln_hdr = "#LNMODE 3\n", .gas = .best_clear, .auto = false },
+        .{ .ln_hdr = "#LNMODE 3\n", .gas = .none, .auto = true },
+    };
+    for (cases) |tc| {
+        const src = try std.mem.concat(testing.allocator, u8, &.{
+            "#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n",
+            tc.ln_hdr,
+            "#00111:01000100\n#00112:00010001\n#001D1:00010000\n#00251:01000000\n#00451:01000000\n#00511:0101\n",
+        });
+        defer testing.allocator.free(src);
+        var c = try chartFrom(src);
+        defer c.deinit();
+        const cfg: Config = .{ .gauge = .exhard, .gas = tc.gas, .autoplay = tc.auto };
+        const fast = try Sim.create(testing.allocator, &c, cfg);
+        defer fast.destroy();
+        const slow = try Sim.create(testing.allocator, &c, cfg);
+        defer slow.destroy();
+        const evs = [_]Event{
+            .{ .time_us = c.notes[0].time_us + 5000, .lane = c.notes[0].lane, .down = true },
+            .{ .time_us = c.notes[0].time_us + 25000, .lane = c.notes[0].lane, .down = false },
+            .{ .time_us = 4_000_000, .lane = 0, .down = true },
+            .{ .time_us = 5_000_000, .lane = 0, .down = false },
+            .{ .time_us = 6_000_000, .lane = 0, .down = true },
+            .{ .time_us = 8_000_000, .lane = 0, .down = false },
+        };
+        const end_t = c.last_time_us + 2_000_000;
+        if (!tc.auto) {
+            for (evs) |e| fast.input(e);
+            var idx: usize = 0;
+            var t: i64 = 1000;
+            while (t <= end_t) : (t += 1000) {
+                while (idx < evs.len and evs[idx].time_us < t) : (idx += 1) slow.input(evs[idx]);
+                slow.advance(t);
+            }
+            while (idx < evs.len) : (idx += 1) slow.input(evs[idx]);
+        } else {
+            var t: i64 = 1000;
+            while (t <= end_t) : (t += 1000) slow.advance(t);
+        }
+        fast.advance(end_t);
+        slow.advance(end_t);
+        try testing.expectEqual(slow.score, fast.score);
+        try testing.expectEqual(slow.failed, fast.failed);
+        try testing.expectEqual(slow.gauge_type, fast.gauge_type);
+        try testing.expectEqual(slow.clear(true), fast.clear(true));
+        for (slow.gauges, fast.gauges) |sg, fg| try testing.expectEqual(sg.value, fg.value);
+        try testing.expectEqualSlices(u8, slow.state, fast.state);
+    }
 }

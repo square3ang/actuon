@@ -11,12 +11,15 @@ use hyper::header::{CONNECTION, CONTENT_TYPE, UPGRADE};
 use hyper::{Method, Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+#[cfg(test)]
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::IpAddr;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,6 +49,7 @@ const MAX_BODIES: usize = 64;
 const BODY_TIMEOUT: Duration = Duration::from_secs(150);
 /// A real chart takes far less: about 500 bytes a note.
 const CHILD_MEMORY_BYTES: libc::rlim_t = 1 << 30;
+const SCORE_ORDER: &str = "s.ex DESC, s.date, s.user";
 const RANK_ORDER: &str = "ORDER BY s.verified DESC, s.ex DESC, s.date, s.user";
 
 const SCHEMA: &str = "
@@ -55,13 +59,15 @@ CREATE TABLE IF NOT EXISTS chart(sha256 TEXT PRIMARY KEY, title TEXT NOT NULL DE
 CREATE TABLE IF NOT EXISTS score(
   user INTEGER NOT NULL, sha256 TEXT NOT NULL, clear INTEGER NOT NULL, ex INTEGER NOT NULL, max_combo INTEGER NOT NULL, miss INTEGER NOT NULL,
   notes INTEGER NOT NULL, gauge_type INTEGER NOT NULL, date INTEGER NOT NULL, PRIMARY KEY(user, sha256));
-CREATE INDEX IF NOT EXISTS score_rank ON score(sha256, ex DESC);
+DROP INDEX IF EXISTS score_rank;
+CREATE INDEX IF NOT EXISTS score_board ON score(sha256, ex DESC, date ASC, user ASC, clear);
 CREATE INDEX IF NOT EXISTS score_date ON score(date DESC);
 CREATE TABLE IF NOT EXISTS rival(user INTEGER NOT NULL, rival INTEGER NOT NULL, PRIMARY KEY(user, rival));
 CREATE TABLE IF NOT EXISTS claim(
   user INTEGER NOT NULL, sha256 TEXT NOT NULL, clear INTEGER NOT NULL, ex INTEGER NOT NULL, max_combo INTEGER NOT NULL, miss INTEGER NOT NULL,
   date INTEGER NOT NULL, PRIMARY KEY(user, sha256));
-CREATE INDEX IF NOT EXISTS claim_rank ON claim(sha256, ex DESC);
+DROP INDEX IF EXISTS claim_rank;
+CREATE INDEX IF NOT EXISTS claim_board ON claim(sha256, ex DESC, date ASC, user ASC, clear);
 CREATE TABLE IF NOT EXISTS attempt(key TEXT PRIMARY KEY, expires INTEGER NOT NULL, count INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS attempt_expires ON attempt(expires);
 DROP VIEW IF EXISTS best;
@@ -210,7 +216,11 @@ impl From<std::io::Error> for ApiError {
     }
 }
 
-type ApiResult = Result<Value, ApiError>;
+type ApiResult = Result<String, ApiError>;
+
+fn json_ok<T: Serialize>(v: &T) -> ApiResult {
+    serde_json::to_string(v).map_err(|_| ApiError::new(500, "internal error"))
+}
 
 fn now() -> i64 {
     SystemTime::now()
@@ -220,7 +230,13 @@ fn now() -> i64 {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0xf) as usize] as char);
+    }
+    out
 }
 
 fn valid_sha(s: &str) -> bool {
@@ -265,14 +281,20 @@ fn body_slot(ctx: &Ctx, limit: usize) -> Result<OwnedSemaphorePermit, ApiError> 
         .map_err(|_| ApiError::new(503, "server is busy"))
 }
 
-async fn resolve_body_limit<B>(req: &Request<B>, pool: &Arc<Pool>) -> Result<usize, ApiError> {
+async fn resolve_body_limit<B>(
+    req: &Request<B>,
+    pool: &Arc<Pool>,
+) -> Result<(usize, Option<i64>), ApiError> {
     let limit = body_limit(req.method(), req.uri().path(), true);
+    let mut authed_user = None;
     if limit > MAX_JSON {
         let header = header_of(req, "Authorization");
-        pool.run(move |db| auth_header(header.as_deref(), db))
-            .await??;
+        authed_user = Some(
+            pool.run(move |db| auth_header(header.as_deref(), db))
+                .await??,
+        );
     }
-    Ok(limit)
+    Ok((limit, authed_user))
 }
 
 /// The permit must live as long as the body.
@@ -280,8 +302,8 @@ async fn read_body(
     req: Request<Incoming>,
     ctx: &Ctx,
     pool: &Arc<Pool>,
-) -> Result<(Req, OwnedSemaphorePermit), ApiError> {
-    let limit = resolve_body_limit(&req, pool).await?;
+) -> Result<(Req, OwnedSemaphorePermit, Option<i64>), ApiError> {
+    let (limit, authed_user) = resolve_body_limit(&req, pool).await?;
     let permit = body_slot(ctx, limit)?;
     let (head, body) = req.into_parts();
     let body = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect())
@@ -295,7 +317,7 @@ async fn read_body(
             }
         })?
         .to_bytes();
-    Ok((Request::from_parts(head, body), permit))
+    Ok((Request::from_parts(head, body), permit, authed_user))
 }
 
 fn url_of<B>(req: &Request<B>) -> &str {
@@ -312,8 +334,12 @@ fn auth_header(header: Option<&str>, db: &Connection) -> Result<i64, ApiError> {
         .ok_or(ApiError::new(401, "bad token"))
 }
 
+fn header_str<'a, B>(req: &'a Request<B>, name: &'static str) -> Option<&'a str> {
+    req.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
 fn auth<B>(req: &Request<B>, db: &Connection) -> Result<i64, ApiError> {
-    auth_header(header_of(req, "Authorization").as_deref(), db)
+    auth_header(header_str(req, "Authorization"), db)
 }
 
 /// Only nginx reaches this port and it sets X-Real-IP (docs/ir.md). An IPv6 client owns a whole /64,
@@ -332,12 +358,25 @@ fn client_key(real_ip: Option<&str>, peer: Option<IpAddr>, v6_segments: usize) -
 
 fn client_of(req: &Req, v6_segments: usize) -> String {
     client_key(
-        header_of(req, "X-Real-IP").as_deref(),
+        header_str(req, "X-Real-IP"),
         req.extensions().get::<IpAddr>().copied(),
         v6_segments,
     )
 }
 
+fn query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let (_, q) = url.split_once('?')?;
+    for kv in q.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn query_of(url: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     if let Some((_, q)) = url.split_once('?') {
@@ -427,7 +466,7 @@ async fn register(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
             params![name, pass, token_hash(&token)],
         )
         .map_err(name_conflict)?;
-        Ok(json!({"token": token}))
+        Ok(json!({"token": token}).to_string())
     })
     .await?
 }
@@ -456,9 +495,10 @@ fn rename(req: &Req, db: &Connection) -> ApiResult {
             "name must be 1-32 letters, digits or _ - . /",
         ));
     }
-    db.execute("UPDATE user SET name=?1 WHERE id=?2", params![q.name, user])
+    db.prepare_cached("UPDATE user SET name=?1 WHERE id=?2")?
+        .execute(params![q.name, user])
         .map_err(name_conflict)?;
-    Ok(json!({"name": q.name}))
+    Ok(json!({"name": q.name}).to_string())
 }
 
 /// In the database, so a restart or a second instance does not reset the counts. An unsalted hash only fixes the key's
@@ -536,7 +576,8 @@ async fn login(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
         .run(move |db| {
             login_throttle(db, &ip64, &ip48, &name)?;
             let row = db
-                .query_row("SELECT id, pass FROM user WHERE name=?1", [&name], |r| {
+                .prepare_cached("SELECT id, pass FROM user WHERE name=?1")?
+                .query_row([&name], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })
                 .optional()?;
@@ -554,27 +595,26 @@ async fn login(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
     .await?;
     pool.run(move |db| {
         let token = new_token()?;
-        db.execute(
-            "UPDATE user SET token=?1 WHERE id=?2",
-            params![token_hash(&token), id],
-        )?;
-        Ok(json!({"token": token}))
+        db.prepare_cached("UPDATE user SET token=?1 WHERE id=?2")?
+            .execute(params![token_hash(&token), id])?;
+        Ok(json!({"token": token}).to_string())
     })
     .await?
 }
 
-fn format_of(query: &HashMap<String, String>) -> Result<u8, ApiError> {
-    query
-        .get("format")
+fn format_of(url: &str) -> Result<u8, ApiError> {
+    query_param(url, "format")
         .and_then(|f| f.parse().ok())
         .filter(|f| (1..=3).contains(f))
         .ok_or(ApiError::new(400, "format must be 1, 2 or 3"))
 }
 
+const MAX_CHILD_STDOUT: usize = 64 << 10;
+
 /// Runs this binary as a child: a chart that crashes or hangs the parser must not take the server down.
 fn run_child(
     args: &[std::ffi::OsString],
-    input: &[u8],
+    input: Bytes,
     rejected: &str,
 ) -> Result<String, ApiError> {
     let exe = std::env::current_exe()?;
@@ -588,39 +628,90 @@ fn run_child(
         .stdin
         .take()
         .ok_or(ApiError::new(500, "internal error"))?;
-    let bytes = input.to_vec();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&bytes);
-    });
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let _ = writer.join();
-            if !status.success() {
-                return Err(ApiError::new(422, rejected));
-            }
-            let mut out = String::new();
-            child
-                .stdout
-                .take()
-                .ok_or(ApiError::new(500, "internal error"))?
-                .read_to_string(&mut out)?;
-            return Ok(out);
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or(ApiError::new(500, "internal error"))?;
+    let writer = if input.len() <= 60_000 {
+        let _ = stdin.write_all(&input);
+        drop(stdin);
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        }))
+    };
+    let abort = |child: &mut std::process::Child, writer: Option<std::thread::JoinHandle<()>>| {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(w) = writer {
+            let _ = w.join();
         }
-        if started.elapsed() > VERIFY_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
+    };
+    let started = Instant::now();
+    let mut out = Vec::with_capacity(256);
+    let mut chunk = [0u8; 4096];
+    let fd = stdout.as_raw_fd();
+    loop {
+        let rem = VERIFY_TIMEOUT.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            abort(&mut child, writer);
             return Err(ApiError::new(422, "verification timed out"));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: pfd points to one valid pollfd for the duration of the syscall.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            abort(&mut child, writer);
+            return Err(ApiError::new(500, "internal error"));
+        }
+        if rc == 0 {
+            continue;
+        }
+        let n = stdout.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > MAX_CHILD_STDOUT {
+            abort(&mut child, writer);
+            return Err(ApiError::new(422, rejected));
+        }
+        out.extend_from_slice(&chunk[..n]);
     }
+    let mut backoff = Duration::from_micros(100);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > VERIFY_TIMEOUT {
+            abort(&mut child, writer);
+            return Err(ApiError::new(422, "verification timed out"));
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(5));
+    };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    if !status.success() {
+        return Err(ApiError::new(422, rejected));
+    }
+    String::from_utf8(out).map_err(|_| ApiError::new(422, rejected))
 }
 
 /// The upload is the chart then the replay.
 fn verify_isolated(
     format: u8,
     chart_len: usize,
-    upload: &[u8],
+    upload: Bytes,
 ) -> Result<(core::ChartInfo, core::Verified), ApiError> {
     let rejected = "chart or replay could not be verified";
     let args = [
@@ -632,27 +723,45 @@ fn verify_isolated(
         .map_err(|_| ApiError::new(422, rejected))
 }
 
-async fn submit(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>, sha: String) -> ApiResult {
+#[derive(Serialize)]
+struct SubmitResp {
+    clear: u8,
+    ex: u32,
+    max_combo: u32,
+    miss: u32,
+    notes: u32,
+    prev_rank: i64,
+}
+
+async fn submit(
+    req: Req,
+    ctx: Arc<Ctx>,
+    pool: Arc<Pool>,
+    sha: String,
+    authed_user: Option<i64>,
+) -> ApiResult {
     let (head, upload) = req.into_parts();
     let head = Request::from_parts(head, ());
-    let query = query_of(url_of(&head));
-    let user = pool.run(move |db| auth(&head, db)).await??;
+    let url = url_of(&head);
     // Per score, not per chart: a wrong format then costs only the one who sent it.
-    let format = format_of(&query)?;
+    let format = format_of(url)?;
     // The chart comes with every score and is dropped after the check, so the server holds no charts.
-    let chart_len = query
-        .get("chart")
+    let chart_len = query_param(url, "chart")
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| *n <= MAX_CHART && *n <= upload.len())
         .ok_or(ApiError::new(400, "chart length must come with the upload"))?;
-    let room = query.get("room").cloned();
+    let room = query_param(url, "room").map(str::to_string);
+    let user = match authed_user {
+        Some(u) => u,
+        None => pool.run(move |db| auth(&head, db)).await??,
+    };
     let (ctx_check, sha_check) = (ctx.clone(), sha.clone());
     let (info, v) = blocking(move || {
         if hex(&Sha256::digest(&upload[..chart_len])) != sha_check {
             return Err(ApiError::new(400, "chart does not match its hash"));
         }
         let _slot = CheckSlot::take(&ctx_check, user)?;
-        verify_isolated(format, chart_len, &upload)
+        verify_isolated(format, chart_len, upload)
     })
     .await?;
     if !v.ok {
@@ -662,19 +771,19 @@ async fn submit(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>, sha: String) -> ApiRes
     let prev_rank = pool
         .run(move |db| {
             let tx = db.unchecked_transaction()?;
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO chart(sha256,title,artist) VALUES(?1,?2,?3)
                  ON CONFLICT(sha256) DO UPDATE SET title=excluded.title, artist=excluded.artist",
-                params![sha_db, info.title, info.artist],
-            )?;
-            let (prev_rank, _, _) = standing(&tx, &sha_db, Some(user))?;
-            tx.execute(
+            )?
+            .execute(params![sha_db, info.title, info.artist])?;
+            let prev_rank = user_rank(&tx, &sha_db, user, None)?;
+            tx.prepare_cached(
                 "INSERT INTO score(user,sha256,clear,ex,max_combo,miss,notes,gauge_type,date) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
                  ON CONFLICT(user,sha256) DO UPDATE SET clear=MAX(score.clear,excluded.clear), ex=MAX(score.ex,excluded.ex),
                    max_combo=MAX(score.max_combo,excluded.max_combo), miss=MIN(score.miss,excluded.miss),
                    date=CASE WHEN excluded.ex>score.ex THEN excluded.date ELSE score.date END",
-                params![user, sha_db, v.clear, v.ex_score, v.max_combo, v.miss, v.total_notes, v.gauge_type, now()],
-            )?;
+            )?
+            .execute(params![user, sha_db, v.clear, v.ex_score, v.max_combo, v.miss, v.total_notes, v.gauge_type, now()])?;
             tx.commit()?;
             Ok::<_, ApiError>(prev_rank)
         })
@@ -683,83 +792,250 @@ async fn submit(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>, sha: String) -> ApiRes
     if let Some(code) = room {
         lock_rooms(&ctx).record_final(&code, user, &sha, v.seed, v.ex_score);
     }
-    Ok(
-        json!({"clear": v.clear, "ex": v.ex_score, "max_combo": v.max_combo, "miss": v.miss, "notes": v.total_notes, "prev_rank": prev_rank}),
-    )
+    json_ok(&SubmitResp {
+        clear: v.clear,
+        ex: v.ex_score,
+        max_combo: v.max_combo,
+        miss: v.miss,
+        notes: v.total_notes,
+        prev_rank,
+    })
 }
 
 fn lock_rooms(ctx: &Ctx) -> std::sync::MutexGuard<'_, rooms::Rooms> {
     ctx.rooms.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn standing(
+fn user_rank(
     db: &Connection,
     sha: &str,
-    me: Option<i64>,
-) -> Result<(i64, i64, [i64; 11]), ApiError> {
-    let (mut rank, mut total, mut clears) = (0, 0, [0i64; 11]);
-    let mut st = db.prepare_cached(&format!(
-        "SELECT s.user,s.clear FROM best s WHERE s.sha256=?1 {RANK_ORDER}"
-    ))?;
-    let mut rows = st.query([sha])?;
-    while let Some(r) = rows.next()? {
-        total += 1;
-        clears[r.get::<_, i64>(1)?.clamp(0, 10) as usize] += 1;
-        if Some(r.get::<_, i64>(0)?) == me {
-            rank = total;
+    uid: i64,
+    verified_total: Option<i64>,
+) -> Result<i64, ApiError> {
+    if let Some((ex, date)) = db
+        .prepare_cached("SELECT ex, date FROM score WHERE user=?1 AND sha256=?2")?
+        .query_row(params![uid, sha], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .optional()?
+    {
+        let rank: i64 = db
+            .prepare_cached(
+                "SELECT 1
+                 + (SELECT COUNT(*) FROM score WHERE sha256=?1 AND ex>?2)
+                 + (SELECT COUNT(*) FROM score WHERE sha256=?1 AND ex=?2 AND date<?3)
+                 + (SELECT COUNT(*) FROM score WHERE sha256=?1 AND ex=?2 AND date=?3 AND user<?4)",
+            )?
+            .query_row(params![sha, ex, date, uid], |r| r.get(0))?;
+        return Ok(rank);
+    }
+    let Some((ex, date)) = db
+        .prepare_cached("SELECT ex, date FROM claim WHERE user=?1 AND sha256=?2")?
+        .query_row(params![uid, sha], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .optional()?
+    else {
+        return Ok(0);
+    };
+    let verified = match verified_total {
+        Some(n) => n,
+        None => db
+            .prepare_cached("SELECT COUNT(*) FROM score WHERE sha256=?1")?
+            .query_row([sha], |r| r.get(0))?,
+    };
+    let ahead_claims: i64 = db
+        .prepare_cached(
+            "SELECT
+             (SELECT COUNT(*) FROM claim c WHERE c.sha256=?1 AND c.ex>?2
+                AND NOT EXISTS (SELECT 1 FROM score s WHERE s.user=c.user AND s.sha256=c.sha256))
+             + (SELECT COUNT(*) FROM claim c WHERE c.sha256=?1 AND c.ex=?2 AND c.date<?3
+                AND NOT EXISTS (SELECT 1 FROM score s WHERE s.user=c.user AND s.sha256=c.sha256))
+             + (SELECT COUNT(*) FROM claim c WHERE c.sha256=?1 AND c.ex=?2 AND c.date=?3 AND c.user<?4
+                AND NOT EXISTS (SELECT 1 FROM score s WHERE s.user=c.user AND s.sha256=c.sha256))",
+        )?
+        .query_row(params![sha, ex, date, uid], |r| r.get(0))?;
+    Ok(verified + 1 + ahead_claims)
+}
+
+fn clears_and_totals(db: &Connection, sha: &str) -> Result<(i64, i64, [i64; 11]), ApiError> {
+    let (mut verified_total, mut total, mut clears) = (0i64, 0i64, [0i64; 11]);
+    {
+        let mut st = db.prepare_cached(
+            "SELECT clear, COUNT(*) FROM score WHERE sha256=?1 GROUP BY clear",
+        )?;
+        let mut rows = st.query([sha])?;
+        while let Some(r) = rows.next()? {
+            let c = r.get::<_, i64>(0)?.clamp(0, 10) as usize;
+            let n: i64 = r.get(1)?;
+            verified_total += n;
+            total += n;
+            clears[c] += n;
         }
     }
-    Ok((rank, total, clears))
+    {
+        let mut st = db.prepare_cached(
+            "SELECT c.clear, COUNT(*) FROM claim c WHERE c.sha256=?1
+             AND NOT EXISTS (SELECT 1 FROM score s WHERE s.user=c.user AND s.sha256=c.sha256)
+             GROUP BY c.clear",
+        )?;
+        let mut rows = st.query([sha])?;
+        while let Some(r) = rows.next()? {
+            let c = r.get::<_, i64>(0)?.clamp(0, 10) as usize;
+            let n: i64 = r.get(1)?;
+            total += n;
+            clears[c] += n;
+        }
+    }
+    Ok((verified_total, total, clears))
+}
+
+#[derive(Serialize)]
+struct RankingRow {
+    name: String,
+    ex: i64,
+    clear: i64,
+    miss: i64,
+    max_combo: i64,
+    date: i64,
+    verified: bool,
+    you: bool,
+}
+
+#[derive(Serialize)]
+struct RankingResp {
+    scores: Vec<RankingRow>,
+    offset: i64,
+    rank: i64,
+    total: i64,
+    clears: [i64; 11],
+    title: String,
+    artist: String,
 }
 
 /// `offset` is echoed, so a client can tell a page from an older server's top rows.
 fn ranking(req: &Req, db: &Connection, sha: &str, url: &str) -> ApiResult {
     let me = auth(req, db).ok();
-    let query = query_of(url);
-    let limit: i64 = query
-        .get("limit")
+    let limit: i64 = query_param(url, "limit")
         .and_then(|l| l.parse().ok())
         .unwrap_or(100)
         .clamp(1, 1000);
-    let offset: i64 = query
-        .get("offset")
+    let offset: i64 = query_param(url, "offset")
         .and_then(|o| o.parse().ok())
         .unwrap_or(0)
         .max(0);
-    let mut st = db.prepare_cached(&format!("SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.verified,s.user FROM best s JOIN user u ON u.id=s.user WHERE s.sha256=?1 {RANK_ORDER} LIMIT ?2 OFFSET ?3"))?;
-    let scores = st
-        .query_map(params![sha, limit, offset], |r| {
-            Ok(json!({"name": r.get::<_, String>(0)?, "ex": r.get::<_, i64>(1)?, "clear": r.get::<_, i64>(2)?, "miss": r.get::<_, i64>(3)?, "max_combo": r.get::<_, i64>(4)?, "date": r.get::<_, i64>(5)?, "verified": r.get::<_, i64>(6)? != 0, "you": Some(r.get::<_, i64>(7)?) == me}))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let (rank, total, clears) = standing(db, sha, me)?;
+    let (verified_total, total, clears) = clears_and_totals(db, sha)?;
+    let rank = match me {
+        Some(uid) => user_rank(db, sha, uid, Some(verified_total))?,
+        None => 0,
+    };
+    let mut scores = Vec::with_capacity(limit.min(total.saturating_sub(offset).max(0)) as usize);
+    if offset < verified_total {
+        let mut st = db.prepare_cached(&format!(
+            "SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.user FROM score s
+             JOIN user u ON u.id=s.user WHERE s.sha256=?1 ORDER BY {SCORE_ORDER} LIMIT ?2 OFFSET ?3"
+        ))?;
+        let mut rows = st.query(params![sha, limit, offset])?;
+        while let Some(r) = rows.next()? {
+            scores.push(RankingRow {
+                name: r.get(0)?,
+                ex: r.get(1)?,
+                clear: r.get(2)?,
+                miss: r.get(3)?,
+                max_combo: r.get(4)?,
+                date: r.get(5)?,
+                verified: true,
+                you: Some(r.get::<_, i64>(6)?) == me,
+            });
+        }
+    }
+    let remaining = limit - scores.len() as i64;
+    if remaining > 0 && offset + (scores.len() as i64) < total {
+        let claim_offset = (offset - verified_total).max(0);
+        let mut st = db.prepare_cached(&format!(
+            "SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.user FROM claim s
+             JOIN user u ON u.id=s.user WHERE s.sha256=?1
+             AND NOT EXISTS (SELECT 1 FROM score sc WHERE sc.user=s.user AND sc.sha256=s.sha256)
+             ORDER BY {SCORE_ORDER} LIMIT ?2 OFFSET ?3"
+        ))?;
+        let mut rows = st.query(params![sha, remaining, claim_offset])?;
+        while let Some(r) = rows.next()? {
+            scores.push(RankingRow {
+                name: r.get(0)?,
+                ex: r.get(1)?,
+                clear: r.get(2)?,
+                miss: r.get(3)?,
+                max_combo: r.get(4)?,
+                date: r.get(5)?,
+                verified: false,
+                you: Some(r.get::<_, i64>(6)?) == me,
+            });
+        }
+    }
     let (title, artist) = db
-        .query_row(
-            "SELECT title,artist FROM chart WHERE sha256=?1",
-            [sha],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
+        .prepare_cached("SELECT title,artist FROM chart WHERE sha256=?1")?
+        .query_row([sha], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .optional()?
         .unwrap_or_default();
-    Ok(
-        json!({"scores": scores, "offset": offset, "rank": rank, "total": total, "clears": clears, "title": title, "artist": artist}),
-    )
+    json_ok(&RankingResp {
+        scores,
+        offset,
+        rank,
+        total,
+        clears,
+        title,
+        artist,
+    })
+}
+
+#[derive(Serialize)]
+struct RecentRow {
+    sha256: String,
+    name: String,
+    ex: i64,
+    clear: i64,
+    miss: i64,
+    date: i64,
+    title: String,
+}
+
+#[derive(Serialize)]
+struct ScoresWrap<T: Serialize> {
+    scores: Vec<T>,
 }
 
 /// Claims stay out: nothing has checked them.
 fn recent(db: &Connection, url: &str) -> ApiResult {
-    let limit: i64 = query_of(url)
-        .get("limit")
+    let limit: i64 = query_param(url, "limit")
         .and_then(|l| l.parse().ok())
         .unwrap_or(50)
         .clamp(1, 100);
     let mut st = db.prepare_cached("SELECT s.sha256,u.name,s.ex,s.clear,s.miss,s.date,COALESCE(c.title,'') FROM score s JOIN user u ON u.id=s.user LEFT JOIN chart c ON c.sha256=s.sha256 ORDER BY s.date DESC LIMIT ?1")?;
     let scores = st
         .query_map([limit], |r| {
-            Ok(json!({"sha256": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "ex": r.get::<_, i64>(2)?, "clear": r.get::<_, i64>(3)?, "miss": r.get::<_, i64>(4)?, "date": r.get::<_, i64>(5)?, "title": r.get::<_, String>(6)?}))
+            Ok(RecentRow {
+                sha256: r.get(0)?,
+                name: r.get(1)?,
+                ex: r.get(2)?,
+                clear: r.get(3)?,
+                miss: r.get(4)?,
+                date: r.get(5)?,
+                title: r.get(6)?,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"scores": scores}))
+    json_ok(&ScoresWrap { scores })
+}
+
+#[derive(Serialize)]
+struct MyScoreRow {
+    sha256: String,
+    ex: i64,
+    clear: i64,
+    miss: i64,
+    max_combo: i64,
+    date: i64,
+    verified: bool,
 }
 
 /// For IR sync: the client must see a verified score beside a claim to know which replays are still worth sending.
@@ -770,10 +1046,18 @@ fn my_scores(req: &Req, db: &Connection) -> ApiResult {
     )?;
     let scores = st
         .query_map([user], |r| {
-            Ok(json!({"sha256": r.get::<_, String>(0)?, "ex": r.get::<_, i64>(1)?, "clear": r.get::<_, i64>(2)?, "miss": r.get::<_, i64>(3)?, "max_combo": r.get::<_, i64>(4)?, "date": r.get::<_, i64>(5)?, "verified": r.get::<_, i64>(6)? != 0}))
+            Ok(MyScoreRow {
+                sha256: r.get(0)?,
+                ex: r.get(1)?,
+                clear: r.get(2)?,
+                miss: r.get(3)?,
+                max_combo: r.get(4)?,
+                date: r.get(5)?,
+                verified: r.get::<_, i64>(6)? != 0,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"scores": scores}))
+    json_ok(&ScoresWrap { scores })
 }
 
 #[derive(Deserialize)]
@@ -804,6 +1088,7 @@ fn add_claims(req: &Req, db: &Connection) -> ApiResult {
         return Err(ApiError::new(400, "bad score"));
     }
     let tx = db.unchecked_transaction()?;
+    let ts = now();
     {
         let mut st = tx.prepare_cached(
             "INSERT INTO claim(user,sha256,clear,ex,max_combo,miss,date) VALUES(?1,?2,?3,?4,?5,?6,?7)
@@ -819,7 +1104,7 @@ fn add_claims(req: &Req, db: &Connection) -> ApiResult {
                 s.ex,
                 s.max_combo,
                 s.miss,
-                s.date.clamp(0, now())
+                s.date.clamp(0, ts)
             ])?;
         }
     }
@@ -831,29 +1116,31 @@ fn add_claims(req: &Req, db: &Connection) -> ApiResult {
         return Err(ApiError::new(429, "claim limit reached"));
     }
     tx.commit()?;
-    Ok(json!({"stored": q.scores.len()}))
+    Ok(format!(r#"{{"stored":{}}}"#, q.scores.len()))
 }
 
 fn add_rival(req: &Req, db: &Connection, name: &str) -> ApiResult {
     let user = auth(req, db)?;
     let rival: i64 = db
-        .query_row("SELECT id FROM user WHERE name=?1", [name], |r| r.get(0))
+        .prepare_cached("SELECT id FROM user WHERE name=?1")?
+        .query_row([name], |r| r.get(0))
         .optional()?
         .ok_or(ApiError::new(404, "no such player"))?;
-    db.execute(
-        "INSERT INTO rival(user,rival) VALUES(?1,?2) ON CONFLICT DO NOTHING",
-        params![user, rival],
-    )?;
-    Ok(json!({"added": name}))
+    db.prepare_cached("INSERT INTO rival(user,rival) VALUES(?1,?2) ON CONFLICT DO NOTHING")?
+        .execute(params![user, rival])?;
+    Ok(json!({"added": name}).to_string())
 }
 
 fn remove_rival(req: &Req, db: &Connection, name: &str) -> ApiResult {
     let user = auth(req, db)?;
-    db.execute(
-        "DELETE FROM rival WHERE user=?1 AND rival=(SELECT id FROM user WHERE name=?2)",
-        params![user, name],
-    )?;
-    Ok(json!({"removed": name}))
+    db.prepare_cached("DELETE FROM rival WHERE user=?1 AND rival=(SELECT id FROM user WHERE name=?2)")?
+        .execute(params![user, name])?;
+    Ok(json!({"removed": name}).to_string())
+}
+
+#[derive(Serialize)]
+struct RivalsResp {
+    rivals: Vec<String>,
 }
 
 fn rivals(req: &Req, db: &Connection) -> ApiResult {
@@ -864,7 +1151,16 @@ fn rivals(req: &Req, db: &Connection) -> ApiResult {
     let names = st
         .query_map([user], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"rivals": names}))
+    json_ok(&RivalsResp { rivals: names })
+}
+
+#[derive(Serialize)]
+struct RivalScoreRow {
+    name: String,
+    ex: i64,
+    clear: i64,
+    miss: i64,
+    verified: bool,
 }
 
 fn rival_scores(req: &Req, db: &Connection, sha: &str) -> ApiResult {
@@ -875,15 +1171,34 @@ fn rival_scores(req: &Req, db: &Connection, sha: &str) -> ApiResult {
     ))?;
     let scores = st
         .query_map(params![sha, user], |r| {
-            Ok(json!({"name": r.get::<_, String>(0)?, "ex": r.get::<_, i64>(1)?, "clear": r.get::<_, i64>(2)?, "miss": r.get::<_, i64>(3)?, "verified": r.get::<_, i64>(4)? != 0}))
+            Ok(RivalScoreRow {
+                name: r.get(0)?,
+                ex: r.get(1)?,
+                clear: r.get(2)?,
+                miss: r.get(3)?,
+                verified: r.get::<_, i64>(4)? != 0,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"scores": scores}))
+    json_ok(&ScoresWrap { scores })
 }
 
 #[derive(Deserialize)]
 struct TableQuery {
     sha256: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct TablePlayerRow {
+    name: String,
+    ex: i64,
+    clears: i64,
+    played: i64,
+}
+
+#[derive(Serialize)]
+struct TableResp {
+    players: Vec<TablePlayerRow>,
 }
 
 fn table_ranking(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
@@ -894,18 +1209,66 @@ fn table_ranking(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
     }
     let _slot = Slot::take(&ctx.table_rankings, MAX_TABLE_RANKINGS)?;
     // Verified only, so one claim cannot outweigh a table. clear>=4 is EASY or better in beatoraja numbering.
-    let mut st = db.prepare_cached(
-        "SELECT u.name,SUM(s.ex),COUNT(*) FILTER (WHERE s.clear>=4),COUNT(*) FROM score s JOIN user u ON u.id=s.user
-         WHERE s.sha256 IN (SELECT value FROM json_each(?1)) GROUP BY u.name ORDER BY 3 DESC, 2 DESC, 1 LIMIT 1000",
-    )?;
+    // Stream the covering score_board index and aggregate in Rust to avoid an O(N log N) SQLite temp B-tree.
     let list =
         serde_json::to_string(&q.sha256).map_err(|_| ApiError::new(500, "internal error"))?;
-    let players = st
-        .query_map([list], |r| {
-            Ok(json!({"name": r.get::<_, String>(0)?, "ex": r.get::<_, i64>(1)?, "clears": r.get::<_, i64>(2)?, "played": r.get::<_, i64>(3)?}))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"players": players}))
+    let mut agg: HashMap<i64, (i64, i64, i64)> = HashMap::new();
+    {
+        let mut st = db.prepare_cached(
+            "SELECT s.user,s.ex,s.clear FROM score s WHERE s.sha256 IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = st.query([list])?;
+        while let Some(r) = rows.next()? {
+            let uid: i64 = r.get(0)?;
+            let ex: i64 = r.get(1)?;
+            let clear: i64 = r.get(2)?;
+            let e = agg.entry(uid).or_insert((0, 0, 0));
+            e.0 += ex;
+            if clear >= 4 {
+                e.1 += 1;
+            }
+            e.2 += 1;
+        }
+    }
+    if agg.is_empty() {
+        return json_ok(&TableResp {
+            players: Vec::new(),
+        });
+    }
+    let mut ranked: Vec<(i64, i64, i64, i64)> = agg
+        .into_iter()
+        .map(|(uid, (ex, clears, played))| (uid, ex, clears, played))
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    // Keep top 1000 plus any ties on (clears, ex) at the 1000th slot so name tiebreak stays exact.
+    if ranked.len() > 1000 {
+        let cut = (ranked[999].2, ranked[999].1);
+        let keep = ranked[1000..]
+            .iter()
+            .take_while(|r| (r.2, r.1) == cut)
+            .count();
+        ranked.truncate(1000 + keep);
+    }
+    let mut name_st = db.prepare_cached("SELECT name FROM user WHERE id=?1")?;
+    let mut players = Vec::with_capacity(ranked.len());
+    for (uid, ex, clears, played) in ranked {
+        if let Some(name) = name_st.query_row([uid], |r| r.get::<_, String>(0)).optional()? {
+            players.push(TablePlayerRow {
+                name,
+                ex,
+                clears,
+                played,
+            });
+        }
+    }
+    players.sort_unstable_by(|a, b| {
+        b.clears
+            .cmp(&a.clears)
+            .then_with(|| b.ex.cmp(&a.ex))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    players.truncate(1000);
+    json_ok(&TableResp { players })
 }
 
 fn route(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
@@ -919,7 +1282,7 @@ fn route(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
         }
     };
     match (req.method(), parts.as_slice()) {
-        (&Method::GET, ["health"]) => Ok(json!({"ok": true})),
+        (&Method::GET, ["health"]) => Ok(r#"{"ok":true}"#.to_string()),
         (&Method::GET, ["scores", sha]) => {
             sha_ok(sha)?;
             ranking(req, db, sha, url)
@@ -940,9 +1303,15 @@ fn route(req: &Req, db: &Connection, ctx: &Ctx) -> ApiResult {
     }
 }
 
-async fn dispatch(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
+async fn dispatch(
+    req: Req,
+    ctx: Arc<Ctx>,
+    pool: Arc<Pool>,
+    authed_user: Option<i64>,
+) -> ApiResult {
     let parts: Vec<&str> = req.uri().path().trim_matches('/').split('/').collect();
     match (req.method(), parts.as_slice()) {
+        (&Method::GET, ["health"]) => Ok(r#"{"ok":true}"#.to_string()),
         (&Method::POST, ["register"]) => register(req, ctx, pool).await,
         (&Method::POST, ["login"]) => login(req, ctx, pool).await,
         (&Method::POST, ["scores", sha]) => {
@@ -950,21 +1319,20 @@ async fn dispatch(req: Req, ctx: Arc<Ctx>, pool: Arc<Pool>) -> ApiResult {
                 return Err(ApiError::new(400, "bad hash"));
             }
             let sha = (*sha).to_string();
-            submit(req, ctx, pool, sha).await
+            submit(req, ctx, pool, sha, authed_user).await
         }
         _ => pool.run(move |db| route(&req, db, &ctx)).await?,
     }
 }
 
 fn header_of<B>(req: &Request<B>, name: &'static str) -> Option<String> {
-    req.headers()
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+    header_str(req, name).map(str::to_string)
 }
 
 fn user_name(db: &Connection, user: i64) -> Result<String, ApiError> {
-    Ok(db.query_row("SELECT name FROM user WHERE id=?1", [user], |r| r.get(0))?)
+    Ok(db
+        .prepare_cached("SELECT name FROM user WHERE id=?1")?
+        .query_row([user], |r| r.get(0))?)
 }
 
 type Reply = Response<Full<Bytes>>;
@@ -972,9 +1340,9 @@ type Reply = Response<Full<Bytes>>;
 fn reply(result: ApiResult) -> Reply {
     let (code, body) = match result {
         Ok(v) => (200, v),
-        Err(ApiError(code, msg)) => (code, json!({"error": msg})),
+        Err(ApiError(code, msg)) => (code, json!({"error": msg}).to_string()),
     };
-    let mut out = Response::new(Full::new(Bytes::from(body.to_string())));
+    let mut out = Response::new(Full::new(Bytes::from(body)));
     *out.status_mut() =
         hyper::StatusCode::from_u16(code).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     out.headers_mut().insert(
@@ -1058,7 +1426,7 @@ async fn handle(mut req: Request<Incoming>, peer: IpAddr, ctx: Arc<Ctx>, pool: A
     }
     req.extensions_mut().insert(peer);
     let result = match read_body(req, &ctx, &pool).await {
-        Ok((req, _permit)) => dispatch(req, ctx, pool).await,
+        Ok((req, _permit, authed_user)) => dispatch(req, ctx, pool, authed_user).await,
         Err(e) => Err(e),
     };
     reply(result)
@@ -1149,6 +1517,9 @@ fn backup(from: &str, to: &str) -> rusqlite::Result<()> {
 fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(
+        "PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;",
+    )?;
     Ok(db)
 }
 
@@ -1554,7 +1925,7 @@ mod tests {
         }
         let req = Request::new(Bytes::new());
         let names = |url: &str| {
-            let v = ranking(&req, &db, &sha, url).unwrap();
+            let v: Value = serde_json::from_str(&ranking(&req, &db, &sha, url).unwrap()).unwrap();
             let names: Vec<String> = v["scores"]
                 .as_array()
                 .unwrap()
@@ -1717,7 +2088,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 resolve_body_limit(&real, &pool).await.unwrap(),
-                MAX_CHART + MAX_REPLAY
+                (MAX_CHART + MAX_REPLAY, Some(1))
             );
         });
     }
@@ -1725,5 +2096,58 @@ mod tests {
     #[test]
     fn query_parse() {
         assert_eq!(query_of("/x?limit=5&a=b").get("limit").unwrap(), "5");
+        assert_eq!(query_param("/x?limit=5&a=b", "limit"), Some("5"));
+        assert_eq!(query_param("/x?limit=5&a=b", "a"), Some("b"));
+        assert_eq!(query_param("/x?limit=5&a=b", "missing"), None);
+    }
+
+    #[test]
+    fn ranking_and_user_rank_match_best_view_across_ties_and_claims() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let sha = "c".repeat(64);
+        for id in 1..=6 {
+            db.execute(
+                "INSERT INTO user(id,name,pass,token) VALUES(?1,?2,'',?3)",
+                params![id, format!("u{id}"), token_hash(&format!("t{id}"))],
+            )
+            .unwrap();
+        }
+        // Verified: u1 (ex=100, date=10), u2 (ex=100, date=10), u3 (ex=100, date=5).
+        // Claims: u1 (higher ex=500, must be shadowed by verified score), u4 (ex=200, date=1), u5 (ex=200, date=1).
+        // u6 has nothing.
+        db.execute("INSERT INTO score VALUES(1,?1,5,100,10,0,100,2,10)", [&sha]).unwrap();
+        db.execute("INSERT INTO score VALUES(2,?1,6,100,10,0,100,2,10)", [&sha]).unwrap();
+        db.execute("INSERT INTO score VALUES(3,?1,4,100,10,0,100,2,5)", [&sha]).unwrap();
+        db.execute("INSERT INTO claim VALUES(1,?1,9,500,10,0,1)", [&sha]).unwrap();
+        db.execute("INSERT INTO claim VALUES(4,?1,7,200,10,0,1)", [&sha]).unwrap();
+        db.execute("INSERT INTO claim VALUES(5,?1,7,200,10,0,1)", [&sha]).unwrap();
+
+        // Expected order: u3 (1), u1 (2), u2 (3), u4 (4), u5 (5); u6 rank=0.
+        let expected = [(3, 1), (1, 2), (2, 3), (4, 4), (5, 5), (6, 0)];
+        for (uid, want) in expected {
+            assert_eq!(user_rank(&db, &sha, uid, None).unwrap(), want, "uid={uid}");
+        }
+        let req = Request::builder()
+            .header("Authorization", "Bearer t4")
+            .body(Bytes::new())
+            .unwrap();
+        // Page crossing the verified -> claim boundary (offset=2, limit=3 -> u2, u4, u5).
+        let v: Value =
+            serde_json::from_str(&ranking(&req, &db, &sha, "/x?limit=3&offset=2").unwrap()).unwrap();
+        assert_eq!(v["rank"], 4);
+        assert_eq!(v["total"], 5);
+        assert_eq!(v["clears"][4], 1);
+        assert_eq!(v["clears"][5], 1);
+        assert_eq!(v["clears"][6], 1);
+        assert_eq!(v["clears"][7], 2);
+        assert_eq!(v["clears"][9], 0, "shadowed claim clear must not count");
+        let got: Vec<(&str, bool)> = v["scores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["name"].as_str().unwrap(), r["verified"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(got, vec![("u2", true), ("u4", false), ("u5", false)]);
     }
 }

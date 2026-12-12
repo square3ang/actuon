@@ -150,15 +150,30 @@ pub fn listChecked(a: std.mem.Allocator, io: Io, path: []const u8) ![]Entry {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     while (try it.next(io)) |e| {
         var is_dir = e.kind == .directory;
         if (e.kind == .sym_link) {
-            const full = try std.fs.path.join(a, &.{ path, e.name });
+            const full = bufJoin(&path_buf, path, e.name) orelse try std.fs.path.join(a, &.{ path, e.name });
             if (stat(io, full)) |s| is_dir = s.is_dir;
         }
         try out.append(a, .{ .name = try a.dupe(u8, e.name), .is_dir = is_dir });
     }
     return out.toOwnedSlice(a);
+}
+
+fn bufJoin(buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
+    if (dir.len == 0) {
+        if (name.len > buf.len) return null;
+        @memcpy(buf[0..name.len], name);
+        return buf[0..name.len];
+    }
+    const sep: usize = if (dir[dir.len - 1] == '/' or dir[dir.len - 1] == '\\') 0 else 1;
+    if (dir.len + sep + name.len > buf.len) return null;
+    @memcpy(buf[0..dir.len], dir);
+    if (sep == 1) buf[dir.len] = '/';
+    @memcpy(buf[dir.len + sep ..][0..name.len], name);
+    return buf[0 .. dir.len + sep + name.len];
 }
 
 pub fn dataDir(gpa: std.mem.Allocator) ![]u8 {
@@ -198,34 +213,74 @@ test "a folder opens as an escaped file URL, and as a plain path on Windows" {
     try std.testing.expectEqualStrings("C:\\Users\\\xec\x95\x84\\", win);
 }
 
+fn entryIsDir(io: Io, search: []const u8, e: Dir.Entry, path_buf: []u8) bool {
+    if (e.kind == .directory) return true;
+    if (e.kind != .sym_link) return false;
+    const full = bufJoin(path_buf, search, e.name) orelse return false;
+    return if (stat(io, full)) |s| s.is_dir else false;
+}
+
 /// Exact, then case-insensitive, then other extensions: charts often say .wav where the package ships .ogg.
 pub fn resolveAsset(a: std.mem.Allocator, io: Io, dir: []const u8, rel: []const u8, exts: []const []const u8) !?[]u8 {
     // Reject escapes: chart files are untrusted and must not read outside their folder.
     if (std.fs.path.isAbsolute(rel) or climbs(rel)) return null;
-    const exact = try std.fs.path.join(a, &.{ dir, rel });
-    if (exists(io, exact)) return exact;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (bufJoin(&path_buf, dir, rel)) |exact| {
+        if (exists(io, exact)) return try a.dupe(u8, exact);
+    } else {
+        const exact = try std.fs.path.join(a, &.{ dir, rel });
+        if (exists(io, exact)) return exact;
+    }
     const sub = std.fs.path.dirname(rel) orelse "";
     const base = std.fs.path.basename(rel);
-    const stem = base[0 .. std.mem.lastIndexOfScalar(u8, base, '.') orelse base.len];
-    const search = if (sub.len > 0) try std.fs.path.join(a, &.{ dir, sub }) else dir;
+    const dot_pos = std.mem.lastIndexOfScalar(u8, base, '.');
+    const stem = base[0 .. dot_pos orelse base.len];
+    const base_ext = if (dot_pos) |d| base[d + 1 ..] else "";
+    var search_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const search = if (sub.len > 0)
+        bufJoin(&search_buf, dir, sub) orelse try std.fs.path.join(a, &.{ dir, sub })
+    else
+        dir;
     // The usual case, .wav in the chart and .ogg on disk, needs no listing of a folder that may hold thousands.
     for (exts) |x| {
-        const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ stem, x });
-        const direct = try std.fs.path.join(a, &.{ search, name });
-        if (exists(io, direct)) return direct;
-    }
-    const entries = try list(a, io, search);
-    for (entries) |e| {
-        if (!e.is_dir and std.ascii.eqlIgnoreCase(e.name, base)) return try std.fs.path.join(a, &.{ search, e.name });
-    }
-    for (entries) |e| {
-        if (e.is_dir) continue;
-        const dot = std.mem.lastIndexOfScalar(u8, e.name, '.') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(e.name[0..dot], stem)) continue;
-        for (exts) |x| {
-            if (std.ascii.eqlIgnoreCase(e.name[dot + 1 ..], x)) return try std.fs.path.join(a, &.{ search, e.name });
+        if (dot_pos != null and std.mem.eql(u8, base_ext, x)) continue;
+        const direct = std.fmt.bufPrint(&path_buf, "{s}/{s}.{s}", .{ std.mem.trimEnd(u8, search, "/\\"), stem, x }) catch null;
+        if (direct) |cand| {
+            if (exists(io, cand)) return try a.dupe(u8, cand);
+        } else {
+            const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ stem, x });
+            const cand = try std.fs.path.join(a, &.{ search, name });
+            if (exists(io, cand)) return cand;
         }
     }
+    // Stream the directory with zero per-entry allocations; keep first stem+ext fallback while preferring exact base match.
+    var handle = Dir.cwd().openDir(io, search, .{ .iterate = true }) catch return null;
+    defer handle.close(io);
+    var it = handle.iterate();
+    var fallback_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var fallback_len: usize = 0;
+    while (it.next(io) catch return null) |e| {
+        if (std.ascii.eqlIgnoreCase(e.name, base)) {
+            if (!entryIsDir(io, search, e, &path_buf)) {
+                return try std.fs.path.join(a, &.{ search, e.name });
+            }
+            continue;
+        }
+        if (fallback_len == 0) {
+            const dot = std.mem.lastIndexOfScalar(u8, e.name, '.') orelse continue;
+            if (!std.ascii.eqlIgnoreCase(e.name[0..dot], stem)) continue;
+            for (exts) |x| {
+                if (std.ascii.eqlIgnoreCase(e.name[dot + 1 ..], x)) {
+                    if (!entryIsDir(io, search, e, &path_buf) and e.name.len <= fallback_buf.len) {
+                        @memcpy(fallback_buf[0..e.name.len], e.name);
+                        fallback_len = e.name.len;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (fallback_len > 0) return try std.fs.path.join(a, &.{ search, fallback_buf[0..fallback_len] });
     return null;
 }
 

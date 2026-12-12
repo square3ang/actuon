@@ -1,7 +1,8 @@
 use crate::rooms::{self, Report, RoomError, Rooms};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::Value;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -71,10 +72,15 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub fn handle(&mut self, rooms: &Mutex<Rooms>, text: &str, now: Instant) -> Value {
+        serde_json::from_str(&self.handle_json(rooms, text, now)).expect("valid json")
+    }
+
+    pub fn handle_json(&mut self, rooms: &Mutex<Rooms>, text: &str, now: Instant) -> String {
         self.apply(rooms, text, now).unwrap_or_else(|e| {
             let (status, error) = e.status();
-            json!({"type": "error", "status": status, "error": error})
+            format!(r#"{{"type":"error","status":{status},"error":"{error}"}}"#)
         })
     }
 
@@ -83,7 +89,7 @@ impl Session {
         rooms: &Mutex<Rooms>,
         text: &str,
         now: Instant,
-    ) -> Result<Value, RoomError> {
+    ) -> Result<String, RoomError> {
         let command: Command = serde_json::from_str(text).map_err(|_| RoomError::BadRequest)?;
         let mut rooms = rooms.lock().unwrap_or_else(|e| e.into_inner());
         let user = self.user;
@@ -127,10 +133,10 @@ impl Session {
                     gauge,
                     done,
                 };
-                return rooms.report(self.room()?, user, &report, now);
+                return rooms.report_json(self.room()?, user, &report, now);
             }
         }
-        rooms.view_of(self.room()?, user, now)
+        rooms.view_of_json(self.room()?, user, now)
     }
 
     fn room(&self) -> Result<&str, RoomError> {
@@ -170,8 +176,8 @@ async fn serve_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
             Message::Ping(_) | Message::Pong(_) => continue,
             _ => break,
         };
-        let answer = session.handle(rooms, text.as_str(), last);
-        if ws.send(Message::text(answer.to_string())).await.is_err() {
+        let answer = session.handle_json(rooms, text.as_str(), last);
+        if ws.send(Message::text(answer)).await.is_err() {
             break;
         }
     }

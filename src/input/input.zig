@@ -10,26 +10,31 @@ pub const joy_axis_base: u16 = joy_base + 128; // pairs: +axis*2 (positive), +ax
 pub const code_count = joy_axis_base + 32;
 
 var q_buf: [4096]Raw = undefined;
-var q_head: std.atomic.Value(u32) = .init(0);
-var q_tail: std.atomic.Value(u32) = .init(0);
+/// Producer-side queue state on its own cache line to avoid false sharing with the sim thread.
+var q_head: std.atomic.Value(u32) align(64) = .init(0);
 /// Producers: the OS input thread and the SDL main loop, hence the lock on the write side.
 var q_lock: std.atomic.Value(bool) = .init(false);
+/// Counts pushes, for the futex the sim thread sleeps on.
+var pushes: std.atomic.Value(u32) = .init(0);
+/// Consumer-side queue state on its own cache line.
+var q_tail: std.atomic.Value(u32) align(64) = .init(0);
+var waiters: std.atomic.Value(u32) = .init(0);
 
 pub fn push(ev: Raw) void {
     {
-        while (q_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        while (q_lock.load(.monotonic) or q_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer q_lock.store(false, .release);
         const h = q_head.load(.monotonic);
         if (h -% q_tail.load(.acquire) >= q_buf.len) return;
         q_buf[h % q_buf.len] = ev;
         q_head.store(h +% 1, .release);
     }
-    _ = pushes.fetchAdd(1, .release);
-    if (builtin.os.tag == .windows) actuon_input_wake() else io.futexWake(u32, &pushes.raw, 1);
+    _ = pushes.fetchAdd(1, .seq_cst);
+    if (waiters.load(.seq_cst) > 0) {
+        if (builtin.os.tag == .windows) actuon_input_wake() else io.futexWake(u32, &pushes.raw, 1);
+    }
 }
 
-/// Counts pushes, for the futex the sim thread sleeps on.
-var pushes: std.atomic.Value(u32) = .init(0);
 /// SDL ticks when the main loop last began reading SDL events: every SDL input stamped before it is queued.
 pub var sdl_read_ns: std.atomic.Value(u64) = .init(0);
 /// C input callbacks push here and cannot carry an Io, so the queue keeps the one main set.
@@ -38,6 +43,9 @@ pub var io: std.Io = undefined;
 pub fn wait(ns: u64) void {
     const seen = pushes.load(.acquire);
     if (q_tail.load(.monotonic) != q_head.load(.acquire)) return;
+    _ = waiters.fetchAdd(1, .seq_cst);
+    defer _ = waiters.fetchSub(1, .release);
+    if (pushes.load(.seq_cst) != seen or q_tail.load(.monotonic) != q_head.load(.acquire)) return;
     // Windows futex timeouts round to the system timer, too coarse for the tick.
     if (builtin.os.tag == .windows) return actuon_input_wait(ns);
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(ns), .clock = .awake } };
@@ -196,15 +204,17 @@ fn missesHidKey(cur: *const KeyBits) bool {
     return false;
 }
 
-fn pushEdges(prev: *const KeyBits, cur: *const KeyBits, ns: u64) void {
-    for (prev, cur, 0..) |p, n, byte| {
-        var changed = p ^ n;
-        while (changed != 0) : (changed &= changed - 1) {
-            const bit: u3 = @intCast(@ctz(changed));
-            const sc = set1_to_sdl[byte * 8 + bit];
-            if (sc != 0) push(.{ .mono_ns = ns, .code = sc, .down = n >> bit & 1 != 0 });
-        }
+fn pushEdges(prev: *const KeyBits, cur: *const KeyBits, ns: u64) bool {
+    const p_bits = std.mem.readInt(u128, prev, .little);
+    const c_bits = std.mem.readInt(u128, cur, .little);
+    var changed = p_bits ^ c_bits;
+    if (changed == 0) return false;
+    while (changed != 0) : (changed &= changed - 1) {
+        const bit: u7 = @intCast(@ctz(changed));
+        const sc = set1_to_sdl[bit];
+        if (sc != 0) push(.{ .mono_ns = ns, .code = sc, .down = (c_bits >> bit) & 1 != 0 });
     }
+    return true;
 }
 
 fn pollThread(_: ?*anyopaque) callconv(.c) c_int {
@@ -232,11 +242,13 @@ fn pollThread(_: ?*anyopaque) callconv(.c) c_int {
                 continue;
             }
         }
-        if (was_on and focused.load(.acquire)) pushEdges(&prev, &cur, now);
+        var pushed = false;
+        if (was_on and focused.load(.acquire)) pushed = pushEdges(&prev, &cur, now);
         prev = cur;
         was_on = true;
+        const after = if (pushed or builtin.os.tag == .macos) c.SDL_GetTicksNS() else now;
         next = @max(next + 1_000_000_000 / @as(u64, hz), now);
-        c.SDL_DelayPrecise(next -| c.SDL_GetTicksNS());
+        c.SDL_DelayPrecise(next -| after);
     }
 }
 
@@ -263,13 +275,19 @@ const evdev = if (builtin.os.tag == .linux) struct {
     var fds_lock: std.atomic.Value(bool) = .init(false);
 
     fn sample(bits: *KeyBits) void {
-        while (fds_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        while (fds_lock.load(.monotonic) or fds_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer fds_lock.store(false, .release);
+        var first = true;
         for (fds[0..n.load(.acquire)]) |f| {
             if (f.fd < 0) continue;
+            if (first) {
+                if (linux.errno(linux.ioctl(f.fd, EVIOCGKEY, @intFromPtr(bits))) == .SUCCESS) first = false;
+                continue;
+            }
             var one: KeyBits = @splat(0);
             if (linux.errno(linux.ioctl(f.fd, EVIOCGKEY, @intFromPtr(&one))) != .SUCCESS) continue;
-            for (bits, one) |*b, o| b.* |= o;
+            const dst: *align(1) u128 = @ptrCast(bits);
+            dst.* |= @as(u128, @bitCast(one));
         }
     }
 
@@ -411,9 +429,9 @@ test "sampling pushes one event per changed key" {
     prev[42 / 8] |= 1 << (42 % 8); // LSHIFT held, then released
     cur[44 / 8] |= 1 << (44 % 8); // Z pressed
     cur[57 / 8] |= 1 << (57 % 8); // SPACE pressed
-    pushEdges(&prev, &prev, 1);
+    _ = pushEdges(&prev, &prev, 1);
     try std.testing.expect(pop() == null);
-    pushEdges(&prev, &cur, 7);
+    try std.testing.expect(pushEdges(&prev, &cur, 7));
     const up = pop().?;
     try std.testing.expectEqual(@as(u16, 225), up.code);
     try std.testing.expect(!up.down);
