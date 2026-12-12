@@ -67,7 +67,8 @@ pub const Config = struct {
     bg_volume: f32 = 1,
     bgm_volume: f32 = 1,
     bgm_volume_migrated: bool = false,
-    sfx_volume: f32 = 0.8,
+    sfx_volume: f32 = 1,
+    sfx_volume_migrated: bool = false,
     /// Added to input timestamps: positive means "the player hits late, forgive it".
     judge_offset_ms: i32 = 0,
     visual_offset_ms: i32 = 0,
@@ -350,6 +351,7 @@ pub fn load(a: std.mem.Allocator, io: std.Io) Loaded {
     };
     cfg.clampCovers();
     if (!cfg.bgm_volume_migrated) cfg.bgm_volume = (Config{}).bgm_volume;
+    if (!cfg.sfx_volume_migrated) cfg.sfx_volume = (Config{}).sfx_volume;
     clampOptions(&cfg);
     cfg.download_url = migrateDownloadUrl(cfg.download_url);
     dropPlainIr(&cfg);
@@ -381,6 +383,7 @@ pub fn save(gpa: std.mem.Allocator, io: std.Io, file: File, cfg: Config) !void {
     defer gpa.free(p);
     var saved = cfg;
     saved.bgm_volume_migrated = true;
+    saved.sfx_volume_migrated = true;
     const text = try std.json.Stringify.valueAlloc(gpa, saved, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
     defer gpa.free(text);
     try fs.writeAtomic(gpa, io, p, text);
@@ -448,11 +451,18 @@ test "old menu volumes reset to full once, then respect the player's choice" {
         try fs.write(io, p, "{\"bgm_volume\":" ++ old ++ ",\"sfx_volume\":0.25}");
         var loaded = load(a, io);
         try std.testing.expectEqual(@as(f32, 1), loaded.cfg.bgm_volume);
-        try std.testing.expectEqual(@as(f32, 0.25), loaded.cfg.sfx_volume);
+        try std.testing.expectEqual(@as(f32, 1), loaded.cfg.sfx_volume);
         loaded.cfg.bgm_volume = 0;
+        loaded.cfg.sfx_volume = 0.25;
         try save(a, io, loaded.file, loaded.cfg);
-        try std.testing.expectEqual(@as(f32, 0), load(a, io).cfg.bgm_volume);
+        const after = load(a, io).cfg;
+        try std.testing.expectEqual(@as(f32, 0), after.bgm_volume);
+        try std.testing.expectEqual(@as(f32, 0.25), after.sfx_volume);
     }
+    try fs.write(io, p, "{\"bgm_volume\":0.5,\"bgm_volume_migrated\":true,\"sfx_volume\":0.25}");
+    const migrated = load(a, io).cfg;
+    try std.testing.expectEqual(@as(f32, 0.5), migrated.bgm_volume);
+    try std.testing.expectEqual(@as(f32, 1), migrated.sfx_volume);
 }
 
 test "a broken config is kept aside instead of being overwritten" {
