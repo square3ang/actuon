@@ -219,12 +219,10 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     const g = &a.g;
     const s = &a.skinslots;
     const u = g.h / 720;
-    g.panel(px, 18 * u, pw, help_y - 26 * u, "");
-
-    _ = g.text(tr("Skin"), px + 18 * u, 28 * u, g.scaled(24), if (a.set.inside) gfx.white else gfx.dim);
     const open_label = tr("Open folder");
     const open_w = g.measure(open_label, g.scaled(13)) + 20 * u;
     const open_x = px + pw - 14 * u - open_w;
+    g.round(open_x, 26 * u, open_w, 28 * u, 14 * u, gfx.slab);
     if (g.ghost(open_x, 26 * u, open_w, 28 * u, open_label, g.scaled(13), gfx.sky, gfx.white)) {
         a.sfx(.confirm);
         settings.openSkinsFolder(a);
@@ -233,21 +231,18 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     const rx = px + 8 * u;
     const rw = pw - 16 * u;
 
-    _ = g.text(tr("GLOBAL DEFAULT"), px + 18 * u, 64 * u, g.scaled(12), gfx.dim);
+    _ = g.text(tr("GLOBAL DEFAULT"), px + 20 * u, 62 * u, g.scaled(13), gfx.dim);
     {
         const y = 84 * u;
         const rh = 40 * u;
         const on = a.set.inside and s.row == 0;
-        const hover = g.hit(rx, y, rw, rh);
-        if (on) {
-            g.round(rx, y, rw, rh, 8 * u, gfx.accent);
-        } else if (hover) g.round(rx, y, rw, rh, 8 * u, gfx.rule);
+        const hover = settings.drawRow(a, rx, y, rw, rh, on);
         const ty = y + (rh - 22 * u) / 2;
         _ = g.text(tr("Default skin"), rx + 12 * u, ty, g.scaled(16), if (a.set.inside or hover) gfx.white else gfx.dim);
         const right = rx + rw - 14 * u;
         const val = defaultName(a);
         const w = @min(g.measure(val, g.scaled(16)), @max(rw - 240 * u, 60 * u));
-        g.textRight("v", right, ty, g.scaled(16), if (on) gfx.white else gfx.dim);
+        g.chevron(right - 6 * u, y + rh / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
         g.textClip(val, right - 26 * u - w, ty, w, g.scaled(16), gfx.white);
         if (a.set.drop.open and a.set.drop_for == .skin) a.set.drop.anchor(y, rh, right);
         if (g.clickIn(right - 34 * u - w, y, w + 42 * u, rh)) {
@@ -267,8 +262,8 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         }
     }
 
-    g.rect(px + 18 * u, 134 * u, pw - 36 * u, 1, gfx.rule);
-    _ = g.text(tr("PER-SCREEN OVERRIDES & OPTIONS"), px + 18 * u, 146 * u, g.scaled(12), gfx.dim);
+    g.rect(px + 20 * u, 134 * u, pw - 40 * u, u, gfx.rule);
+    _ = g.text(tr("PER-SCREEN OVERRIDES & OPTIONS"), px + 20 * u, 144 * u, g.scaled(13), gfx.dim);
     if (hasOverrides(&a.cfg)) {
         const reset_label = tr("Reset all overrides");
         const reset_w = g.measure(reset_label, g.scaled(12)) + 16 * u;
@@ -299,24 +294,15 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         const y = top + @as(f32, @floatFromInt(i - s.first)) * row_h;
         const rh = row_h - 4 * u;
         const on = a.set.inside and s.row == i + 1;
-        const hover = g.hit(rx, y, rw, rh);
-        if (on) {
-            g.round(rx, y, rw, rh, 8 * u, gfx.accent);
-        } else if (hover) g.round(rx, y, rw, rh, 8 * u, gfx.rule);
+        const hover = settings.drawRow(a, rx, y, rw, rh, on);
 
         const ox = rx + rw - 8 * u - options_w;
         const oy = y + 4 * u;
         const oh = rh - 8 * u;
-        const opt_hover = g.hit(ox, oy, options_w, oh);
-        if (on) {
-            g.round(ox, oy, options_w, oh, 6 * u, gfx.white.alpha(if (opt_hover) 58 else 28));
-            g.textCentered(tr("Options"), ox + options_w / 2, oy + (oh - @as(f32, @floatFromInt(g.scaled(13))) * 1.3) / 2, g.scaled(13), gfx.white);
-            if (g.clickIn(ox, oy, options_w, oh)) {
-                s.row = i + 1;
-                a.set.inside = true;
-                openOptions(a, i);
-            }
-        } else if (g.ghost(ox, oy, options_w, oh, tr("Options"), g.scaled(13), gfx.sky.alpha(190), gfx.white)) {
+        const hot = on or g.hit(ox, oy, options_w, oh);
+        if (hot) g.round(ox, oy, options_w, oh, oh / 2, gfx.accent);
+        g.textCentered(tr("Options"), ox + options_w / 2, oy + (oh - 18 * u) / 2, g.scaled(13), if (hot) gfx.ink else gfx.sky);
+        if (g.clickIn(ox, oy, options_w, oh)) {
             s.row = i + 1;
             a.set.inside = true;
             openOptions(a, i);
@@ -330,7 +316,7 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         else if (std.mem.eql(u8, v, config.builtin_skin)) tr("Built-in") else shown(&buf, v);
         const vw = @min(g.measure(value, g.scaled(15)), @max(right - (rx + 180 * u), 60 * u));
         g.textClip(value, right - 22 * u - vw, ty, vw, g.scaled(15), if (on) gfx.white else gfx.dim);
-        g.textRight("v", right, ty, g.scaled(15), if (on) gfx.white else gfx.dim);
+        g.chevron(right - 6 * u, y + rh / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
         if (s.drop.open and s.drop_slot == i) s.drop.anchor(y, rh, right);
 
         if (g.clickIn(right - 30 * u - vw, y, vw + 36 * u, rh)) {

@@ -12,6 +12,20 @@ const Note = core.types.Note;
 
 pub const audio_exts: []const []const u8 = &.{ "wav", "ogg", "flac", "mp3" };
 
+pub const Density = [64]u16;
+
+pub fn noteDensity(chart: *const Chart) Density {
+    var bins: Density = @splat(0);
+    if (chart.last_time_us <= 0) return bins;
+    for (chart.notes) |note| {
+        if (!note.graphed()) continue;
+        const at = @divTrunc(@as(i128, @max(note.time_us, 0)) * bins.len, chart.last_time_us);
+        const i: usize = @intCast(@min(at, bins.len - 1));
+        bins[i] +|= 1;
+    }
+    return bins;
+}
+
 pub const Hit = struct {
     at_us: i64 = 0,
     fast_us: i32 = 0,
@@ -624,7 +638,7 @@ pub const Session = struct {
 };
 
 /// A POOR has no timing, and pressing at nothing could otherwise use up the room kept for real hits.
-fn isTimedHit(judge: u8) bool {
+pub fn isTimedHit(judge: u8) bool {
     return judge < 4;
 }
 
@@ -826,6 +840,21 @@ test "only a hit with a timing is kept for the graph" {
     try std.testing.expect(isTimedHit(3));
     try std.testing.expect(!isTimedHit(4));
     try std.testing.expect(!isTimedHit(5));
+}
+
+test "density counts a long note once and keeps the final note in the graph" {
+    var notes = [_]Note{
+        .{ .time_us = 0, .lane = 0, .kind = .ln_start, .y = 0, .wav = 0 },
+        .{ .time_us = 1, .lane = 0, .kind = .ln_end, .y = 0, .wav = 0 },
+        .{ .time_us = 2, .lane = 1, .kind = .mine, .y = 0, .wav = 0 },
+        .{ .time_us = std.math.maxInt(i64), .lane = 1, .kind = .normal, .y = 1, .wav = 0 },
+    };
+    var chart: Chart = .{ .arena = undefined, .notes = &notes };
+    try std.testing.expectEqual(@as(Density, @splat(0)), noteDensity(&chart));
+    chart.last_time_us = notes[3].time_us;
+    const bins = noteDensity(&chart);
+    try std.testing.expectEqual(1, bins[0]);
+    try std.testing.expectEqual(1, bins[bins.len - 1]);
 }
 
 test "a hostile chart's time does not overflow practice scaling or schedule building" {

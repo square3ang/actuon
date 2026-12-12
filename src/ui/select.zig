@@ -33,13 +33,26 @@ pub const Row = struct {
     target: []const u8 = "",
     extra: []const u8 = "",
     id: i64 = 0,
+
+    fn artwork(row: Row) ?Artwork {
+        if (row.song) |song| return Artwork.of(song);
+        if (row.kind == .folder and row.extra.len != 0) return .{ .dir = row.target, .name = row.extra };
+        return null;
+    }
 };
+
+const View = enum { root, library, folder, table, level, courses, favorites, all };
 
 pub const State = struct {
     arena: ?std.heap.ArenaAllocator = null,
     rows: []Row = &.{},
     cursor: usize = 0,
-    view: enum { root, library, folder, table, level, courses, favorites } = .root,
+    view: View = .root,
+    page_at: u64 = 0,
+    page_direction: f32 = 0,
+    favorites_tab: bool = false,
+    tab_from: f32 = 0,
+    tab_at: u64 = 0,
     table_url: []const u8 = "",
     table_buf: [1024]u8 = undefined,
     table_name: []const u8 = "",
@@ -88,6 +101,9 @@ pub const State = struct {
     logo: ?*gfx.Texture = null,
     jacket_fade_at: u64 = 0,
     scroll_at_ns: u64 = 0,
+    highlight: usize = 0,
+    highlight_at: u64 = 0,
+    sheet_at: u64 = 0,
     jacket_job: ?*JacketJob = null,
     card_art: std.ArrayList(CardArt) = .empty,
     card_job: ?*JacketJob = null,
@@ -490,7 +506,7 @@ fn rootName(root: []const u8) []const u8 {
 
 fn libraryRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
     const root = a.sel.library_root;
-    const st = try a.db.prepare("SELECT folder, MIN(title), COUNT(*) FROM song WHERE (?1='' OR folder=?1 OR folder LIKE ?2 ESCAPE '\\') AND (?3<0 OR mode=?3) GROUP BY folder ORDER BY MIN(title)");
+    const st = try a.db.prepare("SELECT folder, MIN(title), COUNT(*), COALESCE(MAX(NULLIF(stagefile,'')),MAX(banner)) FROM song WHERE (?1='' OR folder=?1 OR folder LIKE ?2 ESCAPE '\\') AND (?3<0 OR mode=?3) GROUP BY folder ORDER BY MIN(title)");
     defer st.deinit();
     st.bindText(1, root);
     st.bindInt(3, filteredMode(&a.sel));
@@ -502,27 +518,23 @@ fn libraryRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void 
             .label = try std.fmt.allocPrint(al, "{s}  ({d})", .{ st.text(1), st.int(2) }),
             .kind = .folder,
             .target = try al.dupe(u8, st.text(0)),
+            .extra = try al.dupe(u8, st.text(3)),
         });
     }
 }
 
-fn folderRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
+fn songRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
     const s = &a.sel;
-    const sql = try std.fmt.allocPrint(al, "{s} WHERE s.folder=?1{s}", .{ db_mod.song_select, orderBy(s.sort) });
+    const filter: []const u8 = switch (s.view) {
+        .folder => " WHERE s.folder=?1",
+        .favorites => " WHERE s.sha256 IN (SELECT sha256 FROM favorite) GROUP BY s.sha256",
+        .all => "",
+        else => unreachable,
+    };
+    const sql = try std.fmt.allocPrint(al, "{s}{s}{s}", .{ db_mod.song_select, filter, orderBy(s.sort) });
     const st = try a.db.prepare(sql);
     defer st.deinit();
-    st.bindText(1, s.folder);
-    while (try st.step()) {
-        const song = try db_mod.readSong(al, st);
-        try rows.append(al, .{ .label = song.title, .song = song });
-    }
-}
-
-fn favoriteRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
-    const s = &a.sel;
-    const sql = try std.fmt.allocPrint(al, "{s} WHERE s.sha256 IN (SELECT sha256 FROM favorite) GROUP BY s.sha256{s}", .{ db_mod.song_select, orderBy(s.sort) });
-    const st = try a.db.prepare(sql);
-    defer st.deinit();
+    if (s.view == .folder) st.bindText(1, s.folder);
     while (try st.step()) {
         const song = try db_mod.readSong(al, st);
         try rows.append(al, .{ .label = song.title, .song = song });
@@ -604,42 +616,46 @@ fn buildRows(a: *App, al: std.mem.Allocator) ![]Row {
     } else switch (s.view) {
         .root => try rootRows(a, al, &rows),
         .library => try libraryRows(a, al, &rows),
-        .folder => try folderRows(a, al, &rows),
+        .folder, .all, .favorites => try songRows(a, al, &rows),
         .table => try tableRows(a, al, &rows),
         .level => try levelRows(a, al, &rows),
         .courses => try courseRows(a, al, &rows),
-        .favorites => try favoriteRows(a, al, &rows),
     }
     return rows.toOwnedSlice(al);
 }
 
-fn clearColor(clear: u8) gfx.Color {
-    return switch (clear) {
-        0 => .{ .r = 64, .g = 69, .b = 82 },
-        1 => .{ .r = 150, .g = 52, .b = 66 },
-        2, 3 => .{ .r = 178, .g = 128, .b = 255 },
-        4 => .{ .r = 124, .g = 226, .b = 148 },
-        5 => .{ .r = 94, .g = 196, .b = 255 },
-        6 => .{ .r = 255, .g = 84, .b = 104 },
-        7 => .{ .r = 255, .g = 214, .b = 92 },
-        else => .{ .r = 150, .g = 245, .b = 245 },
+pub fn modeName(mode: u8) []const u8 {
+    for (mode_filters[1..]) |m| if (@backingInt(m.mode.?) == mode) return m.name;
+    return switch (std.enums.fromInt(core.types.Mode, mode) orelse return "") {
+        .beat4 => "4K",
+        .beat6 => "6K",
+        else => unreachable,
+    };
+}
+
+pub fn difficultyName(d: i32) []const u8 {
+    return switch (d) {
+        1 => "Beginner",
+        2 => "Normal",
+        3 => "Hyper",
+        4 => "Another",
+        5 => "Insane",
+        else => "",
     };
 }
 
 fn diffColor(d: i32) gfx.Color {
     return switch (d) {
         1 => .{ .r = 130, .g = 235, .b = 165 },
-        2 => .{ .r = 140, .g = 195, .b = 255 },
-        3 => .{ .r = 255, .g = 195, .b = 95 },
-        4 => .{ .r = 255, .g = 125, .b = 115 },
-        5 => .{ .r = 215, .g = 155, .b = 255 },
+        2 => .{ .r = 140, .g = 192, .b = 255 },
+        3 => .{ .r = 255, .g = 218, .b = 135 },
+        4 => .{ .r = 255, .g = 154, .b = 139 },
+        5 => .{ .r = 203, .g = 172, .b = 255 },
         else => gfx.white,
     };
 }
 
-const jacket_fade_ms = 250;
-const card_fill: gfx.Color = .{ .r = 36, .g = 46, .b = 72 };
-const card_hover: gfx.Color = .{ .r = 52, .g = 66, .b = 100 };
+const jacket_fade_ms = 190;
 
 fn centeredY(y: f32, h: f32, size: u16) f32 {
     return y + (h - @as(f32, @floatFromInt(size)) * 1.3) / 2;
@@ -694,19 +710,18 @@ const JacketJob = struct {
     }
 };
 
-fn startImageJob(a: *App, sg: db_mod.Song, name: []const u8, image: u64, max_w: c_int) ?*JacketJob {
-    const dir = std.fs.path.dirname(sg.path) orelse return null;
+fn startImageJob(a: *App, image: Artwork, max_w: c_int) ?*JacketJob {
     const j = a.gpa.create(JacketJob) catch return null;
-    const d = a.gpa.dupe(u8, dir) catch {
+    const d = a.gpa.dupe(u8, image.dir) catch {
         a.gpa.destroy(j);
         return null;
     };
-    const st = a.gpa.dupe(u8, name) catch {
+    const st = a.gpa.dupe(u8, image.name) catch {
         a.gpa.free(d);
         a.gpa.destroy(j);
         return null;
     };
-    j.* = .{ .gpa = a.gpa, .io = a.io, .key = image, .dir = d, .stagefile = st, .max_w = max_w };
+    j.* = .{ .gpa = a.gpa, .io = a.io, .key = image.key(), .dir = d, .stagefile = st, .max_w = max_w };
     j.thread = c.SDL_CreateThread(JacketJob.run, "jacket", j);
     if (j.thread == null) {
         j.destroy();
@@ -736,16 +751,23 @@ fn shrink(px: []u8, w: c_int, h: c_int, max_w: c_int) [2]c_int {
 }
 
 const CardArt = struct { key: u64, tex: ?*gfx.Texture, used: u64, at: u64 };
-const card_art_w = 480;
+const card_art_w = 768;
 const card_art_keep = 40;
 
-fn imageKey(sg: db_mod.Song, name: []const u8) u64 {
-    return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, std.fs.path.dirname(sg.path) orelse ""), name);
-}
+const Artwork = struct {
+    dir: []const u8,
+    name: []const u8,
 
-fn cardImage(sg: db_mod.Song) []const u8 {
-    return if (sg.stagefile.len > 0) sg.stagefile else sg.banner;
-}
+    fn key(image: Artwork) u64 {
+        return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, image.dir), image.name);
+    }
+
+    fn of(song: db_mod.Song) ?Artwork {
+        const name = if (song.stagefile.len > 0) song.stagefile else song.banner;
+        if (name.len == 0) return null;
+        return .{ .dir = std.fs.path.dirname(song.path) orelse return null, .name = name };
+    }
+};
 
 fn findCardArt(s: *State, image: u64) ?*CardArt {
     for (s.card_art.items) |*art| if (art.key == image) return art;
@@ -776,28 +798,20 @@ fn tickCardArt(a: *App, reach: usize) void {
     for (0..reach + 1) |off| {
         for ([_]usize{ s.cursor + off, s.cursor -| off }) |i| {
             if (i >= s.rows.len) continue;
-            const song = s.rows[i].song orelse continue;
-            const name = cardImage(song);
-            if (name.len == 0) continue;
-            const image = imageKey(song, name);
-            if (findCardArt(s, image) != null) continue;
-            s.card_job = startImageJob(a, song, name, image, card_art_w);
+            const image = s.rows[i].artwork() orelse continue;
+            if (findCardArt(s, image.key()) != null) continue;
+            s.card_job = startImageJob(a, image, card_art_w);
             return;
         }
     }
 }
 
-fn drawCardArt(a: *App, song: db_mod.Song, x: f32, y: f32, w: f32, h: f32, on: bool) void {
-    const name = cardImage(song);
-    if (name.len == 0) return;
-    const art = findCardArt(&a.sel, imageKey(song, name)) orelse return;
+fn drawCardArt(a: *App, row: Row, x: f32, y: f32, w: f32, h: f32, r: f32) void {
+    const image = row.artwork() orelse return;
+    const art = findCardArt(&a.sel, image.key()) orelse return;
     art.used = a.g.frame;
     const tex = art.tex orelse return;
-    const k = @min(tex.w / w, tex.h / h);
-    const src: c.SDL_FRect = .{ .x = (tex.w - w * k) / 2, .y = (tex.h - h * k) / 2, .w = w * k, .h = h * k };
-    const t = std.math.clamp(@as(f32, @floatFromInt(c.SDL_GetTicks() - art.at)) / jacket_fade_ms, 0, 1);
-    const peak: f32 = if (on) 210 else 130;
-    a.g.spriteHFade(tex, src, .{ .x = x, .y = y, .w = w, .h = h }, 0, @intFromFloat(peak * t));
+    a.g.cover(tex, x, y, w, h, r, .{ .crop_y = 0.41, .alpha = @intFromFloat(255 * gfx.fade(c.SDL_GetTicks() - art.at)) });
 }
 
 fn swapJacket(s: *State, next: ?*gfx.Texture) void {
@@ -807,12 +821,14 @@ fn swapJacket(s: *State, next: ?*gfx.Texture) void {
     s.jacket_fade_at = c.SDL_GetTicks();
 }
 
-/// Waits for the cursor to rest, so scrolling never stalls on image loads.
-fn updateJacket(a: *App) void {
+pub fn updateJacket(a: *App, song: ?db_mod.Song) void {
+    tickJacket(a, if (song) |sg| Artwork.of(sg) else null);
+}
+
+fn tickJacket(a: *App, file: ?Artwork) void {
     const s = &a.sel;
-    const song = if (s.rows.len > 0 and s.cursor < s.rows.len) s.rows[s.cursor].song else null;
     // Keyed by the image, so charts of one song sharing it keep showing it untouched.
-    const image: u64 = if (song) |sg| (if (sg.stagefile.len == 0) 0 else imageKey(sg, sg.stagefile)) else 0;
+    const image: u64 = if (file) |f| f.key() else 0;
     const now = c.SDL_GetTicks();
     if (image != s.jacket_key) {
         s.jacket_key = image;
@@ -832,13 +848,8 @@ fn updateJacket(a: *App) void {
     // Waits out a running fade too, so stepping through songs never cuts one short.
     if (s.jacket_tried or s.jacket_old != null or now - s.jacket_since < 150) return;
     s.jacket_tried = true;
-    if (image == 0) swapJacket(s, null) else s.jacket_job = startImageJob(a, song.?, song.?.stagefile, image, 0);
-}
-
-fn jacketEased(s: *const State) f32 {
-    const elapsed: f32 = @floatFromInt(c.SDL_GetTicks() - s.jacket_fade_at);
-    const t = std.math.clamp(elapsed / jacket_fade_ms, 0, 1);
-    return t * t * (3 - 2 * t);
+    if (file) |f| s.jacket_job = startImageJob(a, f, 0);
+    if (s.jacket_job == null) swapJacket(s, null);
 }
 
 fn jacketPresence(has_new: bool, has_old: bool, eased: f32) f32 {
@@ -852,24 +863,6 @@ test "an image fades in from nothing and out to nothing" {
     try std.testing.expectEqual(@as(f32, 0.75), jacketPresence(false, true, 0.25));
     try std.testing.expectEqual(@as(f32, 1), jacketPresence(true, true, 0.25));
     try std.testing.expectEqual(@as(f32, 0), jacketPresence(false, false, 0.25));
-}
-
-fn drawJacketLayers(a: *App, cover: bool, dst: ?*const c.SDL_FRect) void {
-    const s = &a.sel;
-    const eased = jacketEased(s);
-    if (s.jacket_old) |old| drawJacketTexture(a, old, cover, dst, if (s.jacket == null) 1 - eased else 1);
-    if (s.jacket) |tex| drawJacketTexture(a, tex, cover, dst, eased);
-}
-
-fn drawJacketTexture(a: *App, tex: *gfx.Texture, cover: bool, dst: ?*const c.SDL_FRect, alpha: f32) void {
-    const g = &a.g;
-    const box = if (dst) |d| d.* else c.SDL_FRect{ .x = 0, .y = 0, .w = g.w, .h = g.h };
-    // Dimmed in its own color so text stays readable; a dim layer over it would lag the image's fade.
-    const shade: u8 = if (cover) 80 else 255;
-    const o: gfx.SpriteOptions = .{ .col = .{ .r = shade, .g = shade, .b = shade, .a = @intFromFloat(std.math.clamp(alpha, 0, 1) * 255) } };
-    if (!cover) return g.sprite(tex, null, box, o);
-    const k = @min(tex.w / g.w, tex.h / g.h);
-    g.sprite(tex, .{ .x = (tex.w - g.w * k) / 2, .y = (tex.h - g.h * k) / 2, .w = g.w * k, .h = g.h * k }, box, o);
 }
 
 fn findPreview(al: std.mem.Allocator, io: std.Io, song: db_mod.Song) ?[]const u8 {
@@ -1012,166 +1005,101 @@ fn clearSearch(a: *App) void {
     reload(a);
 }
 
+fn keyHint(g: *gfx.Gfx, label: []const u8, x: f32, cy: f32, w: f32, col: gfx.Color) void {
+    const u = g.h / 720;
+    g.outline(x, cy - 11 * u, w, 22 * u, 5 * u, u, col.alpha(102));
+    g.textCentered(label, x + w / 2, centeredY(cy, 0, g.scaled(14)), g.scaled(14), col);
+}
+
 fn drawHeader(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    const bar_h = 46 * u;
-    g.rect(0, 0, g.w, bar_h, gfx.well.alpha(185));
-    g.rect(0, bar_h, g.w, 1, gfx.white.alpha(16));
-
-    const by = 9 * u;
-    const bh = 28 * u;
-    const sz = g.scaled(13);
-
-    var rx = g.w - 14 * u;
-    const set_label = tr("Settings");
-    const set_w = g.measure(set_label, sz) + 18 * u;
-    rx -= set_w;
-    if (g.ghost(rx, by, set_w, bh, set_label, sz, gfx.dim, gfx.white)) {
-        a.sfxOr(a.sfx_option_open, .confirm);
-        a.scene = .settings;
-    }
-
-    const vs_label = tr("Versus");
-    const vs_w = g.measure(vs_label, sz) + 18 * u;
-    rx -= vs_w + 4 * u;
-    if (g.ghost(rx, by, vs_w, bh, vs_label, sz, gfx.dim, gfx.white)) {
-        a.sfx(.confirm);
-        versus.openScreen(a);
-    }
-
-    rx -= 10 * u;
-    g.rect(rx, by + 6 * u, 1, bh - 12 * u, gfx.white.alpha(26));
-    rx -= 10 * u;
-
-    var mode_buf: [64]u8 = undefined;
-    var mode_full: [72]u8 = undefined;
-    const mode_text = std.fmt.bufPrint(&mode_full, "{s} v", .{i18n.bufPrint(&mode_buf, "Mode: {s}", .{mode_filters[s.mode_filter].name}) catch ""}) catch "";
-    const mode_w = g.measure(mode_text, sz) + 18 * u;
-    rx -= mode_w;
-    if (s.drop.open and s.drop_kind == .mode) s.drop.anchor(by, bh + 4 * u, rx + mode_w);
-    if (g.ghost(rx, by, mode_w, bh, mode_text, sz, if (s.mode_filter != 0) gfx.sky else gfx.dim, gfx.white)) openModeDrop(a);
-
-    var sort_buf: [64]u8 = undefined;
-    var sort_full: [72]u8 = undefined;
-    const sort_text = std.fmt.bufPrint(&sort_full, "{s} v", .{i18n.bufPrint(&sort_buf, "Sort: {s}", .{sortName(s.sort)}) catch ""}) catch "";
-    const sort_w = g.measure(sort_text, sz) + 18 * u;
-    rx -= sort_w + 4 * u;
-    if (s.drop.open and s.drop_kind == .sort) s.drop.anchor(by, bh + 4 * u, rx + sort_w);
-    if (g.ghost(rx, by, sort_w, bh, sort_text, sz, if (s.sort != 0) gfx.sky else gfx.dim, gfx.white)) openSortDrop(a);
-
-    rx -= 10 * u;
-    g.rect(rx, by + 6 * u, 1, bh - 12 * u, gfx.white.alpha(26));
-    rx -= 10 * u;
-
-    const active_search = s.searching or s.search.len > 0;
-    if (active_search) {
-        const sw = 220 * u;
-        rx -= sw;
-        g.round(rx, by, sw, bh, 6 * u, gfx.plate.alpha(230));
-        if (s.searching) g.rect(rx + 4 * u, by + bh - 2 * u, sw - 8 * u, 2 * u, gfx.accent);
-        const clear_w = 24 * u;
-        const clear_x = rx + sw - clear_w;
-        if (g.ghost(clear_x, by + 2 * u, clear_w - 2 * u, bh - 4 * u, "x", sz, gfx.dim, gfx.white)) {
-            clearSearch(a);
-            a.sfx(.back);
-        }
-        if (g.clickIn(rx, by, sw - clear_w, bh)) {
-            startSearch(a);
-            a.sfx(.confirm);
-        }
-        var sbuf: [256]u8 = undefined;
-        const stext = if (s.searching)
-            std.fmt.bufPrint(&sbuf, "{s}_", .{a.text.items}) catch a.text.items
-        else
-            s.search;
-        g.textClip(stext, rx + 10 * u, centeredY(by, bh, sz), sw - clear_w - 14 * u, sz, if (s.searching) gfx.cyan else gfx.white);
-    } else {
-        const search_label = tr("/ Search");
-        const sw = g.measure(search_label, sz) + 18 * u;
-        rx -= sw;
-        if (g.ghost(rx, by, sw, bh, search_label, sz, gfx.dim, gfx.white)) {
-            startSearch(a);
-            a.sfx(.confirm);
-        }
-    }
-
-    var bx: f32 = 16 * u;
+    const bar_h = 72 * u;
+    const cy = bar_h / 2;
+    const gap = g.w * 0.04;
+    const compact = g.w < 800 * u;
+    g.rect(0, bar_h - 1, g.w, 1, gfx.rule);
     if (s.logo == null) s.logo = gfx.loadTexture(g, @embedFile("logo"));
+    const lw = @min(g.w * 0.078, 110 * u);
     if (s.logo) |t| {
-        const lw = 24 * u * t.w / t.h;
-        if (g.clickIn(bx, by + 2 * u, lw, 24 * u) and (s.view != .root or s.search.len > 0)) {
-            clearSearch(a);
+        const lh = lw * t.h / t.w;
+        if (g.clickIn(gap, 0, lw, bar_h)) {
+            if (s.searching or s.search.len != 0) clearSearch(a);
             back(a, .root);
             a.sfx(.back);
         }
-        g.sprite(t, null, .{ .x = bx, .y = by + 2 * u, .w = lw, .h = 24 * u }, .{});
-        bx += lw + 14 * u;
+        g.sprite(t, null, .{ .x = gap, .y = cy - lh / 2, .w = lw, .h = lh }, .{});
     }
 
-    const bc_max = rx - 16 * u - bx;
-    if (bc_max > 40 * u) {
-        const bsz = g.scaled(14);
-        const ty = centeredY(by, bh, bsz);
-        var parent_label: []const u8 = "";
-        var cur_label: []const u8 = tr("Library");
-        var parent_view: ?@TypeOf(s.view) = null;
-        switch (s.view) {
-            .root => {},
-            .library => if (s.library_root.len > 0) {
-                parent_label = tr("Library");
-                parent_view = .root;
-                cur_label = rootName(s.library_root);
-            } else {
-                parent_label = tr("Library");
-                parent_view = .root;
-                cur_label = "";
+    var x = gap * 1.92 + lw;
+    const sz = g.scaled(if (compact) 14 else 17);
+    const icon_w = if (compact) 0 else 31 * u;
+    const now = c.SDL_GetTicks();
+    const favorites = s.view == .favorites and s.search.len == 0;
+    const target: f32 = @floatFromInt(@intFromBool(s.favorites_tab));
+    const tab = std.math.lerp(s.tab_from, target, gfx.space(now - s.tab_at));
+    if (s.favorites_tab != favorites) {
+        s.tab_from = tab;
+        s.tab_at = now;
+        s.favorites_tab = favorites;
+    }
+    const first_x = x;
+    var first_w: f32 = 0;
+    for ([_][]const u8{ tr("All songs"), tr("Favorites"), tr("Versus") }, 0..) |label, i| {
+        const w = g.measure(label, sz) + icon_w;
+        const on = i == @as(usize, @intFromBool(favorites));
+        const col = if (on) gfx.accent else if (g.hit(x, 0, w, bar_h)) gfx.white else gfx.dim;
+        if (i == 0) first_w = w;
+        if (i == 1) g.round(std.math.lerp(first_x, x, tab), bar_h - 4 * u, std.math.lerp(first_w, w, tab), 3 * u, 1.5 * u, gfx.accent);
+        if (!compact) switch (i) {
+            0 => {
+                g.stroke(x + 3 * u, cy - 8 * u, x + 3 * u, cy + 8 * u, 1.8 * u, col);
+                g.stroke(x + 8 * u, cy - 8 * u, x + 8 * u, cy + 8 * u, 1.8 * u, col);
+                g.stroke(x + 13 * u, cy - 7 * u, x + 19 * u, cy + 7 * u, 1.8 * u, col);
             },
-            .folder => {
-                parent_label = if (s.library_root.len > 0) rootName(s.library_root) else tr("Library");
-                parent_view = .library;
-                cur_label = std.fs.path.basename(s.folder);
-            },
-            .table => {
-                parent_label = tr("Library");
-                parent_view = .root;
-                cur_label = if (s.table_name.len > 0) s.table_name else tr("Table");
-            },
-            .level => {
-                parent_label = if (s.table_name.len > 0) s.table_name else tr("Table");
-                parent_view = .table;
-                cur_label = s.level;
-            },
-            .favorites => {
-                parent_label = tr("Library");
-                parent_view = .root;
-                cur_label = tr("Favorites");
-            },
-            .courses => {
-                parent_label = tr("Library");
-                parent_view = .root;
-                cur_label = tr("Courses");
-            },
+            1 => g.heart(x + 11 * u, cy, 10 * u, col),
+            else => g.swords(x + 11 * u, cy, u, col),
+        };
+        _ = g.text(label, x + icon_w, centeredY(0, bar_h, sz), sz, col);
+        if (g.clickIn(x, 0, w, bar_h)) {
+            if (s.searching or s.search.len != 0) clearSearch(a);
+            if (i == 2) versus.openScreen(a) else go(a, if (i == 0) .all else .favorites);
+            a.sfx(.confirm);
         }
-        var cx = bx;
-        if (parent_view) |pv| {
-            const pw = @min(g.measure(parent_label, bsz) + 12 * u, bc_max * 0.48);
-            const hover = g.hit(cx, by, pw, bh);
-            if (hover) g.round(cx, by + 2 * u, pw, bh - 4 * u, 6 * u, gfx.rule.alpha(160));
-            g.textClip(parent_label, cx + 6 * u, ty, pw - 12 * u, bsz, if (hover) gfx.white else gfx.sky);
-            if (g.clickIn(cx, by, pw, bh)) {
-                back(a, pv);
+        x += w + gap * 0.6;
+    }
+
+    const fsiz = g.scaled(14);
+    const settings_w = g.measure(tr("Settings"), fsiz) + 22 * u;
+    const rx = g.w - gap - settings_w;
+    const y = cy - 22 * u;
+    if (g.ghost(rx + 10 * u, y, settings_w, 44 * u, tr("Settings"), fsiz, gfx.dim, gfx.white)) {
+        if (s.searching) _ = keySearching(a, c.SDL_SCANCODE_RETURN);
+        key(a, c.SDL_SCANCODE_F10);
+    }
+    const sw = @max(0, @min(rx - x - 6 * u, g.w * 0.21));
+    const sx = rx - sw - 6 * u;
+    if (s.searching and g.clicked and !g.hit(sx, y, sw, 44 * u)) _ = keySearching(a, c.SDL_SCANCODE_RETURN);
+    if (sw > 95 * u) {
+        g.round(sx, y, sw, 44 * u, 22 * u, if (g.hit(sx, y, sw, 44 * u)) gfx.sheet else gfx.plate);
+        if (s.searching) g.outline(sx, y, sw, 44 * u, 22 * u, 2 * u, gfx.accent);
+        g.ring(sx + 23 * u, cy - 2 * u, 6.5 * u, 1.5 * u, 0, std.math.tau, gfx.dim);
+        g.stroke(sx + 27 * u, cy + 2 * u, sx + 32 * u, cy + 7 * u, 1.5 * u, gfx.dim);
+        const active = s.searching or s.search.len > 0;
+        const text = if (active) s.search else tr("Search songs");
+        const tx = sx + 42 * u;
+        g.textClip(text, tx, centeredY(y, 44 * u, fsiz), sw - 93 * u, fsiz, if (active) gfx.white else gfx.dim);
+        if (s.searching) g.rect(tx + @min(g.measure(text, fsiz), sw - 93 * u), cy - 9 * u, 1.5 * u, 18 * u, gfx.accent);
+        if (active) {
+            if (g.ghost(sx + sw - 38 * u, y, 34 * u, 44 * u, "×", g.scaled(18), gfx.dim, gfx.white)) {
+                clearSearch(a);
                 a.sfx(.back);
             }
-            cx += pw;
-            if (cur_label.len > 0) {
-                _ = g.text(">", cx + 2 * u, ty, bsz, gfx.steel);
-                cx += g.measure(">", bsz) + 8 * u;
-            }
-        }
-        if (cur_label.len > 0 and cx < rx - 16 * u) {
-            g.textClip(cur_label, cx, ty, rx - 16 * u - cx, bsz, gfx.white);
+        } else keyHint(g, if (a.cfg.beatoraja_select) "0" else "F6", sx + sw - 46 * u, cy, 30 * u, gfx.dim);
+        if (g.clickIn(sx, y, sw, 44 * u)) {
+            startSearch(a);
+            a.sfx(.confirm);
         }
     }
 
@@ -1182,6 +1110,24 @@ fn drawHeader(a: *App) void {
             g.rect(0, bar_h - 2 * u, g.w * frac, 2 * u, gfx.accent);
         }
     }
+}
+
+test "the Versus icon opens the lounge even on a 4:3 screen" {
+    const t = @import("testing.zig");
+    const a = try t.open();
+    defer t.close(a);
+    a.cfg.ir_url = "http://127.0.0.1:1";
+    a.cfg.ir_token = "t";
+    var logo: gfx.Texture = .{ .w = 100, .h = 40 };
+    a.sel.logo = &logo;
+    // Without fonts the tabs are only as wide as their icons.
+    a.g = .{ .gpa = a.arena.allocator(), .win = undefined, .max_texture = 8192, .w = 960, .mx = 268, .my = 36, .clicked = true };
+    drawHeader(a);
+    try std.testing.expectEqual(.versus, a.scene);
+    for (a.g.batch.verts.items) |v| {
+        if (@abs(v.x - a.g.mx) < 11 and @abs(v.y - a.g.my) < 11) return;
+    }
+    return error.MissingVersusIcon;
 }
 
 fn drawStatusPill(a: *App) void {
@@ -1201,35 +1147,112 @@ fn drawStatusPill(a: *App) void {
     const pw = @min(g.measure(msg, sz) + 28 * u, g.w * 0.5);
     const ph = 24 * u;
     const px = (g.w - pw) / 2;
-    const py = 52 * u;
+    const py = 76 * u;
     g.round(px, py, pw, ph, 12 * u, gfx.well.alpha(225));
     g.textClip(msg, px + 14 * u, centeredY(py, ph, sz), pw - 28 * u, sz, if (s.scan_thread != null) gfx.dim else gfx.sky);
+}
+
+fn drawCollection(a: *App, x: f32, w: f32) void {
+    const g = &a.g;
+    const s = &a.sel;
+    const u = g.h / 720;
+    const y = 97 * u;
+    const h = 40 * u;
+    const sz = g.scaled(14);
+    var right = x + w - 6 * u;
+    var buf: [64]u8 = undefined;
+    const sort = i18n.bufPrint(&buf, "Sort: {s}", .{sortName(s.sort)}) catch sortName(s.sort);
+    for ([_][]const u8{ sort, mode_filters[s.mode_filter].name }, 0..) |label, i| {
+        const bw = g.measure(label, sz) + (if (i == 0) @as(f32, 70) else 44) * u;
+        const bx = right - bw;
+        const open = s.drop.open and (if (i == 0) s.drop_kind == .sort else s.drop_kind == .mode);
+        if (open) s.drop.anchor(y, h + 4 * u, right);
+        const col = if (open or (i == 1 and s.mode_filter != 0)) gfx.sky else gfx.white;
+        g.round(bx, y, bw, h, h / 2, if (g.hit(bx, y, bw, h)) gfx.slab else gfx.plate);
+        if (i == 0) {
+            for (0..3) |line| {
+                const offset = @as(f32, @floatFromInt(line)) * 4 * u;
+                const ly = y + 16 * u + offset;
+                g.stroke(bx + 16 * u, ly, bx + 28 * u - offset, ly, 1.5 * u, col);
+            }
+        }
+        g.textRight(label, right - 32 * u, centeredY(y, h, sz), sz, col);
+        g.chevron(right - 18 * u, y + h / 2, 9 * u, 1.5 * u, col);
+        if (g.clickIn(bx, y, bw, h)) {
+            if (i == 0) openSortDrop(a) else openModeDrop(a);
+        }
+        right = bx - 8 * u;
+    }
+    var left = x + 6 * u;
+    if (s.view != .root or s.search.len != 0) {
+        g.arrow(left + 8 * u, y + h / 2, 16 * u, 2 * u, if (g.hit(left - 8 * u, y, 32 * u, h)) gfx.white else gfx.dim);
+        if (g.clickIn(left - 8 * u, y, 32 * u, h)) a.click_key = c.SDL_SCANCODE_ESCAPE;
+        left += 30 * u;
+    }
+    const title = if (s.search.len > 0) tr("Search songs") else switch (s.view) {
+        .root => tr("Library"),
+        .library => if (s.library_root.len > 0) rootName(s.library_root) else tr("Library"),
+        .folder => rootName(s.folder),
+        .table => if (s.table_name.len > 0) s.table_name else tr("Table"),
+        .level => s.level,
+        .favorites => tr("Favorites"),
+        .courses => tr("Courses"),
+        .all => tr("All songs"),
+    };
+    const ts = g.scaled(24);
+    const tw = @max(0, right - left - 8 * u);
+    g.textClip(title, left, centeredY(y, h, ts), tw, ts, gfx.white);
+    left += g.measure(title, ts) + 10 * u;
+    if (left < right and (s.search.len > 0 or s.view == .folder or s.view == .all or s.view == .favorites or s.view == .level)) {
+        const count = i18n.bufPrint(&buf, "{d} charts", .{s.rows.len}) catch "";
+        if (left + g.measure(count, sz) < right) _ = g.text(count, left, centeredY(y, h, sz), sz, gfx.dim);
+    }
+}
+
+fn lampName(clear: u8) []const u8 {
+    return if (clear == 0 or clear >= result.clear_names.len) tr("Unplayed") else result.clear_names[clear];
 }
 
 fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    const top = 52 * u;
-    const mid = (top + dock_y) / 2;
-    const row_h = 54 * u;
+    const width = g.w * 0.96 - wheel_x;
+    const top = 151 * u;
+    const bottom = dock_y - 22 * u;
+    const row_h = (bottom - top) / 6;
+    drawCollection(a, wheel_x, width);
+    if (s.rows.len == 0) {
+        const empty = if (s.search.len > 0) tr("No charts match.") else if (a.cfg.roots.len == 0) (if (a.cfg.beatoraja_select) tr("No library folders yet. Press 6 to add one.") else tr("No library folders yet. Press F10 to add one.")) else tr("Nothing here.");
+        g.textCentered(empty, g.w / 2, (top + bottom) / 2, g.scaled(18), gfx.dim);
+        return;
+    }
     const scroll_now = c.SDL_GetTicksNS();
-    s.scroll = scrollStep(s.scroll, @floatFromInt(s.cursor), @as(f32, @floatFromInt(scroll_now -| s.scroll_at_ns)) / std.time.ns_per_s);
+    const target: f32 = @floatFromInt(s.cursor);
+    if (@abs(s.scroll - target) > 5) s.scroll = target;
+    s.scroll = scrollStep(s.scroll, target, @as(f32, @floatFromInt(scroll_now -| s.scroll_at_ns)) / std.time.ns_per_s);
     s.scroll_at_ns = scroll_now;
-    const reach: usize = @intFromFloat((dock_y - top) / row_h / 2 + 2);
-    const first = if (s.cursor > reach) s.cursor - reach else 0;
-    tickCardArt(a, reach);
-    g.clip(0, top, g.w, dock_y - top);
-    var ex_buf: [16]u8 = undefined;
-    for (s.rows[@min(first, s.rows.len)..@min(s.cursor + reach + 1, s.rows.len)], first..) |row, i| {
-        const d = @as(f32, @floatFromInt(i)) - s.scroll;
+    const start = std.math.clamp(s.scroll - 2, 0, @as(f32, @floatFromInt(s.rows.len -| 6)));
+    const first: usize = @intFromFloat(start);
+    tickCardArt(a, 5);
+    const now = c.SDL_GetTicks();
+    if (s.highlight != s.cursor) {
+        s.highlight = s.cursor;
+        s.highlight_at = now;
+    }
+    const progress = gfx.fast(now - s.highlight_at);
+    g.clip(0, top, g.w, bottom - top);
+    defer g.unclip();
+    for (s.rows[first..@min(first + 7, s.rows.len)], first..) |row, i| {
         const on = i == s.cursor;
-        const h = row_h - 5 * u;
-        const y = mid + d * row_h - h / 2;
-        const x = wheel_x + d * d * 4 * u + 24 * u;
-        const rw = g.w - x + 40 * u;
-        // Over the wheel only: rows pass under the header and dock.
-        const hover = g.my >= top and g.my < dock_y and g.hit(x, y, rw, h);
+        const pop = if (on) progress else 0;
+        const cy = top + (@as(f32, @floatFromInt(i)) - start + 0.5) * row_h;
+        const h = row_h - (10 - pop * 6) * u;
+        const y = cy - h / 2;
+        const x = wheel_x - width * 0.015 * pop;
+        const rw = width * (1 + 0.03 * pop);
+        const r = (18 + pop * 4) * u;
+        const hover = g.my >= top and g.my < bottom and g.hit(x, y, rw, h);
         if (hover and g.clickIn(x, y, rw, h)) {
             if (on) {
                 a.click_key = c.SDL_SCANCODE_RETURN;
@@ -1238,153 +1261,238 @@ fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
                 a.sfx(.move);
             }
         }
-        // A solid fill, so the card holds up on any background.
-        g.round(x, y, rw, h, 10 * u, if (on) gfx.accent else if (hover) card_hover else card_fill);
-        if (row.song) |song| drawCardArt(a, song, x, y, rw, h, on);
-        const tsize = g.scaled(15);
-        const ty = centeredY(y, h, tsize);
+        g.round(x, y, rw, h, r, if (on) gfx.slab else gfx.plate);
+        drawCardArt(a, row, x, y, rw, h, r);
+        if (row.song != null or row.artwork() != null or on) g.rowShade(x, y, rw, h, r, if (on) gfx.fade(now - s.highlight_at) else 0);
+        if (on or hover) g.outline(x, y, rw, h, r, if (on) 3 * u else 2 * u, if (on) gfx.accent else gfx.sky.alpha(155));
+        const tsize = g.scaled(20);
+        const right = wheel_x + width * 0.96;
         if (row.song) |song| {
-            // The number carries the difficulty colour; on the accent row only white holds up.
-            g.textCentered(song.shownLevel(), x + 34 * u, centeredY(y, h, g.scaled(18)), g.scaled(18), if (on) gfx.white else diffColor(song.difficulty));
-            g.textClip(row.label, x + 70 * u, ty, @max(g.w - x - 210 * u, 0), tsize, gfx.white);
-            if (song.favorite) g.disc(x + 60 * u, y + h / 2, 3 * u, gfx.amber);
-            if (song.clear > 0) {
-                g.textRight(std.fmt.bufPrint(&ex_buf, "{d}", .{song.ex}) catch "", g.w - 92 * u, centeredY(y, h, g.scaled(12)), g.scaled(12), gfx.white);
-                g.textRight(result.rankOf(song.ex, song.notes), g.w - 42 * u, centeredY(y, h, g.scaled(14)), g.scaled(14), gfx.white);
-            }
-            const lamp = clearColor(song.clear);
-            if (song.clear > 0) g.round(g.w - 22 * u, y + 8 * u, 6 * u, h - 16 * u, 3 * u, lamp);
+            const level = song.shownLevel();
+            const ls = g.scaled(if (level.len > 3) 17 else 24);
+            const level_w = @min(width * 0.12, g.measure(level, ls));
+            const lx = wheel_x + width * 0.073;
+            g.textClip(level, lx - level_w / 2, centeredY(cy, 0, ls), level_w, ls, if (on) gfx.white else diffColor(song.difficulty));
+            const tx = @max(lx + level_w / 2 + 10 * u, wheel_x + width * 0.135);
+            const tw = @max(0, right - tx - 110 * u);
+            const small = g.scaled(14);
+            const sub = if (on) gfx.white else gfx.rgb(0xd1def1);
+            const sy = centeredY(cy + 13 * u, 0, small);
+            g.textClip(row.label, tx, centeredY(cy - 11 * u, 0, tsize), tw, tsize, gfx.white);
+            var buf: [256]u8 = undefined;
+            const diff = difficultyName(song.difficulty);
+            const detail = if (diff.len > 0) diff else song.artist;
+            const text = if (detail.len == 0) modeName(song.mode) else std.fmt.bufPrint(&buf, "{s}  ·  {s}", .{ modeName(song.mode), detail }) catch modeName(song.mode);
+            const inset: f32 = if (song.favorite) 19 * u else 0;
+            if (song.favorite) g.heart(tx + 7 * u, cy + 13 * u, 7 * u, gfx.sky);
+            g.textClip(text, tx + inset, sy, @max(0, tw - inset), small, sub);
+            const gs = g.scaled(18);
+            g.textRight(if (song.ex > 0) result.rankOf(song.ex, song.notes) else "—", right, centeredY(cy - 11 * u, 0, gs), gs, gfx.white);
+            g.textRight(lampName(song.clear), right, sy, small, sub);
         } else {
-            g.textClip(row.label, x + 20 * u, ty, @max(g.w - x - 60 * u, 0), tsize, if (row.kind == .missing) gfx.dim else gfx.white);
+            const col = if (row.kind == .missing) gfx.dim else gfx.white;
+            g.textClip(row.label, wheel_x + 26 * u, centeredY(cy, 0, tsize), @max(width - 90 * u, 0), tsize, col);
+            g.stroke(right - 8 * u, cy - 6 * u, right - 2 * u, cy, 2 * u, col);
+            g.stroke(right - 2 * u, cy, right - 8 * u, cy + 6 * u, 2 * u, col);
         }
-    }
-    g.unclip();
-    if (s.rows.len == 0) {
-        g.textCentered(if (a.cfg.roots.len == 0) (if (a.cfg.beatoraja_select) tr("No library folders yet. Press 6 to add one.") else tr("No library folders yet. Press F10 to add one.")) else if (s.search.len > 0) tr("No charts match.") else tr("Nothing here."), g.w * 0.72, mid - 10 * u, g.scaled(16), gfx.dim);
     }
 }
 
 /// The ranking waits for the cursor to rest, so scrolling past charts asks the server nothing.
 const board_delay_ms = 400;
 
-pub fn drawSongData(g: *gfx.Gfx, song: db_mod.Song, lx: f32, y: f32, lw: f32) f32 {
+pub fn drawMetadata(g: *gfx.Gfx, song: db_mod.Song, x: f32, cy: f32, w: f32) void {
     const u = g.h / 720;
-    var iy = y;
-    g.textClip(song.title, lx, iy, lw, g.scaled(24), gfx.white);
-    iy += 34 * u;
-    g.textClip(song.artist, lx, iy, lw, g.scaled(14), gfx.sky);
-    g.textClip(song.genre, lx + lw * 0.55, iy, lw * 0.45, g.scaled(14), gfx.dim);
-    iy += 24 * u;
-    const cw = (lw - 12 * u) / 3;
-    const ph = 50 * u;
-    g.panel(lx, iy, cw, ph, "NOTES");
-    g.digits(lx + cw - 8 * u, iy + 12 * u, g.scaled(24), 4, song.notes, gfx.white);
-    g.panel(lx + cw + 6 * u, iy, cw, ph, "BPM");
-    g.digits(lx + cw * 2 - 2 * u, iy + 12 * u, g.scaled(24), 3, @intFromFloat(@max(song.max_bpm, 0)), gfx.cyan);
-    if (song.min_bpm != song.max_bpm) g.fmt(lx + cw + 14 * u, iy + 28 * u, g.scaled(12), gfx.dim, "{d:.0}~", .{song.min_bpm});
     const len_s: u64 = @intCast(@divTrunc(@max(song.length_ms, 0), 1000));
-    g.panel(lx + (cw + 6 * u) * 2, iy, cw, ph, "TIME");
-    var tb: [16]u8 = undefined;
-    g.textRight(std.fmt.bufPrint(&tb, "{d}:{d:0>2}", .{ len_s / 60, len_s % 60 }) catch "", lx + lw - 8 * u, iy + 12 * u, g.scaled(24), gfx.white);
-    return iy + ph + 6 * u;
+    var buf: [3][48]u8 = undefined;
+    var notes: [13]u8 = undefined;
+    const labels = [_][]const u8{
+        modeName(song.mode),
+        if (song.min_bpm != song.max_bpm)
+            std.fmt.bufPrint(&buf[0], "{d:.0}–{d:.0} BPM", .{ song.min_bpm, song.max_bpm }) catch "BPM"
+        else
+            std.fmt.bufPrint(&buf[0], "{d:.0} BPM", .{song.max_bpm}) catch "BPM",
+        i18n.bufPrint(&buf[1], "{s} notes", .{result.scoreText(&notes, song.notes)}) catch "",
+        std.fmt.bufPrint(&buf[2], "{d}:{d:0>2}", .{ len_s / 60, len_s % 60 }) catch "",
+    };
+    const size = g.scaled(if (w < 450 * u) 14 else 17);
+    var text_w: f32 = 0;
+    for (labels) |label| text_w += g.measure(label, size);
+    const icons = text_w + 140 * u <= w;
+    const icon_w: f32 = if (icons) 28 * u else 0;
+    var left = x + 4 * u;
+    const remaining = w - 8 * u - icon_w * 4;
+    const gap = @max(0, (remaining - text_w) / 3);
+    const fit = std.math.clamp((remaining - 12 * u) / @max(text_w, 1), 0, 1);
+    for (labels, 0..) |label, i| {
+        const cx = left + 10 * u;
+        const t = 1.6 * u;
+        if (icons) switch (i) {
+            0 => {
+                g.outline(cx - 9 * u, cy - 7 * u, 18 * u, 14 * u, 3 * u, t, gfx.dim);
+                for ([_]f32{ -3, 3 }) |offset| {
+                    const xx = cx + offset * u;
+                    g.stroke(xx, cy - 6 * u, xx, cy + 7 * u, u, gfx.dim);
+                    g.round(xx - 1.5 * u, cy - 6 * u, 3 * u, 7 * u, u, gfx.dim);
+                }
+            },
+            1 => {
+                const points = [_][2]f32{ .{ -9, 0 }, .{ -5, 0 }, .{ -2, -8 }, .{ 2, 8 }, .{ 5, 0 }, .{ 9, 0 } };
+                for (points[0..5], points[1..]) |p, q| g.stroke(cx + p[0] * u, cy + p[1] * u, cx + q[0] * u, cy + q[1] * u, t, gfx.dim);
+            },
+            2 => {
+                for ([_]f32{ 0, 1 }) |k| {
+                    const xx = cx + (10 * k - 3) * u;
+                    const yy = cy - 2 * k * u;
+                    g.ring(xx - 2.5 * u, yy + 5 * u, 3.4 * u, t, 0, std.math.tau, gfx.dim);
+                    g.stroke(xx, yy + 5 * u, xx, yy - 6 * u, t, gfx.dim);
+                    g.stroke(cx - 3 * u, cy - (6 - 3 * k) * u, cx + 7 * u, cy - (8 - 3 * k) * u, t, gfx.dim);
+                }
+            },
+            else => {
+                g.ring(cx, cy, 8.5 * u, t, 0, std.math.tau, gfx.dim);
+                g.stroke(cx, cy - 5 * u, cx, cy, t, gfx.dim);
+                g.stroke(cx, cy, cx + 4 * u, cy + 2 * u, t, gfx.dim);
+            },
+        };
+        left += icon_w;
+        const tw = g.measure(label, size) * fit;
+        g.textClip(label, left, centeredY(cy, 0, size), tw, size, gfx.white);
+        left += tw + @max(gap, 4 * u);
+    }
+}
+
+pub fn drawCover(a: *App, row: Row, x: f32, y: f32, w: f32, h: f32, favorite_button: bool) void {
+    const g = &a.g;
+    const s = &a.sel;
+    const u = g.h / 720;
+    const r = @min(w * 0.06, 30 * u);
+    g.round(x, y, w, h, r, gfx.plate);
+    const now = c.SDL_GetTicks();
+    const age = now - s.jacket_fade_at;
+    const eased = gfx.fade(age);
+    const fallback = 1 - jacketPresence(s.jacket != null, s.jacket_old != null, eased);
+    if (fallback > 0) {
+        const cx = x + w / 2;
+        const cy = y + h * 0.39;
+        const alpha = 135 * fallback;
+        const col = gfx.sky.alpha(@intFromFloat(alpha));
+        if (row.song) |song| {
+            const size = g.scaled(72);
+            const tw = @min(w * 0.85, g.measure(song.shownLevel(), size));
+            g.textClip(song.shownLevel(), cx - tw / 2, centeredY(cy, 0, size), tw, size, col);
+        } else if (row.kind == .group and row.id == 2) {
+            // Opaque segments keep the joins from brightening as the cover fades.
+            g.heart(cx, cy, 42 * u, gfx.mix(gfx.plate, gfx.sky, alpha / 255));
+        } else if (s.logo) |logo| {
+            const lw = w * 0.42;
+            const lh = lw * logo.h / logo.w;
+            g.sprite(logo, null, .{ .x = cx - lw / 2, .y = cy - lh / 2, .w = lw, .h = lh }, .{ .col = col });
+        }
+    }
+    if (s.jacket_old) |old| g.cover(old, x, y, w, h, r, .{ .crop_y = 0.32, .alpha = if (s.jacket != null) 255 else @intFromFloat(255 * (1 - eased)) });
+    if (s.jacket) |tex| g.cover(tex, x, y, w, h, r, .{ .crop_y = 0.32, .alpha = @intFromFloat(255 * eased), .enter_ms = age });
+    g.coverShade(x, y, w, h, r);
+    const inset = @min(w * 0.06, 32 * u);
+    const fav = favorite_button and row.song != null;
+    const tw = @max(0, w - inset * 2 - (if (fav) @as(f32, 64) else 0) * u);
+    var title_sz = g.scaled(@min(56, h / u * 0.18));
+    var title = g.measureSize(row.label, title_sz);
+    while (title_sz > g.scaled(24) and title.w > tw) {
+        title_sz -|= @max(1, g.scaled(8));
+        title = g.measureSize(row.label, title_sz);
+    }
+    const sub = if (row.song) |song| song.artist else if (row.kind == .missing) tr("download this chart") else tr("open");
+    const sub_sz = g.scaled(16);
+    const sub_h = g.measureSize(sub, sub_sz).h;
+    const sub_y = y + h - inset - 12 * u - sub_h / 2;
+    const delay = now - s.highlight_at;
+    const title_y = sub_y - title.h - 4 * u * gfx.space(delay);
+    g.textClip(row.label, x + inset, title_y, tw, title_sz, gfx.rgb(0xffffff).alpha(@intFromFloat(175 + 80 * gfx.fade(delay))));
+    g.textClip(sub, x + inset, sub_y, tw, sub_sz, gfx.white);
+    if (fav) {
+        const fx = x + w - inset - 27 * u;
+        const fy = (title_y + sub_y + sub_h) / 2;
+        const hover = g.hit(fx - 27 * u, fy - 27 * u, 54 * u, 54 * u);
+        g.disc(fx, fy, 27 * u, if (row.song.?.favorite) gfx.accent else if (hover) gfx.slab else gfx.rgb(0x10192d).alpha(184));
+        g.heart(fx, fy, 10 * u, if (row.song.?.favorite) gfx.ink else gfx.white);
+        if (hover and g.clicked) {
+            g.clicked = false;
+            a.sfx(.adjust);
+            toggleFavorite(a, row.song.?);
+        }
+    }
 }
 
 fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
     const g = &a.g;
     const s = &a.sel;
     const u = g.h / 720;
-    const lx = 14 * u;
-    const lw = wheel_x - 22 * u;
-    const jack_w = @min(lw, 355 * u);
-    const jack_h = jack_w * 0.75;
-    const jy = 56 * u;
-    g.round(lx, jy, jack_w, jack_h, 8 * u, gfx.plate);
-    const jcx = lx + jack_w / 2;
-    const jcy = jy + jack_h / 2;
-    const cur_song = if (s.rows.len > 0 and s.cursor < s.rows.len) s.rows[s.cursor].song else null;
-    const jack_rect: c.SDL_FRect = .{ .x = lx, .y = jy, .w = jack_w, .h = jack_h };
-    const level_alpha = 1 - jacketPresence(s.jacket != null, s.jacket_old != null, jacketEased(s));
-    if (level_alpha > 0) {
-        const big = if (cur_song) |song| song.shownLevel() else "";
-        g.textCentered(big, jcx, jcy - 44 * u, g.scaled(72), gfx.white.alpha(@intFromFloat(255 * level_alpha)));
+    const x = g.w * 0.04;
+    const w = wheel_x - x * 2;
+    const row = if (s.cursor < s.rows.len) s.rows[s.cursor] else return;
+    const top = 94 * u;
+    const bottom = dock_y - 180 * u;
+    drawCover(a, row, x, top, w, bottom - top, true);
+    const song = selectedSong(s) orelse return;
+    drawMetadata(g, song, x, bottom + 30 * u, w);
+    const y = bottom + 60 * u;
+    g.rect(x, y, w, 1, gfx.rule);
+    const small = g.scaled(14);
+    const left = x + 4 * u;
+    const right = x + w - 4 * u;
+    const ty = centeredY(y + 25 * u, 0, small);
+    const label = tr("Personal best");
+    const label_right = left + g.text(label, left, ty, small, gfx.dim).w;
+    const lamp = lampName(song.clear);
+    const lamp_x = right - g.measure(lamp, small);
+    const lamp_col = switch (song.clear) {
+        0 => gfx.dim,
+        1 => gfx.rgb(0xffa9a1),
+        else => gfx.sky,
+    };
+    g.textRight(lamp, right, ty, small, lamp_col);
+    if (song.clear > 1) {
+        const cx = lamp_x - 14 * u;
+        const cy = y + 25 * u;
+        g.ring(cx, cy, 7.5 * u, 1.4 * u, 0, std.math.tau, lamp_col);
+        g.stroke(cx - 4 * u, cy, cx - u, cy + 3 * u, 1.5 * u, lamp_col);
+        g.stroke(cx - u, cy + 3 * u, cx + 4 * u, cy - 3 * u, 1.5 * u, lamp_col);
     }
-    drawJacketLayers(a, false, &jack_rect);
-    var iy = jy + jack_h + 8 * u;
-    if (s.rows.len > 0 and s.cursor < s.rows.len) {
-        if (cur_song) |song| {
-            iy = drawSongData(g, song, lx, iy, lw);
-            const strip_h = 34 * u;
-            const sh = @min(dock_y - iy - strip_h - 8 * u, 88 * u);
-            if (sh > 56 * u) {
-                const lamp = clearColor(song.clear);
-                g.panel(lx, iy, lw, sh, "BEST");
-                if (song.clear > 0) g.round(lx + 6 * u, iy + 16 * u, 5 * u, sh - 22 * u, 3 * u, lamp);
-                _ = g.text(result.clear_names[song.clear], lx + 18 * u, iy + 16 * u, g.scaled(16), if (song.clear == 0) gfx.dim else lamp);
-                if (song.miss >= 0 and song.played > 0) g.fmt(lx + 18 * u, iy + 38 * u, g.scaled(12), gfx.dim, "BP {d}   PLAYS {d}", .{ song.miss, song.played });
-                g.digits(lx + lw * 0.74, iy + 12 * u, g.scaled(48), 5, song.ex, gfx.white);
-                // An assist lamp alone has no score to rank.
-                if (song.ex > 0) g.textRight(result.rankOf(song.ex, song.notes), lx + lw - 10 * u, iy + 12 * u, g.scaled(48), gfx.cyan);
-                if (s.board) |b| {
-                    var place: [64]u8 = undefined;
-                    _ = g.text(b.placeText(&place), lx + 18 * u, iy + sh - 18 * u, g.scaled(12), gfx.sky);
-                }
-                iy += sh + 6 * u;
-            }
-            const bh = 28 * u;
-            if (iy + bh <= dock_y - 4 * u) {
-                const bsz = g.scaled(13);
-                var ax = lx;
-                const gap = 4 * u;
-                const pr_label = tr("Practice");
-                const pr_w = g.measure(pr_label, bsz) + 18 * u;
-                if (g.ghost(ax, iy, pr_w, bh, pr_label, bsz, gfx.dim, gfx.white)) {
-                    a.sfx(.confirm);
-                    practice.open(a, song);
-                }
-                ax += pr_w + gap;
+    var extra_x = label_right + 14 * u;
+    var buf: [96]u8 = undefined;
+    if (song.miss >= 0 and song.played > 0) {
+        const bp = std.fmt.bufPrint(&buf, "BP {d}   ×{d}", .{ song.miss, song.played }) catch "";
+        if (extra_x + g.measure(bp, small) < lamp_x - 30 * u) extra_x += g.text(bp, extra_x, ty, small, gfx.dim).w + 14 * u;
+    }
+    if (s.board) |b| g.textClip(b.placeText(&buf), extra_x, ty, @max(0, lamp_x - extra_x - 30 * u), small, gfx.sky);
+    const rank = if (song.ex > 0) result.rankOf(song.ex, song.notes) else "—";
+    const rs = @min(56 * u, w * 0.13);
+    const rw = @as(f32, @floatFromInt(if (song.ex > 0) rank.len else 1)) * rs * 0.72;
+    g.rank(rank, left + rw / 2, y + 70 * u, rs, gfx.accent);
+    const tx = left + rw + 16 * u;
+    const rate = @as(f64, @floatFromInt(song.ex)) * 50 / @as(f64, @floatFromInt(@max(1, song.notes)));
+    const pct = if (song.ex > 0) std.fmt.bufPrint(&buf, "{d:.2}%", .{rate}) catch "" else tr("No record");
+    const pw = g.text(pct, tx, centeredY(y + 60 * u, 0, g.scaled(24)), g.scaled(24), gfx.white).w;
+    var nums: [2][13]u8 = undefined;
+    const ex = std.fmt.bufPrint(&buf, "EX {s} / {s}", .{ if (song.ex > 0) result.scoreText(&nums[0], song.ex) else "—", result.scoreText(&nums[1], song.notes *| 2) }) catch "";
+    const ew = g.text(ex, tx, centeredY(y + 86 * u, 0, small), small, gfx.dim).w;
+    const gx = @max(tx + @max(pw, ew) + 12 * u, x + w * 0.55);
+    if (gx < right) drawGraph(a, gx, y + 92 * u, right - gx);
+}
 
-                const replays = replaysOf(a, song.sha256);
-                if (replays > 0) {
-                    var rep_buf: [32]u8 = undefined;
-                    var rep_full: [40]u8 = undefined;
-                    const rep_label = std.fmt.bufPrint(&rep_full, "{s} v", .{i18n.bufPrint(&rep_buf, "Replay: {d}/{d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch ""}) catch "";
-                    const rep_w = g.measure(rep_label, bsz) + 18 * u;
-                    if (s.drop.open and s.drop_kind == .replay) s.drop.anchor(iy, bh, ax + rep_w);
-                    if (g.ghost(ax, iy, rep_w, bh, rep_label, bsz, gfx.sky, gfx.white)) openReplayDrop(a, replays);
-                    ax += rep_w + gap;
-                }
-
-                const fav_label = tr("Favorite");
-                const fav_w = g.measure(fav_label, bsz) + 18 * u;
-                if (g.ghost(ax, iy, fav_w, bh, fav_label, bsz, if (song.favorite) gfx.amber else gfx.dim, if (song.favorite) gfx.amber else gfx.white)) {
-                    a.sfx(.adjust);
-                    toggleFavorite(a, song);
-                }
-                ax += fav_w + gap;
-
-                const ir_w = g.measure("IR", bsz) + 18 * u;
-                if (g.ghost(ax, iy, ir_w, bh, "IR", bsz, gfx.dim, gfx.white)) {
-                    a.sfx(.confirm);
-                    openRanking(a);
-                }
-                ax += ir_w + gap;
-
-                const fl_label = tr("Folder");
-                const fl_w = g.measure(fl_label, bsz) + 18 * u;
-                if (ax + fl_w <= lx + lw + 4 * u) {
-                    if (g.ghost(ax, iy, fl_w, bh, fl_label, bsz, gfx.dim, gfx.white)) {
-                        a.sfx(.confirm);
-                        setFolder(a, song.folder);
-                    }
-                }
-            }
-        } else {
-            g.textClip(s.rows[s.cursor].label, lx, iy, lw, g.scaled(32), gfx.white);
-            iy += 44 * u;
-            var hint_key: [32]u8 = undefined;
-            const open_key = guideKey(a, a.cfg.p1[0], "Enter", &hint_key);
-            g.fmt(lx, iy, g.scaled(14), gfx.sky, "{s}: {s}", .{ open_key, if (s.rows[s.cursor].kind == .missing) tr("download this chart") else tr("open") });
-        }
+fn drawGraph(a: *App, x: f32, bottom: f32, w: f32) void {
+    const s = &a.sel;
+    if (!s.preview_checked or !std.mem.eql(u8, a.preview.current_path, s.preview_buf[0..s.preview_len])) return;
+    const bins = &a.preview.graph;
+    const peak = std.mem.max(u16, bins);
+    if (peak == 0) return;
+    const u = a.g.h / 720;
+    const step = w / bins.len;
+    const scale = 44 * u / @as(f32, @floatFromInt(peak));
+    for (bins, 0..) |n, i| {
+        const bh = @as(f32, @floatFromInt(n)) * scale;
+        a.g.vgrad(x + step * @as(f32, @floatFromInt(i)), bottom - bh, @max(0.5, step - u), bh, gfx.cyan, gfx.rgb(0x4476eb));
     }
 }
 
@@ -1393,6 +1501,10 @@ fn drawDock(a: *App, dock_y: f32) void {
     const s = &a.sel;
     const u = g.h / 720;
     const cfg = &a.cfg;
+    const bar_h = g.h - dock_y;
+    const cy = dock_y + bar_h / 2;
+    g.rect(0, dock_y, g.w, bar_h, gfx.plate);
+    g.rect(0, dock_y, g.w, 1, gfx.rule);
     if (cfg.beatoraja_select) {
         const Tab = struct { sc: ?u32, key: []const u8, label: []const u8, value: []const u8 };
         var replay_buf: [16]u8 = undefined;
@@ -1408,15 +1520,17 @@ fn drawDock(a: *App, dock_y: f32) void {
         const tw = (g.w - 28 * u - 6 * u * (n - 1)) / n;
         for (all, 0..) |t, i| {
             const x = 14 * u + (tw + 6 * u) * @as(f32, @floatFromInt(i));
-            if (g.clickIn(x, dock_y, tw, 44 * u)) {
-                if (t.sc) |sc| a.click_key = sc;
+            if (t.sc == c.SDL_SCANCODE_4 and s.drop.open and s.drop_kind == .replay) s.drop.anchor(dock_y, 48 * u, x + tw);
+            if (g.clickIn(x, dock_y, tw, 48 * u)) {
+                if (t.sc == c.SDL_SCANCODE_4 and replays > 0) {
+                    openReplayDrop(a, replays);
+                } else if (t.sc) |sc| a.click_key = sc;
             }
-            g.round(x, dock_y, tw, 44 * u, 8 * u, if (g.hit(x, dock_y, tw, 44 * u)) gfx.rule else gfx.plate.alpha(225));
+            if (g.hit(x, dock_y, tw, 48 * u)) g.round(x, dock_y + 4 * u, tw, 44 * u, 12 * u, gfx.slab);
             const text_x = x + 46 * u;
-            g.round(x + 8 * u, dock_y + 6 * u, 30 * u, 18 * u, 4 * u, gfx.accent);
-            _ = g.text(t.key, x + 14 * u, dock_y + 6 * u, g.scaled(12), gfx.white);
-            _ = g.text(t.label, text_x, dock_y + 5 * u, g.scaled(12), gfx.dim);
-            g.textClip(t.value, text_x, dock_y + 20 * u, x + tw - 10 * u - text_x, g.scaled(16), gfx.white);
+            keyHint(g, t.key, x + 8 * u, dock_y + 27 * u, 30 * u, gfx.sky);
+            g.textClip(t.label, text_x, dock_y + 9 * u, tw - 52 * u, g.scaled(12), gfx.dim);
+            g.textClip(t.value, text_x, dock_y + 24 * u, tw - 52 * u, g.scaled(16), gfx.white);
         }
         var name_buf: [4][32]u8 = undefined;
         const start = settings.keyName(cfg.start_select[0], &name_buf[0]);
@@ -1444,58 +1558,80 @@ fn drawDock(a: *App, dock_y: f32) void {
         return;
     }
 
-    const bar_h = g.h - dock_y;
-    g.rect(0, dock_y, g.w, bar_h, gfx.well.alpha(205));
-    g.rect(0, dock_y, g.w, 1, gfx.white.alpha(16));
-
-    const opt_label = tr("Options");
-    const opt_sz = g.scaled(14);
-    const opt_w = g.measure(opt_label, opt_sz) + 32 * u;
-    const opt_h = 34 * u;
-    const opt_x = g.w - 16 * u - opt_w;
+    const compact = g.w < 1000 * u;
+    const opt_label = if (compact) tr("Options") else tr("Play Options");
+    const opt_sz = g.scaled(if (compact) 15 else 17);
+    const opt_w = g.measure(opt_label, opt_sz) + 74 * u;
+    const opt_h = 54 * u;
+    const opt_x = g.w * 0.04;
     const opt_y = dock_y + (bar_h - opt_h) / 2;
     const opt_hover = g.hit(opt_x, opt_y, opt_w, opt_h);
-    g.round(opt_x, opt_y, opt_w, opt_h, 7 * u, if (opt_hover) gfx.mix(gfx.accent, gfx.white, 0.14) else gfx.accent);
-    g.textCentered(opt_label, opt_x + opt_w / 2, centeredY(opt_y, opt_h, opt_sz), opt_sz, gfx.white);
-    if (g.clickIn(opt_x, opt_y, opt_w, opt_h)) {
-        s.options_open = true;
-        s.options_row = 0;
-        a.sfxOr(a.sfx_option_open, .confirm);
+    g.round(opt_x, opt_y, opt_w, opt_h, opt_h / 2, if (opt_hover) gfx.rule else gfx.slab);
+    for ([_]f32{ -1, 1 }) |side| {
+        const ly = cy + side * 5 * u;
+        const cx = opt_x + (34 + side * 3) * u;
+        g.stroke(opt_x + 25 * u, ly, cx - 3 * u, ly, 1.5 * u, gfx.white);
+        g.stroke(cx + 3 * u, ly, opt_x + 43 * u, ly, 1.5 * u, gfx.white);
+        g.ring(cx, ly, 3.6 * u, 1.6 * u, 0, std.math.tau, gfx.white);
     }
+    _ = g.text(opt_label, opt_x + 52 * u, centeredY(opt_y, opt_h, opt_sz), opt_sz, gfx.white);
+    if (g.clickIn(opt_x, opt_y, opt_w, opt_h)) a.click_key = c.SDL_SCANCODE_O;
 
-    var hint_rx = opt_x - 14 * u;
-    const hsz = g.scaled(12);
-    const hy = dock_y + (bar_h - 26 * u) / 2;
-    const esc_label = tr("Esc Back");
-    const esc_w = g.measure(esc_label, hsz) + 16 * u;
-    hint_rx -= esc_w;
-    if (g.ghost(hint_rx, hy, esc_w, 26 * u, esc_label, hsz, gfx.steel, gfx.white)) a.click_key = c.SDL_SCANCODE_ESCAPE;
-    if (selectedSong(s) != null) {
+    const song = selectedSong(s);
+    const has_row = s.cursor < s.rows.len;
+    const play_label = if (song != null and !a.versus.picking) (if (s.autoplay) tr("Autoplay") else tr("Play")) else if (has_row and s.rows[s.cursor].kind == .missing) tr("download this chart") else tr("open");
+    const pw = g.measure(play_label, opt_sz);
+    const bw = @max(pw + 134 * u, g.w * 0.18);
+    const bx = g.w - opt_x - bw;
+    const by = cy - 28 * u;
+    const hot = g.hit(bx, by, bw, 56 * u);
+    const ink = if (has_row) gfx.ink else gfx.dim;
+    g.round(bx, by, bw, 56 * u, 28 * u, if (!has_row) gfx.slab else if (hot) gfx.hover else gfx.accent);
+    const play_x = bx + (bw - pw - 44 * u) / 2;
+    _ = g.text("▶", play_x - 26 * u, centeredY(cy, 0, g.scaled(16)), g.scaled(16), ink);
+    _ = g.text(play_label, play_x, centeredY(cy, 0, opt_sz), opt_sz, ink);
+    keyHint(g, "Enter", play_x + pw + 19 * u, cy, 49 * u, ink);
+    if (has_row and g.clickIn(bx, by, bw, 56 * u)) a.click_key = c.SDL_SCANCODE_RETURN;
+
+    var hint_rx = bx - 12 * u;
+    const hsz = g.scaled(14);
+    const hy = cy - 20 * u;
+    if (song) |sg| {
         const tab_label = tr("Tab Actions");
-        const tab_w = g.measure(tab_label, hsz) + 16 * u;
-        hint_rx -= tab_w + 4 * u;
-        if (g.ghost(hint_rx, hy, tab_w, 26 * u, tab_label, hsz, gfx.steel, gfx.white)) a.click_key = c.SDL_SCANCODE_TAB;
+        const tab_w = g.measure(tab_label, hsz) + 24 * u;
+        hint_rx -= tab_w;
+        if (g.ghost(hint_rx, hy, tab_w, 40 * u, tab_label, hsz, gfx.dim, gfx.white)) a.click_key = c.SDL_SCANCODE_TAB;
+        const replays = replaysOf(a, sg.sha256);
+        if (replays > 0) {
+            var rep_buf: [48]u8 = undefined;
+            const rep_label = i18n.bufPrint(&rep_buf, "Replay: {d}/{d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch "";
+            const rep_w = g.measure(rep_label, hsz) + 24 * u;
+            if (s.drop.open and s.drop_kind == .replay) s.drop.anchor(hy, 40 * u, hint_rx);
+            hint_rx -= rep_w;
+            if (g.ghost(hint_rx, hy, rep_w, 40 * u, rep_label, hsz, gfx.sky, gfx.white)) openReplayDrop(a, replays);
+        }
+    } else {
+        const esc_label = tr("Esc Back");
+        const esc_w = g.measure(esc_label, hsz) + 24 * u;
+        hint_rx -= esc_w;
+        if (g.ghost(hint_rx, hy, esc_w, 40 * u, esc_label, hsz, gfx.dim, gfx.white)) a.click_key = c.SDL_SCANCODE_ESCAPE;
     }
 
     var green_buf: [16]u8 = undefined;
     const OptSeg = struct { label: []const u8, value: []const u8, row: ?u8 };
     const segs = [_]OptSeg{
-        .{ .label = "RANDOM", .value = random_names[cfg.random], .row = 0 },
-        .{ .label = "GAUGE", .value = gauge_names[cfg.gauge_type], .row = 1 },
-        .{ .label = "LN MODE", .value = ln_names[cfg.ln_mode], .row = 4 },
-        .{ .label = "GREEN", .value = std.fmt.bufPrint(&green_buf, "{d} ms", .{cfg.green_ms}) catch "", .row = 5 },
-        .{ .label = tr("AUTOPLAY"), .value = if (s.autoplay) "ON" else "OFF", .row = null },
+        .{ .label = tr("Gauge"), .value = gauge_names[cfg.gauge_type], .row = 1 },
+        .{ .label = tr("Random"), .value = random_names[cfg.random], .row = 0 },
+        .{ .label = tr("LN mode"), .value = ln_names[cfg.ln_mode], .row = 4 },
+        .{ .label = tr("Green number"), .value = std.fmt.bufPrint(&green_buf, "{d} ms", .{cfg.green_ms}) catch "", .row = 5 },
+        .{ .label = tr("Autoplay"), .value = if (s.autoplay) "ON" else "OFF", .row = null },
     };
-    const left_max = @max(hint_rx - 24 * u, 300 * u);
-    const seg_w = @min(left_max / @as(f32, @floatFromInt(segs.len)), 164 * u);
-    const seg_y = dock_y + 6 * u;
-    const seg_h = bar_h - 12 * u;
-    for (segs, 0..) |seg, i| {
-        const x = 14 * u + seg_w * @as(f32, @floatFromInt(i));
-        if (i > 0) g.rect(x, dock_y + 12 * u, 1, bar_h - 24 * u, gfx.white.alpha(18));
-        const hover = g.hit(x + 2 * u, seg_y, seg_w - 4 * u, seg_h);
-        if (hover) g.round(x + 2 * u, seg_y, seg_w - 4 * u, seg_h, 6 * u, gfx.plate.alpha(200));
-        if (g.clickIn(x + 2 * u, seg_y, seg_w - 4 * u, seg_h)) {
+    var x = opt_x + opt_w + 20 * u;
+    for (segs) |seg| {
+        const seg_w = @max(g.measure(seg.label, hsz), g.measure(seg.value, opt_sz)) + 32 * u;
+        if (x + seg_w > hint_rx) break;
+        if (g.hit(x, opt_y, seg_w, opt_h)) g.round(x, opt_y, seg_w, opt_h, 12 * u, gfx.slab);
+        if (g.clickIn(x, opt_y, seg_w, opt_h)) {
             if (seg.row) |row| {
                 s.options_open = true;
                 s.options_row = row;
@@ -1506,8 +1642,9 @@ fn drawDock(a: *App, dock_y: f32) void {
             }
         }
         const auto_on = seg.row == null and s.autoplay;
-        _ = g.text(seg.label, x + 12 * u, seg_y + 2 * u, g.scaled(11), if (auto_on) gfx.cyan else gfx.dim);
-        g.textClip(seg.value, x + 12 * u, seg_y + 17 * u, seg_w - 20 * u, g.scaled(14), if (auto_on) gfx.cyan else gfx.white);
+        _ = g.text(seg.label, x + 16 * u, centeredY(cy - 13 * u, 0, hsz), hsz, if (auto_on) gfx.sky else gfx.dim);
+        _ = g.text(seg.value, x + 16 * u, centeredY(cy + 12 * u, 0, opt_sz), opt_sz, if (auto_on) gfx.sky else gfx.white);
+        x += seg_w;
     }
 }
 
@@ -1517,16 +1654,19 @@ pub fn drawCommands(a: *App, cmds: []const Cmd) void {
     const g = &a.g;
     const u = g.h / 720;
     const cmd_size = g.scaled(12);
-    var cmd_w: f32 = 0;
-    for (cmds) |cmd| cmd_w += g.measure(cmd.label, cmd_size) + 24 * u;
-    var cmd_x = (g.w - cmd_w) / 2;
+    var labels_w: f32 = 0;
+    for (cmds) |cmd| labels_w += g.measure(cmd.label, cmd_size);
+    const count: f32 = @floatFromInt(cmds.len);
+    const gap = std.math.clamp((g.w - labels_w) / @max(count, 1), 8 * u, 24 * u);
+    const fit = std.math.clamp((g.w - gap * count) / @max(labels_w, 1), 0, 1);
+    var cmd_x = (g.w - labels_w * fit - gap * count) / 2;
     const cmd_y = g.h - 28 * u;
     for (cmds) |cmd| {
-        const bw = g.measure(cmd.label, cmd_size) + 24 * u;
+        const bw = g.measure(cmd.label, cmd_size) * fit + gap;
         const hover = g.hit(cmd_x, cmd_y, bw, 24 * u);
         if (g.clickIn(cmd_x, cmd_y, bw, 24 * u) and cmd.sc != 0) a.click_key = cmd.sc;
         if (hover) g.round(cmd_x, cmd_y, bw, 24 * u, 6 * u, gfx.rule);
-        g.textCentered(cmd.label, cmd_x + bw / 2, cmd_y + 4 * u, cmd_size, if (hover) gfx.white else gfx.dim);
+        g.textClip(cmd.label, cmd_x + gap / 2, cmd_y + 4 * u, bw - gap, cmd_size, if (hover) gfx.white else gfx.dim);
         cmd_x += bw;
     }
 }
@@ -1561,24 +1701,23 @@ fn tickBoard(a: *App, now_ms: u64) void {
 }
 
 fn overlayClick(s: *const State, clicked: bool) bool {
-    return (s.actions_open or s.options_open) and clicked;
+    return (s.actions_open or s.options_open or s.query != null) and clicked;
 }
 
 fn blockClickUnderOverlay(a: *App) void {
-    if (a.practice.open or a.sel.actions_open or a.sel.options_open or a.sel.query != null) a.g.clicked = false;
+    if (a.practice.open or overlayClick(&a.sel, a.g.clicked)) a.g.clicked = false;
 }
 
 pub fn draw(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
     const overlay_click = overlayClick(s, g.clicked);
+    if (!s.actions_open and !s.options_open and s.query == null) s.sheet_at = c.SDL_GetTicks();
     blockClickUnderOverlay(a);
     const drop_click = s.drop.open and g.clicked;
     if (drop_click) g.clicked = false;
-    tickBoard(a, c.SDL_GetTicks());
     tickScan(a);
     s.status_fade.tick(&s.status, c.SDL_GetTicks());
-    updatePreview(a);
     tickDownload(a);
     if (s.searching) {
         if (!std.mem.eql(u8, s.search, a.text.items)) {
@@ -1589,26 +1728,29 @@ pub fn draw(a: *App) void {
             reload(a);
         }
     }
-    a.syncSelectSkin();
-    if (a.select_skin != null) return drawSkinned(a, overlay_click);
     const u = g.h / 720;
-    updateJacket(a);
-    g.backdrop();
-    if (s.jacket != null or s.jacket_old != null) {
-        drawJacketLayers(a, true, null);
+    const wheel_x = g.w * 0.4925;
+    const dock_y = g.h - 88 * u;
+    if (a.select_skin == null) {
+        drawHeader(a);
+        const age = c.SDL_GetTicks() - s.page_at;
+        const slide = g.slide(s.page_direction * 36 * u * (1 - gfx.space(age)), 0);
+        drawWheel(a, wheel_x, dock_y);
+        slide.end(g);
+        const left = if (s.rows.len == 0) 0 else wheel_x - 0.04 * g.w;
+        if (s.page_direction != 0) g.fadeIn(left, 73 * u, g.w - left, dock_y - 73 * u, age, 155);
     }
-
-    drawHeader(a);
-    const wheel_x = g.w * 0.46;
-    const dock_y = g.h - (if (a.cfg.beatoraja_select) @as(f32, 74) else 54) * u;
-    drawWheel(a, wheel_x, dock_y);
+    tickBoard(a, c.SDL_GetTicks());
+    updatePreview(a);
+    if (a.select_skin != null) return drawSkinned(a, overlay_click);
+    tickJacket(a, if (s.cursor < s.rows.len) s.rows[s.cursor].artwork() else null);
     drawChartInfo(a, wheel_x, dock_y);
     drawDock(a, dock_y);
     drawStatusPill(a);
     drawPanel(a);
     drawActions(a, overlay_click);
     drawQuickOptions(a, overlay_click);
-    drawQuery(a);
+    drawQuery(a, overlay_click);
     if (s.drop.open) {
         if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
         if (!s.drop.open) s.drop_kind = .none;
@@ -1680,6 +1822,25 @@ fn keyActions(a: *App, sc: u32) void {
     }
 }
 
+fn sheet(a: *App, label: []const u8, x: f32, w: f32, h: f32) f32 {
+    const g = &a.g;
+    const u = g.h / 720;
+    const elapsed = c.SDL_GetTicks() - a.sel.sheet_at;
+    const y = (g.h - h) / 2 + (1 - gfx.space(elapsed)) * 28 * u;
+    g.rect(0, 0, g.w, g.h, gfx.well.alpha(@intFromFloat(200 * gfx.fade(elapsed))));
+    g.round(x, y, w, h, 28 * u, gfx.sheet);
+    g.textClip(label, x + 24 * u, y + 16 * u, w - 84 * u, g.scaled(24), gfx.white);
+    const cx = x + w - 36 * u;
+    g.disc(cx, y + 32 * u, 18 * u, if (g.hit(cx - 20 * u, y + 12 * u, 40 * u, 40 * u)) gfx.slab else gfx.plate);
+    g.textCentered("×", cx, centeredY(y + 32 * u, 0, g.scaled(20)), g.scaled(20), gfx.white);
+    return y;
+}
+
+fn dismissSheet(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32) bool {
+    const u = g.h / 720;
+    return !g.hit(x, y, w, h) or g.hit(x + w - 56 * u, y + 12 * u, 40 * u, 40 * u);
+}
+
 fn drawActions(a: *App, click: bool) void {
     const s = &a.sel;
     if (!s.actions_open) return;
@@ -1690,13 +1851,10 @@ fn drawActions(a: *App, click: bool) void {
     const g = &a.g;
     const u = g.h / 720;
     const w = 400 * u;
-    const row_h = 38 * u;
-    const h = 76 * u + row_h * actions_count;
+    const row_h = 46 * u;
+    const h = 88 * u + row_h * actions_count;
     const x = (g.w - w) / 2;
-    const y = (g.h - h) / 2;
-    g.rect(0, 0, g.w, g.h, gfx.bg.alpha(170));
-    g.panel(x, y, w, h, "");
-    _ = g.text(tr("Song Actions"), x + 20 * u, y + 14 * u, g.scaled(22), gfx.white);
+    const y = sheet(a, tr("Song Actions"), x, w, h);
     const replays = replaysOf(a, song.sha256);
     var rep_buf: [48]u8 = undefined;
     var fav_buf: [48]u8 = undefined;
@@ -1709,17 +1867,18 @@ fn drawActions(a: *App, click: bool) void {
         tr("Open IR Page"),
         tr("Open Folder"),
     };
-    if (click and !g.hit(x, y, w, h)) {
+    if (click and dismissSheet(g, x, y, w, h)) {
         s.actions_open = false;
         a.sfx(.back);
         return;
     }
     for (labels, 0..) |label, i| {
-        const ry = y + 54 * u + @as(f32, @floatFromInt(i)) * row_h;
-        const hover = g.hit(x + 10 * u, ry, w - 20 * u, row_h - 4 * u);
-        if (i == s.actions_row) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.accent) else if (hover) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.rule);
+        const ry = y + 66 * u + @as(f32, @floatFromInt(i)) * row_h;
+        const hover = g.hit(x + 14 * u, ry, w - 28 * u, row_h - 4 * u);
+        const on = i == s.actions_row;
+        if (on or hover) g.round(x + 14 * u, ry, w - 28 * u, row_h - 4 * u, 14 * u, if (on) gfx.accent else gfx.slab);
         const dim = i == 2 and replays == 0;
-        g.textClip(label, x + 24 * u, ry + 7 * u, w - 48 * u, g.scaled(16), if (dim) gfx.dim else gfx.white);
+        g.textClip(label, x + 28 * u, ry + 10 * u, w - 56 * u, g.scaled(17), if (on) gfx.ink else if (dim) gfx.dim else gfx.white);
         if (click and hover) {
             s.actions_row = @intCast(i);
             runAction(a, @intCast(i));
@@ -1788,14 +1947,11 @@ fn drawQuickOptions(a: *App, click: bool) void {
     const cfg = &a.cfg;
     const u = g.h / 720;
     const w = 560 * u;
-    const row_h = 38 * u;
-    const h = 94 * u + row_h * options_count;
+    const row_h = 46 * u;
+    const h = 114 * u + row_h * options_count;
     const x = (g.w - w) / 2;
-    const y = (g.h - h) / 2;
-    g.rect(0, 0, g.w, g.h, gfx.bg.alpha(170));
-    g.panel(x, y, w, h, "");
-    _ = g.text(tr("Play Options"), x + 20 * u, y + 14 * u, g.scaled(22), gfx.white);
-    if (click and !g.hit(x, y, w, h)) {
+    const y = sheet(a, tr("Play Options"), x, w, h);
+    if (click and dismissSheet(g, x, y, w, h)) {
         s.options_open = false;
         a.sfxOr(a.sfx_option_close, .back);
         return;
@@ -1824,24 +1980,26 @@ fn drawQuickOptions(a: *App, click: bool) void {
         ">",
     };
     const rx = x + w - 24 * u;
-    const lw = 22 * u;
+    const lw = 34 * u;
     const left_x = x + w - 250 * u;
     const right_x = rx - lw;
     for (labels, values, 0..) |label, value, i| {
-        const ry = y + 54 * u + @as(f32, @floatFromInt(i)) * row_h;
-        const hover = g.hit(x + 10 * u, ry, w - 20 * u, row_h - 4 * u);
+        const ry = y + 66 * u + @as(f32, @floatFromInt(i)) * row_h;
+        const hover = g.hit(x + 14 * u, ry, w - 28 * u, row_h - 4 * u);
         const sel = i == s.options_row;
-        if (sel) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.accent) else if (hover) g.round(x + 10 * u, ry, w - 20 * u, row_h - 4 * u, 6 * u, gfx.rule);
-        g.textClip(label, x + 24 * u, ry + 7 * u, (if (i <= 6) left_x else rx - 20 * u) - (x + 32 * u), g.scaled(16), gfx.white);
+        if (sel or hover) g.round(x + 14 * u, ry, w - 28 * u, row_h - 4 * u, 14 * u, if (sel) gfx.accent else gfx.slab);
+        const ty = ry + 10 * u;
+        const col = if (sel) gfx.ink else gfx.white;
+        g.textClip(label, x + 28 * u, ty, (if (i <= 6) left_x else rx - 20 * u) - (x + 32 * u), g.scaled(17), col);
         if (i <= 6) {
-            const arrow_col = if (sel) gfx.white else gfx.dim;
-            g.textCentered("<", left_x + lw / 2, ry + 7 * u, g.scaled(16), arrow_col);
-            g.textCentered(">", right_x + lw / 2, ry + 7 * u, g.scaled(16), arrow_col);
+            const arrow_col = if (sel) gfx.ink else gfx.sky;
+            g.textCentered("<", left_x + lw / 2, ty, g.scaled(16), arrow_col);
+            g.textCentered(">", right_x + lw / 2, ty, g.scaled(16), arrow_col);
             const vw = right_x - (left_x + lw) - 8 * u;
             const vsz = g.scaled(15);
             const tw = g.measure(value, vsz);
             const vx = if (tw < vw) left_x + lw + 4 * u + (vw - tw) / 2 else left_x + lw + 4 * u;
-            g.textClip(value, vx, ry + 7 * u, vw, vsz, gfx.white);
+            g.textClip(value, vx, ty, vw, vsz, col);
             if (click and hover) {
                 s.options_row = @intCast(i);
                 if (g.hit(left_x, ry, lw, row_h - 4 * u)) {
@@ -1852,7 +2010,7 @@ fn drawQuickOptions(a: *App, click: bool) void {
                 return;
             }
         } else {
-            g.textRight(value, rx, ry + 7 * u, g.scaled(16), gfx.sky);
+            g.textCentered(value, right_x + lw / 2, ty, g.scaled(16), if (sel) gfx.ink else gfx.sky);
             if (click and hover) {
                 s.options_row = @intCast(i);
                 keyQuickOptions(a, c.SDL_SCANCODE_RETURN);
@@ -1860,7 +2018,7 @@ fn drawQuickOptions(a: *App, click: bool) void {
             }
         }
     }
-    g.textCentered(tr("Left/Right changes values. Enter selects. Esc closes."), x + w / 2, y + h - 28 * u, g.scaled(12), gfx.dim);
+    g.textCentered(tr("Left/Right changes values. Enter selects. Esc closes."), x + w / 2, y + h - 34 * u, g.scaled(14), gfx.dim);
 }
 
 fn drawPanel(a: *App) void {
@@ -1905,11 +2063,17 @@ fn drawPanel(a: *App) void {
     for (lines, 0..) |line, i| {
         if (line.len > 0) count = i + 1;
     }
-    const w = 460 * u;
+    const w = 500 * u;
+    const h = (32 + 42 * @as(f32, @floatFromInt(count))) * u;
     const x = (g.w - w) / 2;
-    const y = g.h * 0.28;
-    g.panel(x, y, w, (28 + 30 * @as(f32, @floatFromInt(count))) * u, "");
-    for (lines[0..count], 0..) |line, i| _ = g.text(line, x + 20 * u, y + 16 * u + 30 * u * @as(f32, @floatFromInt(i)), g.scaled(16), gfx.white);
+    const y = (g.h - h) / 2;
+    g.rect(0, 0, g.w, g.h, gfx.well.alpha(190));
+    g.round(x, y, w, h, 28 * u, gfx.sheet);
+    for (lines[0..count], 0..) |line, i| {
+        const ry = y + 16 * u + 42 * u * @as(f32, @floatFromInt(i));
+        if (i > 0) g.rect(x + 24 * u, ry, w - 48 * u, 1, gfx.rule);
+        g.textClip(line, x + 24 * u, ry + 10 * u, w - 48 * u, g.scaled(17), gfx.white);
+    }
 }
 
 fn barOf(row: Row) skin_scene.Bar {
@@ -1951,6 +2115,7 @@ fn fillSkinState(a: *App) void {
             .level => s.level,
             .courses => tr("COURSES"),
             .favorites => tr("Favorites"),
+            .all => tr("All songs"),
         },
         .search = a.text.items,
         .clear = bar.clear,
@@ -2002,7 +2167,8 @@ fn fillSkinState(a: *App) void {
 fn drawSkinned(a: *App, overlay_click: bool) void {
     const g = &a.g;
     const s = &a.sel;
-    updateJacket(a);
+    const song = selectedSong(s);
+    updateJacket(a, if (song != null and song.?.stagefile.len > 0) song else null);
     const now = c.SDL_GetTicks();
     // Back from another screen: the skin's opening runs again.
     if (now - a.select_seen > 500) {
@@ -2057,29 +2223,35 @@ fn drawSkinned(a: *App, overlay_click: bool) void {
     if (s.rows.len == 0) g.textCentered(if (a.cfg.roots.len == 0) (if (a.cfg.beatoraja_select) tr("No library folders yet. Press 6 to add one.") else tr("No library folders yet. Press F10 to add one.")) else if (s.search.len > 0) tr("No charts match.") else tr("Nothing here."), g.w * 0.72, g.h * 0.48, g.scaled(16), gfx.white);
     drawActions(a, overlay_click);
     drawQuickOptions(a, overlay_click);
-    drawQuery(a);
+    drawQuery(a, overlay_click);
 }
 
-fn drawQuery(a: *App) void {
+fn drawQuery(a: *App, click: bool) void {
     const g = &a.g;
     const s = &a.sel;
     if (s.query) |q| {
-        const qx = g.w * 0.2;
-        const qy = g.h * 0.1;
-        g.rect(0, 0, g.w, g.h, gfx.well.alpha(190));
-        g.rect(qx, qy, g.w * 0.6, g.h * 0.8, gfx.bg);
-        g.rect(qx, qy, g.w * 0.6, 3, gfx.accent);
-        _ = g.text(s.query_title, qx + 24, qy + 18, 20, gfx.white);
+        const u = g.h / 720;
+        const w = g.w * 0.6;
+        const h = g.h * 0.8;
+        const qx = (g.w - w) / 2;
+        const qy = sheet(a, s.query_title, qx, w, h);
+        if (click and dismissSheet(g, qx, qy, w, h)) {
+            closeQuery(a);
+            a.sfx(.back);
+            return;
+        }
+        const left = qx + 24 * u;
+        var ly = qy + 66 * u;
+        const sz = g.scaled(16);
         if (!q.done.load(.acquire)) {
-            _ = g.text(tr("Loading..."), qx + 24, qy + 56, 16, gfx.dim);
+            _ = g.text(tr("Loading..."), left, ly, sz, gfx.dim);
         } else if (q.failed) {
-            _ = g.text(tr("Could not reach the IR server"), qx + 24, qy + 56, 16, gfx.dim);
+            _ = g.text(tr("Could not reach the IR server"), left, ly, sz, gfx.dim);
         } else {
-            var ly = qy + 56;
             for (q.lines.items) |l| {
-                if (ly > g.h * 0.85) break;
-                _ = g.text(l, qx + 24, ly, 16, gfx.white);
-                ly += 26;
+                if (ly > qy + h - 36 * u) break;
+                g.textClip(l, left, ly, w - 48 * u, sz, gfx.white);
+                ly += 26 * u;
             }
         }
     }
@@ -2107,30 +2279,33 @@ fn setFolder(a: *App, f: []const u8) void {
     const n = @min(f.len, s.folder_buf.len);
     std.mem.copyForwards(u8, s.folder_buf[0..n], f[0..n]);
     s.folder = s.folder_buf[0..n];
-    s.view = .folder;
-    s.cursor = 0;
     // A search would keep listing its matches in place of the folder that was asked for.
     if (s.search.len > 0) {
         a.gpa.free(s.search);
         s.search = "";
     }
-    reload(a);
+    go(a, .folder);
 }
 
-fn go(a: *App, view: @TypeOf(a.sel.view)) void {
+fn go(a: *App, view: View) void {
+    if (a.sel.view != view) {
+        a.sel.page_at = c.SDL_GetTicks();
+        a.sel.page_direction = if (a.sel.view == .favorites and view == .all) -1 else 1;
+    }
     a.sel.view = view;
     a.sel.cursor = 0;
     reload(a);
 }
 
-fn back(a: *App, view: @TypeOf(a.sel.view)) void {
+fn back(a: *App, view: View) void {
     const s = &a.sel;
     const from = s.view;
     go(a, view);
+    s.page_direction = -1;
     for (s.rows, 0..) |row, i| {
         const opened = switch (from) {
             .favorites => row.kind == .group and row.id == 2,
-            .root => false,
+            .root, .all => false,
             .library => row.kind == .group and row.id == 0 and std.mem.eql(u8, row.target, s.library_root),
             .courses => row.kind == .group and row.id == 1,
             .folder => row.kind == .folder and std.mem.eql(u8, row.target, s.folder),
@@ -2477,12 +2652,7 @@ fn keySearching(a: *App, sc: u32) bool {
     const s = &a.sel;
     switch (sc) {
         c.SDL_SCANCODE_ESCAPE => {
-            s.searching = false;
-            a.stopText();
-            a.text.clearRetainingCapacity();
-            if (s.search.len > 0) a.gpa.free(s.search);
-            s.search = "";
-            reload(a);
+            clearSearch(a);
             return true;
         },
         c.SDL_SCANCODE_BACKSPACE => {
@@ -2565,7 +2735,7 @@ fn goBack(a: *App) void {
         .root => if (a.versus.picking) versus.stopPicking(a) else {
             a.running = false;
         },
-        .library, .courses, .table, .favorites => back(a, .root),
+        .library, .courses, .table, .favorites, .all => back(a, .root),
         .folder => back(a, .library),
         .level => back(a, .table),
     }
@@ -2962,6 +3132,36 @@ test "each library folder is its own row and lists only what it holds" {
     try expectRows(a, &.{"Delta  (1)"});
     key(a, c.SDL_SCANCODE_ESCAPE);
     try std.testing.expectEqual(@as(usize, 1), a.sel.cursor);
+}
+
+test "all songs keeps each chart's own artwork, even for shared file names" {
+    const a = try testing.open();
+    defer testing.close(a);
+    try a.db.exec("UPDATE song SET stagefile='cover.png', banner='strip.png' WHERE title IN ('Alpha','Delta'); UPDATE song SET banner='strip.png' WHERE title='Beta'");
+    go(a, .all);
+    try expectRows(a, &.{ "Alpha", "Beta", "Delta", "Gamma" });
+    const alpha = a.sel.rows[0].artwork().?;
+    try std.testing.expectEqualStrings("cover.png", alpha.name);
+    try std.testing.expectEqualStrings("strip.png", a.sel.rows[1].artwork().?.name);
+    try std.testing.expect(alpha.key() != a.sel.rows[2].artwork().?.key());
+    try std.testing.expect(a.sel.rows[3].artwork() == null);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expectEqual(.root, a.sel.view);
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expectEqualStrings("cover.png", a.sel.rows[0].artwork().?.name);
+    try std.testing.expect(selectedSong(&a.sel) == null);
+}
+
+test "all songs sorts and filters across folders" {
+    const a = try testing.open();
+    defer testing.close(a);
+    try a.db.exec("UPDATE song SET mode=CASE WHEN title='Beta' THEN 3 ELSE 1 END");
+    go(a, .all);
+    a.sel.drop_kind = .sort;
+    chooseDrop(a, 4);
+    try expectRows(a, &.{ "Delta", "Alpha", "Gamma", "Beta" });
+    key(a, c.SDL_SCANCODE_1);
+    try expectRows(a, &.{ "Delta", "Alpha", "Gamma" });
 }
 
 test "a chart's folder opened from another library folder goes back to its own" {

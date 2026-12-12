@@ -3,6 +3,7 @@ const std = @import("std");
 const bga = @import("bga.zig");
 const core = @import("actuon_core");
 const gfx = @import("gfx.zig");
+const scoreText = @import("result.zig").scoreText;
 const i18n = @import("i18n.zig");
 const tr = i18n.tr;
 const session_mod = @import("../game/session.zig");
@@ -178,6 +179,7 @@ pub const View = struct {
     first_note: usize = 0,
     last_t: i64 = std.math.minInt(i64),
     bga: ?*bga.Bga = null,
+    cover: ?*gfx.Texture = null,
     scratch_right: bool = false,
     best_ex: u32 = 0,
     target_ex: u32 = 0,
@@ -187,7 +189,7 @@ pub const View = struct {
     /// referenceBpm is too slow to run per frame on a chart with many tempo changes.
     ref_bpm: f64 = 0,
     ref_hs_fix: u8 = 255,
-    density: [64]u16 = @splat(0),
+    density: session_mod.Density = @splat(0),
     density_max: u16 = 0,
     timing: [24]i32 = @splat(0),
     timing_n: u32 = 0,
@@ -201,7 +203,7 @@ pub const View = struct {
         return v.ref_bpm;
     }
 
-    pub fn draw(v: *View, g: *gfx.Gfx, s: *Session, cfg: *const config.Config) session_mod.Snapshot {
+    pub fn draw(v: *View, g: *gfx.Gfx, s: *Session, cfg: *const config.Config, status: []const u8) session_mod.Snapshot {
         const snap = s.snapshotInto(v.render_state);
         const chart = &s.chart;
         const mode = chart.mode;
@@ -209,8 +211,11 @@ pub const View = struct {
         if (t < v.last_t) v.first_note = 0;
         v.last_t = t;
         const u = g.h / 720;
-        if (v.density_max == 0) fillDensity(v, chart);
-        if (snap.last_judge < 4 and snap.judge_at_us != v.timing_at) {
+        if (v.density_max == 0) {
+            v.density = session_mod.noteDensity(chart);
+            v.density_max = @max(1, std.mem.max(u16, &v.density));
+        }
+        if (session_mod.isTimedHit(snap.last_judge) and snap.judge_at_us != v.timing_at) {
             v.timing_at = snap.judge_at_us;
             v.timing[v.timing_n % v.timing.len] = snap.last_fast_us;
             v.timing_n += 1;
@@ -229,12 +234,13 @@ pub const View = struct {
         drawNotes(g, v, &l, chart, &snap, sc, aids.mark_note);
         drawCovers(g, &l, cfg);
         drawJudgeLine(g, &l);
-        drawController(g, &l, &snap, t);
-        drawGaugeInfo(g, &l, &snap, cfg, t);
-        drawJudgePop(g, &l, &snap, t);
+        drawController(g, &l, &snap);
+        drawGaugeInfo(g, &l, &snap, cfg);
+        drawJudgePop(g, &l, &snap);
 
-        const panel_x = l.right + l.rail + 14 * u;
-        drawDeck(g, v, s, &snap, t, panel_x, g.w - 12 * u - panel_x);
+        const space = g.w - l.right - l.rail;
+        const margin = @min(36 * u, space * 0.06);
+        drawDeck(g, v, s, &snap, t, g.w - space + margin, space - 2 * margin, status);
         return snap;
     }
 };
@@ -308,13 +314,15 @@ fn layoutLanes(g: *gfx.Gfx, mode: core.types.Mode, cfg: *const config.Config, sc
 }
 
 fn drawGear(g: *gfx.Gfx, l: *const Lanes, s: *Session, snap: *const session_mod.Snapshot) void {
-    g.hgrad(l.left - l.rail, 0, l.rail, g.h, gfx.steel, gfx.rule);
-    g.hgrad(l.right, 0, l.rail, g.h, gfx.rule, gfx.steel);
-    g.vgrad(l.left, 0, l.w, l.base_y, gfx.well, .{ .r = 12, .g = 26, .b = 62 });
+    const rail = gfx.rgb(0x434650);
+    g.rect(l.left - l.rail, 0, l.rail, g.h, rail);
+    g.rect(l.right, 0, l.rail, g.h, rail);
+    g.rect(l.left, 0, l.w, l.base_y, gfx.rgb(0x06070a));
     for (l.order[0..l.n]) |lane| {
-        if (noteColor(l.mode, lane).r < 200) g.vgrad(l.xs[lane], 0, l.ws[lane], l.base_y, gfx.white.alpha(3), gfx.white.alpha(16));
+        if (noteColor(l.mode, lane).r >= 200 and l.mode.scratchOf(lane) < 0) g.rect(l.xs[lane], 0, l.ws[lane], l.base_y, gfx.rgb(0x11141b));
         g.rect(l.xs[lane], 0, 1, l.base_y, gfx.white.alpha(26));
     }
+    g.vgrad(l.left, l.base_y * 0.7, l.w, l.base_y * 0.3, gfx.steel.alpha(0), gfx.steel.alpha(42));
     g.additive(true);
     for (l.order[0..l.n]) |lane| {
         const since = snap.time_us - snap.flash_at_us[lane];
@@ -322,7 +330,7 @@ fn drawGear(g: *gfx.Gfx, l: *const Lanes, s: *Session, snap: *const session_mod.
         const auto_hit = s.params.autoplay and since >= 0 and since < 60_000;
         if (snap.held[lane] or auto_hit) {
             const col = noteColor(l.mode, lane);
-            g.vgrad(l.xs[lane], l.judge_y * 0.25, l.ws[lane], l.judge_y * 0.75, col.alpha(0), col.alpha(200));
+            g.vgrad(l.xs[lane], l.judge_y * 0.6, l.ws[lane], l.judge_y * 0.4, col.alpha(0), col.alpha(90));
         }
     }
     g.additive(false);
@@ -379,8 +387,7 @@ fn drawNotes(g: *gfx.Gfx, v: *View, l: *const Lanes, chart: *const core.types.Ch
                 const end_y = l.judge_y - sc.share(end.time_us, end.y) * l.lane_h;
                 const y0 = if (held) l.judge_y else yy;
                 if (end_y < g.h and y0 > top_y) {
-                    const glow: u8 = if (held) 150 + @as(u8, @intFromFloat(@abs(@sin(@as(f32, @floatFromInt(t)) / 60_000)) * 90)) else 110;
-                    g.rect(l.xs[lane] + 5 * u, end_y, l.ws[lane] - 10 * u, y0 - end_y, col.alpha(glow));
+                    g.rect(l.xs[lane] + 5 * u, end_y, l.ws[lane] - 10 * u, y0 - end_y, col.alpha(if (held) 210 else 110));
                 }
                 if (!started and !held) drawNote(g, l.xs[lane], yy - nh, l.ws[lane], nh, col);
                 // Only CN and HCN judge the release, so only they get a note to aim the release at.
@@ -397,25 +404,22 @@ fn drawCovers(g: *gfx.Gfx, l: *const Lanes, cfg: *const config.Config) void {
     if (hidden_px > 0) g.rect(l.left, @max(l.judge_y - hidden_px, l.cover_px), l.w, @min(hidden_px, l.judge_y - l.cover_px), gfx.plate);
     if (l.lift_px > 0) g.rect(l.left, l.judge_y, l.w, l.lift_px, gfx.plate);
     if (l.cover_px > 0) {
-        g.vgrad(l.left, 0, l.w, l.cover_px, gfx.plate, .{ .r = 26, .g = 38, .b = 66 });
-        g.rect(l.left, l.cover_px - 2 * u, l.w, 2 * u, gfx.cyan);
+        g.rect(l.left, 0, l.w, l.cover_px, gfx.plate);
+        g.rect(l.left, l.cover_px - 2 * u, l.w, 2 * u, gfx.accent);
     }
 }
 
 fn drawJudgeLine(g: *gfx.Gfx, l: *const Lanes) void {
     const u = g.h / 720;
-    g.additive(true);
-    g.vgrad(l.left, l.judge_y - 30 * u, l.w, 30 * u, gfx.cyan.alpha(0), gfx.cyan.alpha(90));
-    g.additive(false);
     g.rect(l.left, l.judge_y - 2 * u, l.w, 4 * u, gfx.white);
 }
 
-fn drawController(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot, t: i64) void {
+fn drawController(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot) void {
     const u = g.h / 720;
-    g.rect(l.left, l.pad_y, l.w, l.pad_h, gfx.plate);
+    g.rect(l.left, l.pad_y, l.w, g.h - l.pad_y, gfx.rgb(0x14161e));
     for (l.order[0..l.n]) |lane| {
         if (l.mode.scratchOf(lane) >= 0) {
-            drawTurntable(g, l.xs[lane] + l.ws[lane] / 2, l.pad_y + l.pad_h / 2, @min(l.ws[lane], l.pad_h) / 2 - 3 * u, t, snap.held[lane]);
+            drawTurntable(g, l.xs[lane] + l.ws[lane] / 2, l.pad_y + l.pad_h / 2, @min(l.ws[lane], l.pad_h) / 2 - 3 * u, snap.held[lane]);
         } else if (flatKeys(l.mode)) {
             drawKey(g, l.xs[lane] + 3 * u, l.pad_y + 8 * u, l.ws[lane] - 6 * u, 76 * u, noteColor(l.mode, lane), snap.held[lane]);
         } else drawKey(g, l.xs[lane] + 3 * u, l.pad_y + (if (noteColor(l.mode, lane).r >= 200) 44 * u else 8 * u), l.ws[lane] - 6 * u, 40 * u, noteColor(l.mode, lane), snap.held[lane]);
@@ -426,43 +430,33 @@ fn drawController(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapsho
     g.additive(false);
 }
 
-fn drawGaugeInfo(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot, cfg: *const config.Config, t: i64) void {
+fn drawGaugeInfo(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot, cfg: *const config.Config) void {
     const u = g.h / 720;
     const info_y = l.pad_y + l.pad_h + 4 * u;
-    drawGauge(g, l.left, info_y, l.w, 16 * u, snap.gauge, snap.gauge_border, @backingInt(snap.gauge_type) >= 3, t);
+    const pad = 12 * u;
+    drawGauge(g, l.left + pad, info_y, l.w - pad * 2, 14 * u, snap.gauge, snap.gauge_border, @backingInt(snap.gauge_type) >= 3);
     var buf: [48]u8 = undefined;
     const info2 = info_y + 20 * u;
-    _ = g.text(gauge_labels[@backingInt(snap.gauge_type)], l.left, info2, g.scaled(14), gfx.sky);
-    g.textRight(std.fmt.bufPrint(&buf, "{d:.1}%", .{snap.gauge}) catch "", l.right, info2 - 2 * u, g.scaled(20), gfx.white);
-    g.fmt(l.left + l.w * 0.36, info2 + 2 * u, g.scaled(12), gfx.dim, "GREEN {d}  C{d} L{d} H{d}", .{ cfg.green_ms * 3 / 5, @as(u32, @intFromFloat(cfg.lane_cover * 100)), @as(u32, @intFromFloat(@round(cfg.lift * 100))), @as(u32, @intFromFloat(@round(cfg.hidden * 100))) });
+    const label = g.text(gauge_labels[@backingInt(snap.gauge_type)], l.left + pad, info2, g.scaled(16), gfx.white);
+    if (l.w - label.w > 200 * u) g.fmt(l.left + pad + label.w + 6 * u, info2, g.scaled(16), gfx.dim, "· {d} ms", .{cfg.green_ms});
+    g.textRight(std.fmt.bufPrint(&buf, "{d:.1}%", .{snap.gauge}) catch "", l.right - pad, info2 - 2 * u, g.scaled(20), gfx.white);
+    g.fmt(l.left + pad, info2 + 22 * u, g.scaled(13), gfx.dim, "GREEN {d}  C{d} L{d} H{d}", .{ cfg.green_ms * 3 / 5, @as(u32, @intFromFloat(cfg.lane_cover * 100)), @as(u32, @intFromFloat(@round(cfg.lift * 100))), @as(u32, @intFromFloat(@round(cfg.hidden * 100))) });
 }
 
-fn drawJudgePop(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot, t: i64) void {
+fn drawJudgePop(g: *gfx.Gfx, l: *const Lanes, snap: *const session_mod.Snapshot) void {
     const u = g.h / 720;
     const cx = l.left + l.w / 2;
     if (snap.last_judge != 255 and snap.time_us - snap.judge_at_us < 600_000) {
-        const age = snap.time_us - snap.judge_at_us;
-        const pop: f32 = if (age < 80_000) 1.3 - 0.3 * @as(f32, @floatFromInt(age)) / 80_000 else 1;
         const j = snap.last_judge;
-        const jy = l.judge_y * 0.62;
-        const col = if (j == 0) (if (@mod(@divTrunc(t, 50_000), 2) == 0) gfx.white else gfx.cyan) else judge_colors[j];
+        // A high lift leaves more room below the judge line than above it.
+        const jy = if (l.judge_y < 240 * u) l.judge_y + 96 * u else l.judge_y * 0.75;
         if (snap.score.combo > 0) {
             var cb: [16]u8 = undefined;
-            g.textPop(std.fmt.bufPrint(&cb, "{d}", .{snap.score.combo}) catch "", cx, jy - 60 * u, g.scaled(48), gfx.white, pop);
+            const combo = std.fmt.bufPrint(&cb, "{d}", .{snap.score.combo}) catch "";
+            g.textPop(combo, cx, jy - 80 * u, g.scaled(72), gfx.white, l.w * 0.9);
         }
-        g.textPop(judge_names[j], cx, jy, g.scaled(32), col, pop);
-        if (j > 0 and j < 4) g.textPop(if (snap.last_fast_us > 0) "FAST" else "SLOW", cx, jy + 40 * u, g.scaled(14), if (snap.last_fast_us > 0) gfx.cyan else gfx.amber, 1);
-    }
-}
-
-fn fillDensity(v: *View, chart: *const core.types.Chart) void {
-    v.density_max = 1;
-    if (chart.last_time_us <= 0) return;
-    for (chart.notes) |note| {
-        if (!note.graphed()) continue;
-        const i: usize = @intCast(@min(@divTrunc(@max(note.time_us, 0) * @as(i64, v.density.len), chart.last_time_us), v.density.len - 1));
-        v.density[i] +|= 1;
-        v.density_max = @max(v.density_max, v.density[i]);
+        g.textPop(judge_names[j], cx, jy, g.scaled(24), if (j == 0) gfx.white else judge_colors[j], l.w);
+        if (j > 0 and j < 4) g.textPop(if (snap.last_fast_us > 0) "FAST" else "SLOW", cx, jy + 32 * u, g.scaled(14), if (snap.last_fast_us > 0) gfx.cyan else gfx.amber, l.w);
     }
 }
 
@@ -477,28 +471,14 @@ fn drawBomb(g: *gfx.Gfx, snap: *const session_mod.Snapshot, lane: u8, cx: f32, y
     const p = @as(f32, @floatFromInt(since)) / life;
     const col = judge_colors[snap.bomb_judge[lane]];
     const a: u8 = @intFromFloat((1 - p) * 255);
-    g.disc(cx, y, w * 0.45 * (1 - p), gfx.white.alpha(a));
-    g.vgrad(cx - w / 2, y - w * 2.4 * (1 - p * 0.5), w, w * 2.4 * (1 - p * 0.5), col.alpha(0), col.alpha(a / 2));
-    for (0..6) |i| {
-        const ang = @as(f32, @floatFromInt(i)) * std.math.pi / 5 + std.math.pi;
-        const r0 = w * (0.3 + p * 1.3);
-        const r1 = r0 + w * 0.35 * (1 - p);
-        g.line(cx + @cos(ang) * r0, y + @sin(ang) * r0, cx + @cos(ang) * r1, y + @sin(ang) * r1, gfx.white.alpha(a));
-    }
+    g.vgrad(cx - w / 2, y - w, w, w, col.alpha(0), col.alpha(a / 2));
 }
 
-fn drawTurntable(g: *gfx.Gfx, cx: f32, cy: f32, r: f32, t: i64, held: bool) void {
-    const ang = @as(f32, @floatFromInt(@mod(t, 1_800_000))) / 1_800_000 * std.math.tau;
-    g.disc(cx, cy, r, .{ .r = 8, .g = 10, .b = 18 });
-    g.ring(cx, cy, r, 2, 0, std.math.tau, if (held) scratch_lit else scratch_red);
-    g.ring(cx, cy, r * 0.82, 1, 0, std.math.tau, gfx.white.alpha(40));
-    g.ring(cx, cy, r * 0.66, 1, 0, std.math.tau, gfx.white.alpha(30));
-    for (0..3) |i| {
-        const a = ang + @as(f32, @floatFromInt(i)) * std.math.tau / 3;
-        g.ring(cx, cy, r * 0.92, 3, a, a + 0.5, if (held) scratch_lit else scratch_red);
-    }
-    g.disc(cx, cy, r * 0.3, if (held) scratch_lit else scratch_red);
-    g.disc(cx, cy, r * 0.08, gfx.white);
+fn drawTurntable(g: *gfx.Gfx, cx: f32, cy: f32, r: f32, held: bool) void {
+    const col = if (held) gfx.danger else gfx.danger.alpha(110);
+    g.disc(cx, cy, r, gfx.well);
+    g.ring(cx, cy, r, 2 * g.h / 720, 0, std.math.tau, col);
+    g.disc(cx, cy, r * 0.3, col);
 }
 
 fn drawKey(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, col: gfx.Color, held: bool) void {
@@ -506,10 +486,9 @@ fn drawKey(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, col: gfx.Color, held: bo
 }
 
 const scratch_red: gfx.Color = .{ .r = 235, .g = 48, .b = 62 };
-const scratch_lit: gfx.Color = .{ .r = 255, .g = 112, .b = 118 };
 
 pub fn noteColor(mode: core.types.Mode, lane: u8) gfx.Color {
-    const blue: gfx.Color = .{ .r = 72, .g = 156, .b = 255 };
+    const blue = gfx.accent;
     const white: gfx.Color = .{ .r = 240, .g = 244, .b = 250 };
     if (mode.scratchOf(lane) >= 0) return scratch_red;
     // Mirrored, so both hands read the same colors.
@@ -531,32 +510,27 @@ pub fn noteColor(mode: core.types.Mode, lane: u8) gfx.Color {
 
 const gauge_labels = [_][]const u8{ "ASSIST EASY", "EASY", "NORMAL", "HARD", "EX HARD", "HAZARD", "CLASS", "EX CLASS", "EX HARD CLASS" };
 
-fn drawGauge(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, value: f32, border: f32, hard: bool, t: i64) void {
+fn drawGauge(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32, value: f32, border: f32, hard: bool) void {
     const segs = 50;
     const gap: f32 = 1;
     const seg_w = (w - gap * (segs - 1)) / segs;
     const filled: usize = @intFromFloat(@max(value, 0) / 2);
     g.rect(x, y, w, h, gfx.well);
-    const flick = @mod(@divTrunc(t, 40_000), 3) == 0;
     for (0..segs) |i| {
         const pct: f32 = @floatFromInt(i * 2);
         const col = if (hard) gfx.danger else if (pct >= border) gfx.cyan else gfx.accent;
         const fx = x + @as(f32, @floatFromInt(i)) * (seg_w + gap);
-        if (i < filled) {
-            const dimmed = flick and i + 3 >= filled;
-            g.vgrad(fx, y, seg_w, h, gfx.mix(col, gfx.white, if (dimmed) 0.1 else 0.45), col.alpha(if (dimmed) 120 else 255));
-        } else g.rect(fx, y, seg_w, h, col.alpha(30));
+        g.rect(fx, y, seg_w, h, if (i < filled) col else col.alpha(36));
     }
 }
 
 fn drawScoreGraph(g: *gfx.Gfx, ex: u32, passed: u32, best: u32, notes: u32, x: f32, y: f32, w: f32, h: f32) void {
     const u = g.h / 720;
-    g.panel(x, y, w, h, "SCORE GRAPH");
-    const top = y + 22 * u;
-    const bot = y + h - 8 * u;
+    const top = y + 24 * u;
+    const bot = y + h;
     const gh = bot - top;
     const lx = x + 34 * u;
-    const gw = w - 44 * u;
+    const gw = w - 34 * u;
     const max: f32 = @floatFromInt(@max(notes * 2, 1));
     const marks = [_]struct { f32, []const u8 }{ .{ 8.0 / 9.0, "AAA" }, .{ 7.0 / 9.0, "" }, .{ 6.0 / 9.0, "A" } };
     for (marks) |m| {
@@ -565,94 +539,117 @@ fn drawScoreGraph(g: *gfx.Gfx, ex: u32, passed: u32, best: u32, notes: u32, x: f
         if (m[1].len > 0) g.textRight(m[1], lx - 4 * u, my - 8 * u, g.scaled(12), gfx.dim);
     }
     const bw = gw / 2 - 6 * u;
-    const vals = [_]struct { f32, gfx.Color }{ .{ @as(f32, @floatFromInt(ex)) / max, gfx.cyan }, .{ @as(f32, @floatFromInt(best)) / max, gfx.steel } };
+    const vals = [_]struct { f32, gfx.Color }{ .{ @as(f32, @floatFromInt(ex)) / max, gfx.accent }, .{ @as(f32, @floatFromInt(best)) / max, gfx.steel } };
     for (vals, 0..) |val, i| {
         const bh = gh * @min(val[0], 1);
         const bx = lx + 3 * u + @as(f32, @floatFromInt(i)) * (bw + 6 * u);
-        g.rect(bx, top, bw, gh, gfx.white.alpha(6));
-        g.vgrad(bx, bot - bh, bw, bh, gfx.mix(val[1], gfx.white, 0.3), gfx.mix(val[1], gfx.well, 0.5));
+        g.rect(bx, bot - bh, bw, bh, val[1]);
     }
     // Pace: where a max score would stand by now.
     const pace = bot - gh * @min(@as(f32, @floatFromInt(passed * 2)) / max, 1);
     g.rect(lx, pace, gw, 2, gfx.amber);
 }
 
-fn drawTitleBar(g: *gfx.Gfx, s: *Session, snap: *const session_mod.Snapshot, x: f32, w: f32, bar_h: f32, frac: f32) void {
+fn drawTitleBar(g: *gfx.Gfx, s: *Session, snap: *const session_mod.Snapshot, x: f32, w: f32, narrow: bool, status: []const u8) f32 {
     const chart = &s.chart;
     const u = g.h / 720;
     var buf: [64]u8 = undefined;
-    g.panel(x, 8 * u, w, bar_h, "");
     const now_s: u64 = @intCast(@divTrunc(@max(snap.time_us, 0), 1_000_000));
     const total_s: u64 = @intCast(@divTrunc(@max(chart.last_time_us, 0), 1_000_000));
     const time_txt = std.fmt.bufPrint(&buf, "{d}:{d:0>2} / {d}:{d:0>2}", .{ now_s / 60, now_s % 60, total_s / 60, total_s % 60 }) catch "";
-    _ = g.text(time_txt, x + 14 * u, 16 * u, g.scaled(16), gfx.cyan);
-    const lead = 130 * u;
-    const lvl_w = 70 * u;
-    g.textClip(chart.title, x + lead, 13 * u, w - lead - lvl_w - 10 * u, g.scaled(20), gfx.white);
-    var lv: [80]u8 = undefined;
-    g.textRight(std.fmt.bufPrint(&lv, "LV {s}", .{if (s.params.table_level.len > 0) s.params.table_level else chart.playlevel}) catch "", x + w - 14 * u, 16 * u, g.scaled(16), gfx.sky);
-    g.rect(x + 8 * u, 8 * u + bar_h - 3 * u, w - 16 * u, 2 * u, gfx.white.alpha(30));
-    g.hgrad(x + 8 * u, 8 * u + bar_h - 3 * u, (w - 16 * u) * frac, 2 * u, gfx.accent, gfx.cyan);
+    const small = g.scaled(14);
+    const before_clock = @max(0, w - g.measure(time_txt, small) - 12 * u);
+    g.textRight(time_txt, x + w, if (narrow) 51 * u else 24 * u, small, gfx.dim);
+    g.textClip(chart.title, x, 16 * u, if (narrow) w else before_clock, g.scaled(if (narrow) 20 else 24), gfx.white);
+    const lv = std.fmt.bufPrint(&buf, "LV {s}", .{if (s.params.table_level.len > 0) s.params.table_level else chart.playlevel}) catch "";
+    const lvl_w = @min(g.measure(lv, small), if (narrow) before_clock else w / 4);
+    g.textClip(lv, x, 51 * u, lvl_w, small, gfx.dim);
+    var tag_y = if (narrow) 74 * u else 51 * u;
+    var tag_w = w;
+    if (status.len > 0) {
+        if (narrow) {
+            g.textPop(status, x + w / 2, tag_y, small, gfx.amber, w);
+            tag_y += 23 * u;
+        } else {
+            g.textRight(status, x + w, tag_y, small, gfx.amber);
+            tag_w -= g.measure(status, small) + 12 * u;
+        }
+    }
+    if (s.load_warnings > 0 or s.params.autoplay or s.params.replay != null) {
+        const tag = if (s.load_warnings > 0)
+            i18n.bufPrint(&buf, "{d} SOUNDS MISSING", .{s.load_warnings}) catch ""
+        else if (s.params.autoplay) tr("AUTOPLAY") else tr("REPLAY");
+        const lead = if (narrow) 0 else lvl_w + 16 * u;
+        g.textClip(tag, x + lead, tag_y, @max(0, tag_w - lead), small, if (s.load_warnings > 0) gfx.amber else gfx.sky);
+        if (narrow) tag_y += 23 * u;
+    }
+    return if (narrow) @max(104 * u, tag_y + 7 * u) else 84 * u;
 }
 
 fn drawStage(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapshot, t: i64, x: f32, w: f32, stage_y: f32, stage_h: f32) void {
     const chart = &s.chart;
     const u = g.h / 720;
-    g.panel(x, stage_y, w, stage_h, "");
-    const inner = stage_h - 8 * u;
-    const by = stage_y + 4 * u;
+    const radius = 28 * u;
     if (v.bga) |b| {
-        const size = @min(inner, w - 8 * u);
-        b.draw(chart, t, snap.last_judge, snap.judge_at_us, .{ .x = x + (w - size) / 2, .y = by + (inner - size) / 2, .w = size, .h = size }, .{});
+        b.draw(chart, t, snap.last_judge, snap.judge_at_us, .{ .x = x, .y = stage_y, .w = w, .h = stage_h }, .{ .stretch = 1 });
+        g.corners(x, stage_y, w, stage_h, radius, gfx.bg);
+    } else if (v.cover) |cover| {
+        g.cover(cover, x, stage_y, w, stage_h, radius, .{});
     } else {
-        g.textCentered(chart.title, x + w / 2, by + inner / 2 - 40 * u, g.scaled(48), gfx.white);
-        g.textCentered(chart.artist, x + w / 2, by + inner / 2 + 26 * u, g.scaled(16), gfx.dim);
+        g.round(x, stage_y, w, stage_h, radius, gfx.plate);
+        const mid = stage_y + stage_h / 2;
+        const title_size = g.scaled(if (w >= 600 * u) 48 else if (w >= 360 * u) 32 else 20);
+        const title_w = @min(g.measure(chart.title, title_size), w - 40 * u);
+        const artist_w = @min(g.measure(chart.artist, g.scaled(16)), w - 40 * u);
+        g.textClip(chart.title, x + (w - title_w) / 2, mid - 40 * u, title_w, title_size, gfx.white);
+        g.textClip(chart.artist, x + (w - artist_w) / 2, mid + 24 * u, artist_w, g.scaled(16), gfx.dim);
     }
 }
 
-fn drawReadouts(g: *gfx.Gfx, chart: *const core.types.Chart, snap: *const session_mod.Snapshot, x: f32, w: f32, read_y: f32, read_h: f32, gap: f32) void {
+fn drawReadouts(g: *gfx.Gfx, chart: *const core.types.Chart, snap: *const session_mod.Snapshot, x: f32, w: f32, read_y: f32, narrow: bool) void {
     const u = g.h / 720;
     const sc = &snap.score;
-    const cw = (w - gap * 2) / 3;
-    // Double play leaves a narrow deck.
-    const wide = cw >= 220 * u;
-    const num = g.scaled(if (wide) 48 else 32);
-    const num_y = read_y + (if (wide) 8 * u else 22 * u);
-    g.panel(x, read_y, cw, read_h, "EX SCORE");
-    const ex = sc.exScore();
-    g.digits(x + cw - 12 * u, num_y, num, 5, ex, gfx.white);
-    const bx2 = x + cw + gap;
-    g.panel(bx2, read_y, cw, read_h, "BPM");
-    if (wide) {
-        g.fmt(bx2 + 10 * u, read_y + 22 * u, g.scaled(12), gfx.dim, "MIN {d:.0}", .{chart.min_bpm});
-        g.fmt(bx2 + 10 * u, read_y + 44 * u, g.scaled(12), gfx.dim, "MAX {d:.0}", .{chart.max_bpm});
+    const labels = [_][]const u8{ tr("EX score"), "BPM", tr("Max combo"), "BP" };
+    const values = [_]u32{ sc.exScore(), @intFromFloat(@max(chart.bpmAt(snap.time_us), 0)), sc.max_combo, sc.missCount() };
+    const size = g.scaled(if (w >= 600 * u) 28 else 22);
+    const label_size = g.scaled(14);
+    const num_y = read_y + 20 * u;
+    for (labels, values, 0..) |label, val, i| {
+        var buf: [13]u8 = undefined;
+        const text = if (i == 1) std.fmt.bufPrint(&buf, "{d}", .{val}) catch "" else scoreText(&buf, val);
+        if (narrow) {
+            const row_y = read_y + @as(f32, @floatFromInt(i)) * 32 * u;
+            g.textClip(label, x, row_y + 5 * u, @max(0, w - g.measure(text, size) - 4 * u), label_size, gfx.dim);
+            g.textRight(text, x + w, row_y, size, gfx.white);
+        } else if (i == 3) {
+            g.textRight(label, x + w, read_y, label_size, gfx.dim);
+            g.textRight(text, x + w, num_y, size, gfx.white);
+        } else {
+            const left = x + @as(f32, @floatFromInt(i)) * w * 0.3;
+            _ = g.text(label, left, read_y, label_size, gfx.dim);
+            _ = g.text(text, left, num_y, size, gfx.white);
+        }
     }
-    g.digits(bx2 + cw - 12 * u, num_y, num, 3, @intFromFloat(@max(chart.bpmAt(snap.time_us), 0)), gfx.cyan);
-    const bx3 = bx2 + cw + gap;
-    g.panel(bx3, read_y, cw, read_h, "MAX COMBO");
-    g.digits(bx3 + cw - 12 * u, num_y, num, 4, sc.max_combo, gfx.white);
+    if (w >= 660 * u and chart.min_bpm != chart.max_bpm)
+        g.fmt(x + w * 0.3 + 46 * u, read_y, g.scaled(13), gfx.dim, "{d:.0}–{d:.0}", .{ chart.min_bpm, chart.max_bpm });
 }
 
-fn drawNotesGraph(g: *gfx.Gfx, v: *View, nx: f32, graph_y: f32, b_w: f32, graph_h: f32, frac: f32) void {
+fn drawNotesGraph(g: *gfx.Gfx, v: *View, gx: f32, gtop: f32, gw: f32, graph_h: f32, frac: f32) void {
     const u = g.h / 720;
-    g.panel(nx, graph_y, b_w, graph_h, "NOTES GRAPH");
-    const gx = nx + 8 * u;
-    const gw = b_w - 16 * u;
-    const gtop = graph_y + 20 * u;
-    const gbot = graph_y + graph_h - 30 * u;
+    const gbot = gtop + graph_h - 26 * u;
     const bw = gw / @as(f32, @floatFromInt(v.density.len));
     for (v.density, 0..) |d, i| {
         const ratio = @as(f32, @floatFromInt(d)) / @as(f32, @floatFromInt(@max(v.density_max, 1)));
         const px = gx + @as(f32, @floatFromInt(i)) * bw;
         const bh = (gbot - gtop) * ratio;
         const done = (@as(f32, @floatFromInt(i)) + 0.5) / @as(f32, @floatFromInt(v.density.len)) <= frac;
-        g.vgrad(px, gbot - bh, @max(bw - 1, 1), bh, if (done) gfx.cyan else gfx.steel, if (done) gfx.accent else gfx.rule);
+        g.rect(px, gbot - bh, @max(bw - 1, 1), bh, if (done) gfx.accent else gfx.steel);
     }
     g.rect(gx + gw * frac, gtop, 2, gbot - gtop, gfx.white);
-    const my = gbot + 6 * u;
+    const my = gbot + 8 * u;
     const mh = 18 * u;
     const mcx = gx + gw / 2;
-    g.rect(gx, my, gw, mh, gfx.well);
+    g.round(gx, my, gw, mh, mh / 2, gfx.plate);
     g.rect(mcx - 1, my, 2, mh, gfx.white);
     const shown = @min(v.timing_n, v.timing.len);
     for (0..shown) |i| {
@@ -667,7 +664,6 @@ fn drawJudgeCounts(g: *gfx.Gfx, snap: *const session_mod.Snapshot, jx: f32, grap
     const u = g.h / 720;
     const sc = &snap.score;
     var buf: [64]u8 = undefined;
-    g.panel(jx, graph_y, c_w, graph_h, "JUDGE");
     var early: u32 = 0;
     var late: u32 = 0;
     const rows = [_][]const u8{ "PG", "GR", "GD", "BD", "PR" };
@@ -678,57 +674,50 @@ fn drawJudgeCounts(g: *gfx.Gfx, snap: *const session_mod.Snapshot, jx: f32, grap
             early += cnt[0];
             late += cnt[1];
         }
-        const ry = graph_y + 18 * u + @as(f32, @floatFromInt(i)) * 15 * u;
-        _ = g.text(name, jx + 10 * u, ry, g.scaled(12), judge_colors[i]);
-        g.textRight(std.fmt.bufPrint(&buf, "{d}", .{cnt[0] + cnt[1] + extra}) catch "", jx + c_w - 10 * u, ry, g.scaled(12), gfx.white);
+        const ry = graph_y + @as(f32, @floatFromInt(i)) * 16 * u;
+        _ = g.text(name, jx, ry, g.scaled(13), judge_colors[i]);
+        g.textRight(std.fmt.bufPrint(&buf, "{d}", .{cnt[0] + cnt[1] + extra}) catch "", jx + c_w, ry, g.scaled(13), gfx.white);
     }
-    g.fmt(jx + 10 * u, graph_y + graph_h - 16 * u, g.scaled(12), gfx.cyan, "F {d}", .{early});
-    g.textRight(std.fmt.bufPrint(&buf, "S {d}", .{late}) catch "", jx + c_w - 10 * u, graph_y + graph_h - 16 * u, g.scaled(12), gfx.amber);
+    g.fmt(jx, graph_y + graph_h - 16 * u, g.scaled(13), gfx.sky, "F {d}", .{early});
+    g.textRight(std.fmt.bufPrint(&buf, "S {d}", .{late}) catch "", jx + c_w, graph_y + graph_h - 16 * u, g.scaled(13), gfx.amber);
 }
 
-fn drawTag(g: *gfx.Gfx, s: *Session, x: f32, w: f32, stage_y: f32) void {
-    const u = g.h / 720;
-    var buf: [64]u8 = undefined;
-    if (s.params.autoplay or s.params.replay != null or s.load_warnings > 0) {
-        const tag = if (s.load_warnings > 0)
-            i18n.bufPrint(&buf, "{d} SOUNDS MISSING", .{s.load_warnings}) catch ""
-        else if (s.params.autoplay) tr("AUTOPLAY") else tr("REPLAY");
-        const tw = g.measure(tag, g.scaled(12)) + 18 * u;
-        g.round(x + w - tw - 8 * u, stage_y + 8 * u, tw, 18 * u, 4 * u, gfx.accent);
-        _ = g.text(tag, x + w - tw + 2 * u, stage_y + 9 * u, g.scaled(12), gfx.white);
-    }
-}
-
-fn drawDeck(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapshot, t: i64, x: f32, w: f32) void {
-    if (w < 80) return;
+fn drawDeck(g: *gfx.Gfx, v: *View, s: *Session, snap: *const session_mod.Snapshot, t: i64, x: f32, w: f32, status: []const u8) void {
     const chart = &s.chart;
     const u = g.h / 720;
+    if (w < 120 * u) return;
+    const narrow = w < 360 * u;
     const sc = &snap.score;
-    const gap = 6 * u;
+    const gap = 24 * u;
     const frac: f32 = if (chart.last_time_us > 0) std.math.clamp(@as(f32, @floatFromInt(snap.time_us)) / @as(f32, @floatFromInt(chart.last_time_us)), 0, 1) else 0;
 
-    const bar_h = 38 * u;
-    drawTitleBar(g, s, snap, x, w, bar_h, frac);
+    const stage_y = drawTitleBar(g, s, snap, x, w, narrow, status);
+    const read_y = if (narrow) 292 * u else 528 * u;
+    drawStage(g, v, s, snap, t, x, w, stage_y, read_y - stage_y - 18 * u);
+    drawReadouts(g, chart, snap, x, w, read_y, narrow);
 
-    const graph_h = 112 * u;
-    const read_h = 74 * u;
-    const graph_y = g.h - 8 * u - graph_h;
-    const read_y = graph_y - gap - read_h;
-    const stage_y = 8 * u + bar_h + gap;
-    const stage_h = read_y - gap - stage_y;
-    drawStage(g, v, s, snap, t, x, w, stage_y, stage_h);
-    drawReadouts(g, chart, snap, x, w, read_y, read_h, gap);
+    const graph_y = if (narrow) 440 * u else 608 * u;
+    g.rect(x, graph_y - 14 * u, w, u, gfx.rule);
+    g.rect(x, graph_y - 14 * u, w * frac, 2 * u, gfx.accent);
+    const graph_h = 96 * u;
+    const a_w = if (narrow) w else w * 0.28;
     const pace = if (v.target_live) @as(i64, sc.exScore()) - v.target_ex else paceDiff(sc.exScore(), v.target_ex, sc.passed, chart.total_notes);
-    g.fmt(x + 10 * u, read_y + 22 * u, g.scaled(12), if (pace >= 0) gfx.cyan else gfx.amber, "{s} {s}{d}", .{ v.target_label, if (pace >= 0) "+" else "-", @abs(pace) });
-
-    const a_w = w * 0.26;
-    const c_w = w * 0.3;
-    const b_w = w - a_w - c_w - gap * 2;
+    var buf: [24]u8 = undefined;
+    const delta = std.fmt.bufPrint(&buf, "{s}{d}", .{ if (pace >= 0) "+" else "-", @abs(pace) }) catch "";
+    const size = g.scaled(13);
+    g.textClip(v.target_label, x, graph_y, @max(0, a_w - g.measure(delta, size) - 6 * u), size, gfx.dim);
+    g.textRight(delta, x + a_w, graph_y, size, if (pace >= 0) gfx.sky else gfx.amber);
     drawScoreGraph(g, sc.exScore(), sc.passed, v.target_ex, chart.total_notes, x, graph_y, a_w, graph_h);
+    if (narrow) {
+        drawNotesGraph(g, v, x, 548 * u, w, 52 * u, frac);
+        drawJudgeCounts(g, snap, x, 608 * u, w, graph_h);
+        return;
+    }
+    const c_w = w * 0.22;
+    const b_w = w - a_w - c_w - gap * 2;
     const nx = x + a_w + gap;
     drawNotesGraph(g, v, nx, graph_y, b_w, graph_h, frac);
     drawJudgeCounts(g, snap, nx + b_w + gap, graph_y, c_w, graph_h);
-    drawTag(g, s, x, w, stage_y);
 }
 
 test "notes sharing a pixel row on a lane draw once, so a dense frame stays within the upload" {

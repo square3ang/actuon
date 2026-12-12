@@ -48,6 +48,7 @@ const ChartImages = struct {
     dir: []const u8 = "",
     /// Stagefile, backbmp, banner.
     names: [3][]const u8 = @splat(""),
+    first_only: bool = false,
     px: [3]?[*]u8 = @splat(null),
     w: [3]c_int = @splat(0),
     h: [3]c_int = @splat(0),
@@ -66,6 +67,7 @@ const ChartImages = struct {
             if (!gfx.imageFits(bytes, gfx.max_chart_image_px)) continue;
             var n: c_int = 0;
             px.* = c.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), w, h, &n, 4);
+            if (j.first_only and px.* != null) break;
         }
         return 0;
     }
@@ -162,7 +164,7 @@ pub const App = struct {
     decide_at: u64 = 0,
     decide_fade_at: u64 = 0,
     last_scene: ?Scene = null,
-    select_shown_at: u64 = 0,
+    scene_shown_at: u64 = 0,
     decide_cancel: bool = false,
     skin_state: skin_scene.State = .{},
     skin_poll_ms: u64 = 0,
@@ -496,14 +498,15 @@ pub const App = struct {
             a.decide_at = c.SDL_GetTicks();
             a.startDecideBgm();
         }
-        if (a.play_skin == null and !show_decide) return;
-        a.startChartImages(ch) catch |e| std.log.warn("chart images not shown: {t}", .{e});
+        if (ch.stagefile.len == 0 and ch.backbmp.len == 0 and ch.banner.len == 0) return;
+        const native = a.play_skin == null and a.result_skin == null and !show_decide;
+        a.startChartImages(ch, native) catch |e| std.log.warn("chart images not shown: {t}", .{e});
     }
 
-    fn startChartImages(a: *App, ch: *const core.types.Chart) !void {
+    fn startChartImages(a: *App, ch: *const core.types.Chart, first_only: bool) !void {
         const j = try a.gpa.create(ChartImages);
         errdefer a.gpa.destroy(j);
-        j.* = .{ .gpa = a.gpa, .io = a.io, .arena = .init(a.gpa) };
+        j.* = .{ .gpa = a.gpa, .io = a.io, .arena = .init(a.gpa), .first_only = first_only };
         errdefer j.arena.deinit();
         const al = j.arena.allocator();
         j.dir = try al.dupe(u8, std.fs.path.dirname(a.load_params.path) orelse ".");
@@ -583,13 +586,16 @@ pub const App = struct {
             skin_scene.drawLoading(g, a.play_skin.?, &a.skin_state, elapsed);
         } else {
             if (a.want_decide and a.load_skin_at == 0 and a.cfg.skinFor(.decide).len > 0) return;
-            g.textCentered(tr("LOADING"), g.w / 2, g.h * 0.42, 32, gfx.white);
+            const u = g.h / 720;
+            g.textCentered(tr("LOADING"), g.w / 2, g.h / 2 - 32 * u, g.scaled(24), gfx.white);
             if (t > 0) {
-                g.rect(g.w * 0.3, g.h * 0.72, g.w * 0.4, 8, gfx.rule);
-                g.rect(g.w * 0.3, g.h * 0.72, g.w * 0.4 * frac, 8, gfx.white);
+                const y = g.h / 2 + 20 * u;
+                g.round(g.w * 0.3, y, g.w * 0.4, 6 * u, 3 * u, gfx.rule);
+                g.round(g.w * 0.3, y, g.w * 0.4 * frac, 6 * u, 3 * u, gfx.accent);
             }
         }
-        if (!a.load_done.load(.acquire)) return;
+        // A load finishing after the ready check still needs its first skin and cover pass.
+        if (!finished) return;
         // The skin's own minimum, so its opening plays out; a preview jumps straight in.
         if (a.play_skin) |sk| {
             const least: i64 = std.math.clamp(sk.loadend_ms, 0, 5000);
@@ -640,6 +646,7 @@ pub const App = struct {
         if (a.load_skin_at == 0) a.reloadSkins(s.chart.mode);
         // Play and the result draw these too, and nothing polls the job after this.
         a.finishChartImages(true);
+        if (bga_shown) a.view.cover = a.skin_state.stagefile orelse a.skin_state.backbmp;
         a.scene = .play;
         // As beatoraja, the load's end is heard; a preview jumping in partway stays quiet.
         if (a.load_params.start_us == 0) if (a.sfx_play_ready) |e| if (e.ready.load(.acquire) and e.data.len > 0) {
@@ -747,16 +754,21 @@ pub const App = struct {
     fn tickPlay(a: *App) void {
         const s = a.session.?;
         a.pollSkin(s.chart.mode);
+        var status_buf: [48]u8 = undefined;
+        const status = if (a.pause.open)
+            ""
+        else if (s.params.practice) |p|
+            i18n.bufPrint(&status_buf, "PRACTICE {d}%", .{p.freq}) catch ""
+        else if (s.was_paused and a.record) tr("NOT RECORDED: PAUSED") else "";
         const snap = if (a.play_skin) |sk|
             skin_scene.drawPlay(&a.g, sk, &a.skin_state, s, &a.view, &a.cfg)
         else
-            a.view.draw(&a.g, s, &a.cfg);
+            a.view.draw(&a.g, s, &a.cfg, status);
         if (a.pause.open) return pause.tick(a);
-        if (s.params.practice) |p| {
-            var buf: [48]u8 = undefined;
-            a.g.textRight(i18n.bufPrint(&buf, "PRACTICE {d}%", .{p.freq}) catch "", a.g.w - 22 * a.g.h / 720, 52 * a.g.h / 720, a.g.scaled(16), gfx.amber);
+        if (a.play_skin != null and status.len > 0) {
+            const u = a.g.h / 720;
+            a.g.textRight(status, a.g.w - 22 * u, 52 * u, a.g.scaled(16), gfx.amber);
         }
-        if (s.was_paused and a.record) a.g.textRight(tr("NOT RECORDED: PAUSED"), a.g.w - 22 * a.g.h / 720, 52 * a.g.h / 720, a.g.scaled(16), gfx.amber);
         if (s.canSkip(snap)) {
             var key_buf: [32]u8 = undefined;
             var hint_buf: [48]u8 = undefined;
@@ -1084,15 +1096,21 @@ pub const App = struct {
             a.g.beginFrame();
             versus.tick(a);
             const scene_now = a.scene;
+            if (scene_now == .select) a.syncSelectSkin();
+            const now = c.SDL_GetTicks();
+            if (a.last_scene != scene_now) a.scene_shown_at = now;
+            const age = now - a.scene_shown_at;
+            const travel = (1 - gfx.slowSpace(age)) * a.g.h / 720;
+            const slide = switch (scene_now) {
+                .select => if (a.select_skin == null) a.g.slide(-48 * travel, 0) else null,
+                .settings, .versus => a.g.slide(48 * travel, 0),
+                .result => if (a.result_skin == null) a.g.slide(0, 36 * travel) else null,
+                .loading, .play => null,
+            };
             switch (scene_now) {
                 .select => {
-                    if (a.last_scene != .select) a.select_shown_at = c.SDL_GetTicks();
                     select.draw(a);
                     practice.draw(a);
-                    if (a.select_skin == null) {
-                        const alpha = fadeInAlpha(c.SDL_GetTicks() - a.select_shown_at);
-                        if (alpha > 0) a.g.rect(0, 0, a.g.w, a.g.h, .{ .r = 0, .g = 0, .b = 0, .a = alpha });
-                    }
                 },
                 .loading => {
                     a.tickLoading();
@@ -1107,14 +1125,12 @@ pub const App = struct {
                     result.draw(a);
                     versus.drawResult(a);
                 },
-                .settings => {
-                    a.g.backdrop();
-                    settings.draw(a);
-                },
-                .versus => {
-                    a.g.backdrop();
-                    versus.draw(a);
-                },
+                .settings => settings.draw(a),
+                .versus => versus.draw(a),
+            }
+            if (slide) |motion| {
+                motion.end(&a.g);
+                a.g.fadeIn(0, 0, a.g.w, a.g.h, age, 255);
             }
             a.last_scene = scene_now;
             a.pressShotKey();
@@ -1149,7 +1165,6 @@ pub const App = struct {
     }
 };
 
-const select_fade_ms = 300;
 fn screenshotPath(gpa: std.mem.Allocator, io: std.Io) ![:0]u8 {
     const dir = try fs.dataDir(gpa);
     defer gpa.free(dir);
@@ -1164,17 +1179,6 @@ fn screenshotPath(gpa: std.mem.Allocator, io: std.Io) ![:0]u8 {
 
 const shot_keys_start_ms = 2000;
 const shot_key_gap_ms = 300;
-
-fn fadeInAlpha(age_ms: u64) u8 {
-    if (age_ms >= select_fade_ms) return 0;
-    return @intCast(255 - age_ms * 255 / select_fade_ms);
-}
-
-test "the song select fade starts black and clears" {
-    try std.testing.expectEqual(@as(u8, 255), fadeInAlpha(0));
-    try std.testing.expectEqual(@as(u8, 128), fadeInAlpha(150));
-    try std.testing.expectEqual(@as(u8, 0), fadeInAlpha(select_fade_ms));
-}
 
 /// Load-time #IF conditions on runtime state are treated as off: state options re-evaluate per draw.
 fn noOption(_: i32) bool {
@@ -1332,7 +1336,7 @@ test "a chart image claiming to be huge is refused before decoding" {
     try std.testing.expect(!gfx.imageFits("not an image", gfx.max_chart_image_px));
 }
 
-test "a canceled chart image job decodes nothing more" {
+test "chart images stop on cancel or after the first usable native cover" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1344,14 +1348,17 @@ test "a canceled chart image job decodes nothing more" {
     tga[14] = 1;
     tga[16] = 8;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.tga", .data = &tga });
-    for ([_]bool{ false, true }) |cancel| {
+    for ([_]bool{ false, true, false }, [_]bool{ false, false, true }) |cancel, first_only| {
         var j: ChartImages = .{ .gpa = gpa, .io = std.testing.io, .arena = .init(gpa), .dir = dir };
         defer j.arena.deinit();
-        j.names[0] = "a.tga";
+        j.names = .{ "missing.tga", "a.tga", "a.tga" };
+        j.first_only = first_only;
         j.cancel.store(cancel, .release);
         _ = ChartImages.run(&j);
-        try std.testing.expectEqual(cancel, j.px[0] == null);
-        if (j.px[0]) |p| c.stbi_image_free(p);
+        defer for (j.px) |px| if (px) |p| c.stbi_image_free(p);
+        try std.testing.expect(j.px[0] == null);
+        try std.testing.expectEqual(cancel, j.px[1] == null);
+        try std.testing.expectEqual(cancel or first_only, j.px[2] == null);
     }
 }
 

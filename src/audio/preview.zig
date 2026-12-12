@@ -4,6 +4,7 @@ const fs = @import("../platform/fs.zig");
 const decode = @import("decode.zig");
 const clip = @import("clip.zig");
 const engine_mod = @import("engine.zig");
+const Density = @import("../game/session.zig").Density;
 
 /// Seconds of mixed UI audio to wait before freeing a replaced track (longer than any fade).
 const retire_s = 3;
@@ -14,6 +15,7 @@ const Job = struct {
     rate: u32,
     path: []const u8,
     from_chart: bool,
+    graph: Density = @splat(0),
     data: []f32 = &.{},
     done: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
@@ -22,14 +24,17 @@ const Job = struct {
     fn run(ud: ?*anyopaque) callconv(.c) c_int {
         const j: *Job = @ptrCast(@alignCast(ud));
         defer j.done.store(true, .release);
-        j.data = (if (j.from_chart) clip.render(j.gpa, j.io, j.path, j.rate, &j.cancel) else j.decodeFile()) catch return 0;
+        j.data = (if (j.from_chart) clip.render(j.gpa, j.io, j.path, j.rate, &j.cancel, &j.graph) else j.decodeFile()) catch return 0;
         return 0;
     }
 
     fn decodeFile(j: *Job) ![]f32 {
         const bytes = try fs.readAlloc(j.gpa, j.io, j.path, 1 << 28);
         defer j.gpa.free(bytes);
-        return (try decode.decode(j.gpa, bytes, j.path, j.rate, &j.cancel)).data;
+        const data = (try decode.decode(j.gpa, bytes, j.path, j.rate, &j.cancel)).data;
+        // A dedicated preview has no parsed chart; sample its waveform without a second decode.
+        j.graph = waveform(data);
+        return data;
     }
 
     /// Hands over `path`, which the caller keeps or frees.
@@ -41,6 +46,26 @@ const Job = struct {
     }
 };
 
+fn waveform(data: []const f32) Density {
+    var bins: Density = @splat(0);
+    for (&bins, 0..) |*bin, i| {
+        const chunk = data[i * data.len / bins.len .. (i + 1) * data.len / bins.len];
+        var at: usize = 0;
+        while (at < chunk.len) : (at += chunk.len / 128 + 1) {
+            const sample = @abs(chunk[at]);
+            if (std.math.isFinite(sample)) bin.* = @max(bin.*, @as(u16, @intFromFloat(65535 * @min(1, sample))));
+        }
+    }
+    return bins;
+}
+
+test "preview waveform handles empty, clipped and nonfinite audio" {
+    try std.testing.expectEqual(0, std.mem.max(u16, &waveform(&.{})));
+    const graph = waveform(&.{ std.math.nan(f32), -2, 0.5 });
+    try std.testing.expectEqual(65535, std.mem.max(u16, &graph));
+    try std.testing.expectEqual(32767, graph[graph.len - 1]);
+}
+
 const Retired = struct { data: []const f32, at_frames: u64 };
 
 pub const Preview = struct {
@@ -50,6 +75,7 @@ pub const Preview = struct {
     frames: *const std.atomic.Value(u64) = &engine_mod.ui_frames,
     current: []const f32 = &.{},
     current_path: []const u8 = "",
+    graph: Density = @splat(0),
     job: ?*Job = null,
     retired: std.ArrayList(Retired) = .empty,
 
@@ -76,6 +102,7 @@ pub const Preview = struct {
         p.retired.ensureUnusedCapacity(p.gpa, 1) catch return;
         if (p.job) |j| if (j.done.load(.acquire)) {
             const data = j.data;
+            const graph = j.graph;
             const job_path = j.finish();
             p.job = null;
             if (path != null and std.mem.eql(u8, path.?, job_path)) {
@@ -83,6 +110,7 @@ pub const Preview = struct {
                 p.gpa.free(p.current_path);
                 p.current = data;
                 p.current_path = job_path;
+                p.graph = graph;
             } else {
                 p.gpa.free(data);
                 p.gpa.free(job_path);
@@ -94,6 +122,7 @@ pub const Preview = struct {
             p.current = &.{};
             p.gpa.free(p.current_path);
             p.current_path = "";
+            p.graph = @splat(0);
             return;
         };
         if (p.job != null or std.mem.eql(u8, want, p.current_path)) return;
@@ -148,8 +177,10 @@ test "with nothing wanted, a preview goes silent and its audio waits out the fad
     const data = try std.testing.allocator.alloc(f32, 2);
     p.current = data;
     p.current_path = try std.testing.allocator.dupe(u8, "x");
+    p.graph[0] = 1;
     p.tick(null, false, 1000);
     try std.testing.expectEqual(@as(usize, 0), p.current.len);
+    try std.testing.expectEqual(0, p.graph[0]);
     try std.testing.expectEqual(@as(usize, 1), p.retired.items.len);
     // Wall clock alone cannot free while the audio thread is stalled.
     p.tick(null, false, 100_000);
@@ -171,9 +202,11 @@ test "a preview still mixing for a chart the cursor left is told to stop, then d
     p.tick("b.bms", true, 0);
     try std.testing.expect(j.cancel.load(.acquire));
     j.data = try std.testing.allocator.alloc(f32, 2);
+    j.graph[0] = 12;
     j.done.store(true, .release);
     p.tick("b.bms", true, 0);
     try std.testing.expectEqual(@as(usize, 0), p.current.len);
+    try std.testing.expectEqual(0, p.graph[0]);
     try std.testing.expect(p.job != null);
     try std.testing.expectEqualStrings("b.bms", p.job.?.path);
 }

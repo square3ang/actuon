@@ -15,7 +15,29 @@ const session_mod = @import("../game/session.zig");
 const testing = @import("testing.zig");
 const App = app_mod.App;
 
-pub const clear_names = [_][]const u8{ "NO PLAY", "FAILED", "ASSIST EASY", "LIGHT ASSIST", "EASY", "NORMAL", "HARD", "EX HARD", "FULL COMBO", "PERFECT", "MAX" };
+pub const clear_names = [_][]const u8{ "No play", "Failed", "Assist easy", "Light assist", "Easy clear", "Normal clear", "Hard clear", "EX hard clear", "Full combo", "Perfect", "MAX" };
+
+pub fn scoreText(buf: *[13]u8, score: u32) []const u8 {
+    var n = score;
+    var i: usize = buf.len;
+    while (true) {
+        i -= 1;
+        buf[i] = '0' + @as(u8, @intCast(n % 10));
+        n /= 10;
+        if (n == 0) return buf[i..];
+        if ((buf.len - i) % 4 == 3) {
+            i -= 1;
+            buf[i] = ',';
+        }
+    }
+}
+
+test "scores group thousands without padding or truncating" {
+    var buf: [13]u8 = undefined;
+    try std.testing.expectEqualStrings("0", scoreText(&buf, 0));
+    try std.testing.expectEqualStrings("1,457", scoreText(&buf, 1457));
+    try std.testing.expectEqualStrings("4,294,967,295", scoreText(&buf, std.math.maxInt(u32)));
+}
 
 /// Covers the widest window a hit can land in.
 pub const timing_bins = 61;
@@ -41,7 +63,7 @@ pub fn timingStats(hits: []const session_mod.TimedHit) TimingStats {
     var sum: i64 = 0;
     var square: f64 = 0;
     for (hits) |h| {
-        if (h.judge >= 4) continue;
+        if (!session_mod.isTimedHit(h.judge)) continue;
         t.hits += 1;
         sum += h.fast_us;
         square += @as(f64, @floatFromInt(h.fast_us)) * @as(f64, @floatFromInt(h.fast_us));
@@ -62,6 +84,7 @@ pub const State = struct {
     timing_shown: bool = false,
     title_buf: [256]u8 = undefined,
     title: []const u8 = "",
+    course: ?struct { played: usize, total: usize } = null,
     snap: session_mod.Snapshot = .{},
     clear: core.types.Clear = .failed,
     notes: u32 = 0,
@@ -146,6 +169,7 @@ pub fn capture(a: *App, s: *session_mod.Session, snap: session_mod.Snapshot, nat
     const n = @min(s.chart.title.len, r.title_buf.len);
     @memcpy(r.title_buf[0..n], s.chart.title[0..n]);
     r.title = r.title_buf[0..n];
+    r.course = null;
     r.snap = snap;
     r.notes = s.chart.total_notes;
     r.timing = if (s.params.autoplay) .{} else timingStats(s.timed_hits.items);
@@ -269,124 +293,175 @@ fn drawSkinned(a: *App, sk: *@import("../skin/model.zig").Skin) void {
     if (r.leave_at != 0 and now - r.leave_at >= @as(u64, @intCast(std.math.clamp(skin.fadeout_ms, 0, 5000)))) a.scene = .select;
 }
 
-fn drawHeadline(a: *App, ease: f32, ex: u32) void {
+pub fn drawFrame(a: *App, title: []const u8) void {
+    const g = &a.g;
+    const u = g.h / 720;
+    const x = g.w * 0.04;
+    g.rect(0, 71 * u, g.w, @max(1, u), gfx.rule);
+    g.disc(x + 23 * u, 36 * u, 23 * u, if (g.hit(x, 13 * u, 46 * u, 46 * u)) gfx.slab else gfx.plate);
+    g.arrow(x + 23 * u, 36 * u, 18 * u, 2 * u, gfx.dim);
+    if (g.clickIn(x, 13 * u, 46 * u, 46 * u)) a.click_key = c.SDL_SCANCODE_ESCAPE;
+    _ = g.text(title, x + 72 * u, 19 * u, g.scaled(24), gfx.white);
+    g.rect(0, 632 * u, g.w, 88 * u, gfx.plate);
+    g.rect(0, 632 * u, g.w, @max(1, u), gfx.rule);
+}
+
+fn drawRecord(a: *App) void {
     const g = &a.g;
     const r = &a.res;
     const u = g.h / 720;
-    const failed = r.clear == .failed;
-    const rcx = g.w * 0.24;
-    const grade = gradeBox(if (a.versus.in_round) versus_mod.resultListBottom(a.versus.view.count) else null);
-    g.textClip(r.title, 34 * u, 18 * u, g.w * 0.8, g.scaled(24), gfx.white);
-    const banner_w = 360 * u;
-    const bx = -banner_w + (banner_w + 30 * u) * ease;
-    g.round(bx, 66 * u, banner_w, 52 * u, 10 * u, if (failed) gfx.danger else gfx.accent);
-    _ = g.text(clear_names[@backingInt(r.clear)], bx + 44 * u, 72 * u, g.scaled(32), gfx.white);
-
-    const pop = 1.6 - 0.6 * ease;
-    g.textPop(rankOf(ex, r.notes), rcx, grade[0] * u, g.scaled(144 * grade[1]), gfx.white, pop);
+    var right = g.w * 0.96;
+    if (r.ir_used) {
+        var place: [64]u8 = undefined;
+        const label = irLabel(r, &place);
+        g.textRight(label, right, 26 * u, g.scaled(14), gfx.sky);
+        right -= g.measure(label, g.scaled(14)) + 28 * u;
+    }
+    if (r.recorded) {
+        var buf: [96]u8 = undefined;
+        const lamp = std.fmt.bufPrint(&buf, "{s}  {s}", .{ tr("Best lamp"), clear_names[r.prev_clear] }) catch "";
+        g.textRight(lamp, right, 26 * u, g.scaled(14), gfx.dim);
+        right -= g.measure(lamp, g.scaled(14)) + 28 * u;
+        if (!r.assisted) {
+            var score: [13]u8 = undefined;
+            const best = std.fmt.bufPrint(&buf, "{s}  {s}", .{ tr("Best"), scoreText(&score, r.prev_ex) }) catch "";
+            return g.textRight(best, right, 26 * u, g.scaled(14), gfx.dim);
+        }
+    }
+    const status = if (r.recorded) tr("ASSIST: LAMP ONLY") else if (r.paused) tr("NOT RECORDED: PAUSED") else if (r.save_failed) tr("NOT RECORDED: SAVE FAILED") else tr("NOT RECORDED");
+    g.textRight(status, right, 26 * u, g.scaled(14), if (r.recorded or r.paused or r.save_failed) gfx.amber else gfx.dim);
 }
 
-/// Top and share of the full size, in 720p units: a versus room's list sits above, and the grade shrinks into what is left over the EX panel.
-fn gradeBox(list_bottom: ?f32) [2]f32 {
-    const free_top = 214;
-    const ex_panel_top = 494;
-    // textPop starts at 1.6 around the centre, so the glyph first reaches 0.3 of its box above `top`.
-    const pop_rise = 0.3;
-    const top = @max(free_top, ((list_bottom orelse 0) + 6 + pop_rise * ex_panel_top) / (1 + pop_rise));
-    return .{ top, (ex_panel_top - top) / (ex_panel_top - free_top) };
+fn drawHeadline(a: *App, age: u64, ex: u32) void {
+    const g = &a.g;
+    const r = &a.res;
+    const st = &a.skin_state;
+    const u = g.h / 720;
+    const x = g.w * 0.04;
+    const w = g.w * 0.413;
+    const cx = x + w / 2;
+    const y = 122 * u;
+    const h = 460 * u;
+    const radius = 30 * u;
+    if (st.stagefile orelse st.backbmp orelse st.banner) |tex| {
+        g.cover(tex, x, y, w, h, radius, .{ .enter_ms = age });
+        const shade = gfx.rgb(0x03091c);
+        g.vgrad(x, y, w, h * 0.44, shade.alpha(153), shade.alpha(224));
+        g.rect(x, y + h * 0.44, w, h * 0.56, shade.alpha(224));
+        g.corners(x, y, w, h, radius, gfx.bg);
+    } else g.round(x, y, w, h, radius, gfx.sheet);
+
+    const tw = @min(g.measure(r.title, g.scaled(24)), w - 40 * u);
+    const compact = a.versus.in_round;
+    g.textClip(r.title, cx - tw / 2, if (compact) 133 * u else 157 * u, tw, g.scaled(24), gfx.white);
+    var buf: [128]u8 = undefined;
+    const detail = if (r.course) |course|
+        std.fmt.bufPrint(&buf, "{s}  {d} / {d}", .{ tr("Course"), course.played, course.total }) catch ""
+    else blk: {
+        var level: [24]u8 = undefined;
+        const suffix = if (st.playlevel > 0) std.fmt.bufPrint(&level, " {d}", .{st.playlevel}) catch "" else "";
+        break :blk std.fmt.bufPrint(&buf, "{s}  ·  {s}{s}", .{ select.modeName(@backingInt(st.mode)), select.difficultyName(st.difficulty), suffix }) catch "";
+    };
+    g.textCentered(detail, cx, if (compact) 167 * u else 189 * u, g.scaled(16), gfx.white);
+
+    const top = if (compact) versus_mod.resultListBottom(a.versus.view.count) else 214;
+    const grade = gradeBox(top);
+    g.rank(rankOf(ex, r.notes), cx, grade[0] * u, @min(grade[1] * u, w * 0.36) * (0.75 + 0.25 * gfx.space(age)), gfx.accent);
+    const rate = if (r.notes == 0) 0.0 else @as(f64, @floatFromInt(ex)) * 50.0 / @as(f64, @floatFromInt(r.notes));
+    g.textCentered(clear_names[@backingInt(r.clear)], cx, if (compact) 502 * u else 484 * u, g.scaled(24), if (r.clear == .failed) gfx.danger else gfx.sky);
+    g.textCentered(std.fmt.bufPrint(&buf, "{d:.2}%", .{rate}) catch "", cx, if (compact) 542 * u else 524 * u, g.scaled(16), gfx.white);
 }
 
-test "a full versus room lists above the grade, which still fits over the EX panel" {
-    try std.testing.expectEqual([2]f32{ 214, 1 }, gradeBox(null));
+fn gradeBox(top: f32) [2]f32 {
+    const room = 484 - top;
+    return .{ top + room / 2, @min(154, room) };
+}
+
+test "the grade stays between a full versus room and the lamp" {
     const bottom = versus_mod.resultListBottom(@import("../net/room.zig").max_players);
     const box = gradeBox(bottom);
-    try std.testing.expect(box[0] - 0.3 * (494 - box[0]) > bottom);
-    try std.testing.expect(box[1] > 0.3);
+    try std.testing.expect(box[0] - box[1] / 2 >= bottom);
+    try std.testing.expect(box[1] >= 48);
+    try std.testing.expect(box[0] + box[1] / 2 < 502);
 }
 
-fn drawExPanel(a: *App, ease: f32, ex: u32) void {
-    const g = &a.g;
-    const r = &a.res;
-    const u = g.h / 720;
-    const rate = if (r.notes == 0) 0.0 else @as(f64, @floatFromInt(ex)) * 50.0 / @as(f64, @floatFromInt(r.notes));
-    g.panel(30 * u, 500 * u, g.w * 0.48 - 44 * u, 110 * u, "EX SCORE");
-    const shown_ex: u64 = @intFromFloat(@as(f32, @floatFromInt(ex)) * ease);
-    g.digits(g.w * 0.48 - 30 * u, 527 * u, g.scaled(48), 5, shown_ex, gfx.white);
-    g.fmt(44 * u, 536 * u, g.scaled(24), gfx.cyan, "{d:.2}%", .{rate});
-    if (r.recorded and r.assisted) {
-        _ = g.text(tr("ASSIST: LAMP ONLY"), 44 * u, 574 * u, g.scaled(14), gfx.amber);
-    } else if (r.recorded) {
-        const delta = @as(i64, ex) - @as(i64, r.prev_ex);
-        const mag: u64 = @intCast(if (delta >= 0) delta else -delta);
-        g.fmt(44 * u, 574 * u, g.scaled(14), if (delta >= 0) gfx.cyan else gfx.dim, "BEST {d}  {s}{d}", .{ r.prev_ex, if (delta >= 0) "+" else "-", mag });
-    } else if (r.paused) {
-        _ = g.text(tr("NOT RECORDED: PAUSED"), 44 * u, 574 * u, g.scaled(14), gfx.amber);
-    } else if (r.save_failed) {
-        _ = g.text(tr("NOT RECORDED: SAVE FAILED"), 44 * u, 574 * u, g.scaled(14), gfx.amber);
-    } else _ = g.text(tr("NOT RECORDED"), 44 * u, 574 * u, g.scaled(14), gfx.dim);
-    const lamp_y = 622 * u;
-    if (r.recorded or r.ir_used) g.panel(30 * u, lamp_y, g.w * 0.48 - 44 * u, 48 * u, "");
-    if (r.recorded) g.fmt(44 * u, lamp_y + 14 * u, g.scaled(14), gfx.dim, "BEST LAMP  {s}", .{clear_names[r.prev_clear]});
-    var place: [64]u8 = undefined;
-    if (r.ir_used) g.textRight(irLabel(r, &place), g.w * 0.48 - 30 * u, lamp_y + 14 * u, g.scaled(14), gfx.sky);
-}
-
-fn drawJudges(a: *App, age_ms: f32) void {
+fn drawJudges(a: *App, age: u64, ex: u32) void {
     const g = &a.g;
     const r = &a.res;
     const u = g.h / 720;
     const sc = &r.snap.score;
+    const x = g.w * 0.498;
+    const right = g.w * 0.954;
+    const w = right - x;
     var buf: [64]u8 = undefined;
-    const lamp = if (r.clear == .failed) gfx.danger else gfx.cyan;
-    const x0 = g.w * 0.5;
-    const w = g.w - x0 - 16 * u;
-    var y = 66 * u;
-    const notes_f: f32 = @floatFromInt(@max(r.notes, 1));
+    var number: [13]u8 = undefined;
+    var score_right = right;
+    if (r.recorded and !r.assisted) {
+        const delta = @as(i64, ex) - @as(i64, r.prev_ex);
+        const diff = std.fmt.bufPrint(&buf, "{s}{d}", .{ if (delta < 0) "-" else "+", @abs(delta) }) catch "";
+        g.textRight(diff, right, 159 * u, g.scaled(20), if (delta < 0) gfx.danger else gfx.accent);
+        score_right -= g.measure(diff, g.scaled(20)) + 16 * u;
+    }
+    _ = g.text(tr("EX score"), x, 149 * u, g.scaled(17), gfx.white);
+    const score = scoreText(&number, ex);
+    const large = g.measure(score, g.scaled(48)) < score_right - x - 92 * u;
+    g.textRight(score, score_right, if (large) 130 * u else 139 * u, g.scaled(if (large) 48 else 32), gfx.white);
+    for ([_]f32{ 206, 449 }) |y| g.rect(x - 8 * u, y * u, w + 16 * u, @max(1, u), gfx.rule);
+
+    var fast: u32 = 0;
+    var slow: u32 = 0;
     for (play.judge_names[0..5], 0..) |n, i| {
-        const delay = @as(f32, @floatFromInt(i)) * 70;
-        const e = 1 - std.math.pow(f32, 1 - std.math.clamp((age_ms - delay) / 350, 0, 1), 3);
-        const x = x0 + (1 - e) * 500 * u;
+        const rise = 12 * (1 - gfx.fast(age -| i * 20));
+        const y = (238 + 45 * @as(f32, @floatFromInt(i)) + rise) * u;
+        const col = if (i == 0) gfx.sky else gfx.white;
         const v = sc.counts[i];
-        const total = v[0] + v[1];
-        g.panel(x, y, w, 78 * u, "");
-        g.rect(x + 2, y + 8 * u, 5 * u, 62 * u, play.judge_colors[i]);
-        _ = g.text(n, x + 18 * u, y + 14 * u, g.scaled(24), play.judge_colors[i]);
-        g.fmt(x + 18 * u, y + 48 * u, g.scaled(12), gfx.dim, "FAST {d}   SLOW {d}", .{ v[0], v[1] });
-        g.digits(x + w - 14 * u, y + 11 * u, g.scaled(48), 4, total, gfx.white);
-        g.rect(x + 8 * u, y + 74 * u, (w - 16 * u) * @min(@as(f32, @floatFromInt(total)) / notes_f, 1), 2 * u, play.judge_colors[i]);
-        y += 84 * u;
+        _ = g.text(n, x, y - 11 * u, g.scaled(17), col);
+        if (!a.skin_state.autoplay and session_mod.isTimedHit(@intCast(i)) and v[0] + v[1] > 0) {
+            fast += v[0];
+            slow += v[1];
+            g.textRight(std.fmt.bufPrint(&buf, "FAST {d}", .{v[0]}) catch "", x + 0.47 * w, y - 9 * u, g.scaled(12), gfx.dim);
+            g.textRight(std.fmt.bufPrint(&buf, "SLOW {d}", .{v[1]}) catch "", x + 0.7 * w, y - 9 * u, g.scaled(12), gfx.dim);
+        }
+        g.textRight(scoreText(&number, v[0] + v[1]), right, y - 17 * u, g.scaled(24), col);
     }
-    const cell = (w - 12 * u) / 3;
-    const stats = [_]struct { []const u8, u64 }{ .{ "MAX COMBO", sc.max_combo }, .{ "BP", sc.missCount() }, .{ "EMPTY POOR", sc.counts[5][0] + sc.counts[5][1] } };
-    for (stats, 0..) |st, i| {
-        const x = x0 + @as(f32, @floatFromInt(i)) * (cell + 6 * u);
-        g.panel(x, y, cell, 70 * u, st[0]);
-        g.digits(x + cell - 12 * u, y + 20 * u, g.scaled(32), 4, st[1], gfx.white);
+    _ = g.text(tr("Max combo"), x, 469 * u, g.scaled(17), gfx.white);
+    g.textRight(scoreText(&number, sc.max_combo), right, 463 * u, g.scaled(24), gfx.white);
+    _ = g.text("BP", x, 514 * u, g.scaled(17), gfx.white);
+    g.textRight(scoreText(&number, sc.missCount()), right, 508 * u, g.scaled(24), gfx.white);
+    g.fmt(x + w * 0.3, 515 * u, g.scaled(14), gfx.dim, "{s}  {d}", .{ tr("Empty poor"), sc.count(.ms) });
+
+    const gauge_w = w * 0.4;
+    const gauge = std.math.clamp(r.snap.gauge / 100, 0, 1);
+    g.fmt(x + w * 0.3, 463 * u, g.scaled(12), gfx.dim, "{s}  {d:.1}%", .{ tr("Gauge"), r.snap.gauge });
+    g.rect(x + w * 0.3, 485 * u, gauge_w, 4 * u, gfx.rule);
+    g.rect(x + w * 0.3, 485 * u, gauge_w * gauge, 4 * u, if (r.clear == .failed) gfx.danger else gfx.accent);
+    if (fast > 0 or slow > 0) {
+        _ = g.text(tr("Hit timing"), x, 554 * u, g.scaled(17), gfx.white);
+        const late = std.fmt.bufPrint(&buf, "SLOW {d}", .{slow}) catch "";
+        g.textRight(late, right, 555 * u, g.scaled(14), gfx.danger);
+        const early_right = right - g.measure(late, g.scaled(14)) - 24 * u;
+        g.textRight(std.fmt.bufPrint(&buf, "FAST {d}", .{fast}) catch "", early_right, 555 * u, g.scaled(14), gfx.sky);
     }
-    y += 76 * u;
-    g.panel(x0, y, w, 46 * u, "GAUGE");
-    g.rect(x0 + 10 * u, y + 22 * u, w - 110 * u, 12 * u, gfx.well);
-    g.rect(x0 + 10 * u, y + 22 * u, (w - 110 * u) * std.math.clamp(r.snap.gauge / 100, 0, 1), 12 * u, lamp);
-    g.textRight(std.fmt.bufPrint(&buf, "{d:.1}%", .{r.snap.gauge}) catch "", x0 + w - 10 * u, y + 12 * u, g.scaled(20), gfx.white);
 }
 
 fn drawTiming(a: *App, x: f32, y: f32, w: f32, h: f32) void {
     const g = &a.g;
     const t = &a.res.timing;
     const u = g.h / 720;
-    g.panel(x, y, w, h, "TIMING");
+    if (a.result_skin != null) g.panel(x, y, w, h, "TIMING");
     if (t.hits == 0) return;
     const side = 150 * u;
     const gx = x + 8 * u;
     const gw = w - 16 * u - side;
     const top = y + 20 * u;
     const gh = h - 26 * u;
+    g.rect(gx, top + gh, gw, @max(1, u), gfx.rule);
     var most: u32 = 1;
     for (t.bins) |b| most = @max(most, b);
     const bw = gw / timing_bins;
     for (t.bins, 0..) |b, i| {
         const bh = gh * @as(f32, @floatFromInt(b)) / @as(f32, @floatFromInt(most));
-        const col = if (i < timing_bins / 2) gfx.cyan else if (i > timing_bins / 2) gfx.amber else gfx.white;
+        const col = if (i < timing_bins / 2) gfx.sky else if (i > timing_bins / 2) gfx.danger else gfx.white;
         g.rect(gx + @as(f32, @floatFromInt(i)) * bw, top + gh - bh, @max(bw - 1, 1), bh, col);
     }
     g.rect(gx + gw / 2 - 1, top, 1, gh, gfx.white.alpha(120));
@@ -397,6 +472,46 @@ fn drawTiming(a: *App, x: f32, y: f32, w: f32, h: f32) void {
     if (t.suggestedOffsetMs(a.cfg.judge_offset_ms)) |ms| g.fmt(tx, y + 42 * u, g.scaled(12), gfx.sky, "OFFSET {d} ms", .{ms});
 }
 
+fn canRetry(a: *const App) bool {
+    // A finished course has freed the last stage's path.
+    return a.result_skin == null and a.res.course == null and !a.versus.in_round;
+}
+
+fn drawActions(a: *App) void {
+    const g = &a.g;
+    const u = g.h / 720;
+    const pad = g.w * 0.04;
+    const y = 649 * u;
+    const h = 54 * u;
+    var key_buf: [32]u8 = undefined;
+    const guide = select.guideKey(a, a.cfg.p1[0], "Enter", &key_buf);
+    const label = if (a.versus.in_round) tr("Room") else tr("Song select");
+    const key_w = g.measure(guide, g.scaled(14)) + 14 * u;
+    const label_w = g.measure(label, g.scaled(16));
+    const w = @max(232 * u, label_w + key_w + 76 * u);
+    const x = g.w - pad - w;
+    const lx = x + (w - label_w - key_w - 20 * u) / 2;
+    g.round(x, y, w, h, h / 2, if (g.hit(x, y, w, h)) gfx.hover else gfx.accent);
+    _ = g.text(label, lx, y + 16 * u, g.scaled(16), gfx.ink);
+    const kx = lx + label_w + 20 * u;
+    g.outline(kx, y + 16 * u, key_w, 22 * u, 5 * u, u, gfx.ink.alpha(100));
+    g.textCentered(guide, kx + key_w / 2, y + 17 * u, g.scaled(14), gfx.ink);
+
+    const retry = tr("Play again");
+    const rw = g.measure(retry, g.scaled(16)) + 80 * u;
+    if (a.res.timing.hits > 0) drawTiming(a, pad + rw + 24 * u, 643 * u, x - pad - rw - 48 * u, 66 * u);
+    if (canRetry(a)) {
+        g.round(pad, y, rw, h, h / 2, if (g.hit(pad, y, rw, h)) gfx.rule else gfx.slab);
+        _ = g.text(retry, pad + 56 * u, y + 16 * u, g.scaled(16), gfx.white);
+        const cx = pad + 35 * u;
+        const cy = y + h / 2;
+        g.ring(cx, cy, 9 * u, 2 * u, -2.85, 2.48, gfx.white);
+        g.stroke(cx - 8 * u, cy - 10 * u, cx - 8 * u, cy - 2 * u, 2 * u, gfx.white);
+        g.stroke(cx - 8 * u, cy - 2 * u, cx, cy - 2 * u, 2 * u, gfx.white);
+        if (g.clickIn(pad, y, rw, h)) key(a, c.SDL_SCANCODE_R);
+    }
+}
+
 pub fn draw(a: *App) void {
     const g = &a.g;
     const r = &a.res;
@@ -405,20 +520,20 @@ pub fn draw(a: *App) void {
         if (r.timing_shown) drawTiming(a, g.w * 0.2, g.h * 0.72, g.w * 0.6, g.h * 0.16);
         return;
     }
-    const u = g.h / 720;
     const ex = r.snap.score.exScore();
-    const age_ms: f32 = @floatFromInt(c.SDL_GetTicks() - r.shown_at);
-    const ease = 1 - std.math.pow(f32, 1 - std.math.clamp(age_ms / 500, 0, 1), 3);
-    drawHeadline(a, ease, ex);
-    drawExPanel(a, ease, ex);
-    drawJudges(a, age_ms);
-    drawTiming(a, g.w * 0.5, 610 * u, g.w * 0.5 - 16 * u, 70 * u);
-    var key_buf: [32]u8 = undefined;
-    var hint_buf: [48]u8 = undefined;
-    g.textRight(i18n.bufPrint(&hint_buf, "{s}: BACK", .{select.guideKey(a, a.cfg.p1[0], "ENTER", &key_buf)}) catch "", g.w - 20 * u, g.h - 26 * u, g.scaled(14), gfx.dim);
+    const age = c.SDL_GetTicks() - a.scene_shown_at;
+    drawFrame(a, tr("Play result"));
+    drawRecord(a);
+    drawHeadline(a, age, ex);
+    drawJudges(a, age, ex);
+    drawActions(a);
 }
 
 pub fn key(a: *App, sc: u32) void {
+    if (sc == c.SDL_SCANCODE_R and canRetry(a)) {
+        a.sfx(.confirm);
+        return a.startPlay(a.load_params, a.record);
+    }
     if (sc == c.SDL_SCANCODE_RETURN or sc == c.SDL_SCANCODE_ESCAPE or sc == c.SDL_SCANCODE_SPACE) {
         const r = &a.res;
         if (r.leave_at != 0) return;
@@ -438,9 +553,30 @@ pub fn key(a: *App, sc: u32) void {
     }
 }
 
+test "only a native single-chart result can restart the chart" {
+    const a = try testing.open();
+    defer testing.close(a);
+    a.scene = .result;
+    try std.testing.expect(canRetry(a));
+    a.res.course = .{ .played = 1, .total = 3 };
+    key(a, c.SDL_SCANCODE_R);
+    try std.testing.expectEqual(.result, a.scene);
+    a.res.course = null;
+    a.versus.in_round = true;
+    key(a, c.SDL_SCANCODE_R);
+    try std.testing.expectEqual(.result, a.scene);
+    a.versus.in_round = false;
+    a.result_skin = @ptrFromInt(8);
+    defer a.result_skin = null;
+    key(a, c.SDL_SCANCODE_R);
+    try std.testing.expectEqual(.result, a.scene);
+}
+
 test "timing stats bin presses, skip misses and suggest an offset that centres them" {
-    var hits: [40]session_mod.TimedHit = @splat(.{ .fast_us = 10_000, .judge = 0 });
+    var hits: [41]session_mod.TimedHit = @splat(.{ .fast_us = 10_000, .judge = 0 });
     hits[0] = .{ .fast_us = 900_000, .judge = 5 };
+    hits[1] = .{ .fast_us = -150_000, .judge = 4 };
+    try std.testing.expectEqual(@as(u32, 0), timingStats(hits[0..2]).hits);
     const t = timingStats(&hits);
     try std.testing.expectEqual(@as(u32, 39), t.hits);
     try std.testing.expectEqual(@as(i32, 10_000), t.mean_fast_us);

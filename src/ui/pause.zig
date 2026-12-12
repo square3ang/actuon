@@ -7,8 +7,6 @@ const tr = i18n.tr;
 const testing = @import("testing.zig");
 const App = @import("app.zig").App;
 
-const slide_ms: f32 = 280;
-const stagger_ms: f32 = 45;
 const count_ms: u64 = 3000;
 
 const Action = enum { resume_play, retry, quit };
@@ -21,11 +19,6 @@ pub const State = struct {
     last_mx: f32 = -1,
     last_my: f32 = -1,
 };
-
-fn easeOut(x: f32) f32 {
-    const k = 1 - std.math.clamp(x, 0, 1);
-    return 1 - k * k * k;
-}
 
 pub fn open(a: *App) void {
     a.pause = .{ .open = true, .opened_at = c.SDL_GetTicks(), .last_mx = a.g.mx, .last_my = a.g.my };
@@ -97,21 +90,36 @@ pub fn tick(a: *App) void {
     const g = &a.g;
     const now = c.SDL_GetTicks();
     const u = g.h / 720;
-    const since: f32 = @floatFromInt(now - p.opened_at);
-    const closed: f32 = if (p.closing_at) |at| @floatFromInt(now - at) else 0;
-    const k = if (p.closing_at != null) 1 - easeOut(closed / slide_ms) else easeOut(since / slide_ms);
+    const cx = g.w / 2;
+    const cy = g.h / 2;
+    if (p.closing_at) |at| {
+        const left = count_ms -| (now - at);
+        if (left == 0) {
+            a.session.?.setPaused(false);
+            p.open = false;
+            return;
+        }
+        g.rect(0, 0, g.w, g.h, gfx.well.alpha(@intFromFloat(180 * (1 - gfx.fade(now - at)))));
+        g.disc(cx, cy, 52 * u, gfx.plate);
+        const top = -std.math.pi * 0.5;
+        g.ring(cx, cy, 52 * u, 4 * u, top, top + std.math.tau * @as(f32, @floatFromInt(left)) / count_ms, gfx.accent);
+        const digit = [_]u8{'1' + @as(u8, @intCast((left - 1) * 3 / count_ms))};
+        g.textCentered(&digit, cx, cy - 32 * u, g.scaled(56), gfx.white);
+        return;
+    }
+    const since = now - p.opened_at;
+    g.rect(0, 0, g.w, g.h, gfx.well.alpha(@intFromFloat(180 * gfx.fade(since))));
 
-    g.rect(0, 0, g.w, g.h, gfx.well.alpha(@intFromFloat(190 * k)));
-
-    const word_w = 520 * u;
-    _ = g.text(tr("PAUSED"), 72 * u - word_w * (1 - k), g.h * 0.5 - 62 * u, g.scaled(96), gfx.white);
-    if (a.record) _ = g.text(tr("Resuming will leave this play unrecorded"), 76 * u - word_w * (1 - k), g.h * 0.5 + 56 * u, g.scaled(20), gfx.amber);
-
-    const band_w = 380 * u;
-    const row_h = 64 * u;
+    const w = 460 * u;
+    const row_h = 60 * u;
     const n = itemCount(a);
-    const top = g.h * 0.5 - row_h * @as(f32, @floatFromInt(n)) / 2;
-    g.rect(g.w - band_w * k, 0, band_w, g.h, gfx.plate.alpha(235));
+    const head = if (a.record) 112 * u else 88 * u;
+    const h = head + row_h * @as(f32, @floatFromInt(n)) + 20 * u;
+    const x = cx - w / 2;
+    const y = cy - h / 2 + (1 - gfx.space(since)) * 32 * u;
+    g.round(x, y, w, h, 28 * u, gfx.plate);
+    g.textCentered(tr("PAUSED"), cx, y + 26 * u, g.scaled(32), gfx.white);
+    if (a.record) g.textCentered(tr("Resuming will leave this play unrecorded"), cx, y + 72 * u, g.scaled(16), gfx.amber);
     var clicked: ?u8 = null;
     // Measured from where the mouse last counted, so sensor jitter never adds up to a move.
     const moved = @abs(g.mx - p.last_mx) + @abs(g.my - p.last_my) > 8 * u;
@@ -121,48 +129,24 @@ pub fn tick(a: *App) void {
     }
     for (0..n) |i| {
         const idx: u8 = @intCast(i);
-        const delay = stagger_ms * @as(f32, @floatFromInt(i));
-        const row_k = if (p.closing_at != null) k else easeOut((since - delay) / slide_ms);
-        const x = g.w - band_w * row_k;
-        const y = top + row_h * @as(f32, @floatFromInt(i));
-        if (p.closing_at == null and g.hit(x, y, band_w, row_h)) {
+        const rx = x + 24 * u;
+        const ry = y + head + row_h * @as(f32, @floatFromInt(i));
+        const rw = w - 48 * u;
+        const rh = row_h - 6 * u;
+        if (g.hit(rx, ry, rw, rh)) {
             // Only a moving mouse takes the selection, so a resting one cannot fight the keyboard.
             if (moved and p.sel != idx) {
                 p.sel = idx;
                 a.sfx(.move);
             }
-            if (g.clickIn(x, y, band_w, row_h)) clicked = idx;
+            if (g.clickIn(rx, ry, rw, rh)) clicked = idx;
         }
         const on = p.sel == idx;
-        if (on) {
-            g.rect(x, y, band_w, row_h, gfx.slab);
-            g.rect(x, y, 5 * u, row_h, gfx.cyan);
-        }
+        g.round(rx, ry, rw, rh, rh / 2, if (on) gfx.accent else gfx.slab);
         const labels = [_][]const u8{ tr("RESUME"), tr("RETRY"), tr("QUIT") };
-        _ = g.text(labels[@backingInt(actionOf(a, idx))], x + 36 * u, y + 16 * u, g.scaled(28), if (on) gfx.white else gfx.dim);
-    }
-
-    if (p.closing_at) |at| {
-        const left = count_ms -| (now - at);
-        if (left == 0) {
-            a.session.?.setPaused(false);
-            p.open = false;
-            return;
-        }
-        var buf: [4]u8 = undefined;
-        const digit = std.fmt.bufPrint(&buf, "{d}", .{(left - 1) * 3 / count_ms + 1}) catch "";
-        const slot = count_ms / 3;
-        const age: f32 = @floatFromInt(slot - 1 - (left - 1) % slot);
-        const scale = 1 + 0.7 * (1 - easeOut(age / 350));
-        g.textPop(digit, g.w / 2, g.h * 0.5 - 48 * u, g.scaled(96), gfx.white, scale);
+        g.textCentered(labels[@backingInt(actionOf(a, idx))], cx, ry + 15 * u, g.scaled(20), if (on) gfx.ink else gfx.white);
     }
     if (clicked) |i| activate(a, actionOf(a, i));
-}
-
-test "the menu eases to rest" {
-    try std.testing.expectEqual(@as(f32, 0), easeOut(0));
-    try std.testing.expectEqual(@as(f32, 1), easeOut(2));
-    try std.testing.expect(easeOut(0.5) > 0.5);
 }
 
 test "the menu wraps, and a course has no retry" {

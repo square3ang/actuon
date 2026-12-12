@@ -74,7 +74,6 @@ pub fn build(b: *std.Build) void {
     mod.addIncludePath(b.path("src/ui"));
     mod.addAnonymousImport("logo", .{ .root_source_file = b.path("assets/brand/logo.png") });
     mod.addAnonymousImport("app_icon", .{ .root_source_file = b.path("assets/brand/icon.png") });
-    mod.addAnonymousImport("backdrop", .{ .root_source_file = b.path("assets/backgrounds/rogland_clear_night.jpg") });
     mod.addAnonymousImport("menu_music", .{ .root_source_file = b.path("assets/audio/select.ogg") });
     for (std.enums.values(@import("src/audio/menu_sound.zig").Sfx)) |sound| {
         const file = b.fmt("{s}.flac", .{@tagName(sound)});

@@ -6,6 +6,7 @@ const tr = i18n.tr;
 const db_mod = @import("../db/db.zig");
 const room_mod = @import("../net/room.zig");
 const select = @import("select.zig");
+const result = @import("result.zig");
 const skin_model = @import("../skin/model.zig");
 const skin_scene = @import("../skin/scene.zig");
 const testing = @import("testing.zig");
@@ -310,14 +311,14 @@ fn drawBoard(a: *App, x: f32, y: f32) void {
     g.panel(x, y, 220 * u, 8 * u + row_h * @as(f32, @floatFromInt(list.len)), "");
     for (list, 0..) |p, i| {
         const ry = y + 4 * u + row_h * @as(f32, @floatFromInt(i));
-        const col = if (p.you) gfx.cyan else gfx.white;
+        const col = if (p.you) gfx.sky else gfx.white;
         g.textClip(p.name(), x + 10 * u, ry, 130 * u, g.scaled(14), col);
-        var buf: [16]u8 = undefined;
-        g.textRight(std.fmt.bufPrint(&buf, "{d}", .{shownEx(p)}) catch "", x + 210 * u, ry, g.scaled(14), col);
+        var buf: [13]u8 = undefined;
+        g.textRight(result.scoreText(&buf, shownEx(p)), x + 210 * u, ry, g.scaled(14), col);
     }
 }
 
-const result_list_top = 124;
+const result_list_top = 200;
 const result_row = 22;
 
 /// In 720p units: the built-in result screen puts its grade below this.
@@ -331,20 +332,23 @@ pub fn drawResult(a: *App) void {
     if (!v.in_round) return;
     const g = &a.g;
     const u = g.h / 720;
-    const x = 30 * u;
-    const y = result_list_top * u;
+    const w = if (a.result_skin != null) 330 * u else @min(g.w * 0.36, 420 * u);
+    const x = if (a.result_skin != null) 30 * u else g.w * 0.2465 - w / 2;
+    const y = if (a.result_skin != null) 124 * u else result_list_top * u;
     const row_h = result_row * u;
     var order: [room_mod.max_players]*const room_mod.Player = undefined;
     const list = sorted(&v.view, &order);
-    g.panel(x, y, 330 * u, resultListBottom(list.len) * u - y, "VERSUS");
+    g.panel(x, y, w, (resultListBottom(list.len) - result_list_top) * u, tr("Versus"));
     const top = roundWinner(v, list);
     for (list, 0..) |p, i| {
         const ry = y + 26 * u + row_h * @as(f32, @floatFromInt(i));
-        const col = if (top == p) gfx.amber else if (p.you) gfx.cyan else gfx.white;
-        g.textClip(p.name(), x + 12 * u, ry, 160 * u, g.scaled(14), col);
-        var buf: [32]u8 = undefined;
-        const label = if (p.final_ex) |ex| std.fmt.bufPrint(&buf, "{d}", .{ex}) catch "" else std.fmt.bufPrint(&buf, "{d} ...", .{p.ex}) catch "";
-        g.textRight(label, x + 318 * u, ry, g.scaled(14), col);
+        const col = if (top == p) gfx.amber else if (p.you) gfx.sky else gfx.white;
+        g.textClip(p.name(), x + 12 * u, ry, w - 128 * u, g.scaled(14), col);
+        var buf: [13]u8 = undefined;
+        var pending: [17]u8 = undefined;
+        const score = result.scoreText(&buf, shownEx(p));
+        const label = if (p.final_ex != null) score else std.fmt.bufPrint(&pending, "{s} ...", .{score}) catch "";
+        g.textRight(label, x + w - 12 * u, ry, g.scaled(14), col);
     }
 }
 
@@ -384,7 +388,7 @@ pub fn draw(a: *App) void {
     const g = &a.g;
     const v = &a.versus;
     const u = g.h / 720;
-    _ = g.text(tr("Versus"), 22 * u, 18 * u, g.scaled(32), gfx.white);
+    result.drawFrame(a, tr("Versus"));
     if (v.room == null) return drawLounge(a);
     if (v.view.status == .joined) return drawRoom(a);
     const say = switch (v.view.status) {
@@ -394,40 +398,9 @@ pub fn draw(a: *App) void {
         .failed => tr("Could not reach the room"),
         .lost => tr("Connection to the room was lost"),
     };
-    const f = frame(a);
-    g.panel(f.x, f.top, f.w, f.bottom - f.top, "");
-    _ = g.text(tr("Room"), f.x + 18 * u, f.top + 10 * u, g.scaled(24), gfx.white);
-    drawRow(g, f.x + 8 * u, f.top + menu_row * u, f.w - 16 * u, say, if (v.view.status == .connecting) gfx.dim else gfx.amber, "", gfx.dim, null);
-    drawHelp(a, "", "");
+    g.textCentered(tr("Room"), g.w / 2, 289 * u, g.scaled(32), gfx.white);
+    g.textCentered(say, g.w / 2, 354 * u, g.scaled(20), if (v.view.status == .connecting) gfx.sky else gfx.amber);
     select.drawCommands(a, &.{.{ .sc = c.SDL_SCANCODE_ESCAPE, .label = tr("Esc Leave") }});
-}
-
-const Frame = struct { x: f32, w: f32, top: f32, bottom: f32, help_y: f32 };
-
-fn frame(a: *const App) Frame {
-    const u = a.g.h / 720;
-    const help_y = a.g.h - 34 * u - 56 * u;
-    return .{ .x = 14 * u, .w = a.g.w - 28 * u, .top = 72 * u, .bottom = help_y - 8 * u, .help_y = help_y };
-}
-
-/// Settings' row pitch, in 720p units.
-const menu_row = 54;
-
-fn drawRow(g: *gfx.Gfx, x: f32, y: f32, w: f32, label: []const u8, label_col: gfx.Color, value: []const u8, value_col: gfx.Color, fill: ?gfx.Color) void {
-    const u = g.h / 720;
-    const h = (menu_row - 4) * u;
-    if (fill) |col| g.round(x, y, w, h, 8 * u, col);
-    const ty = y + (h - 22 * u) / 2;
-    const label_w = @min(g.measure(label, g.scaled(16)), w * 0.6);
-    g.textClip(label, x + 12 * u, ty, label_w, g.scaled(16), label_col);
-    const right = x + w - 14 * u;
-    const value_x = x + 36 * u + label_w;
-    g.textClip(value, @max(value_x, right - g.measure(value, g.scaled(14))), ty + u, right - value_x, g.scaled(14), value_col);
-}
-
-fn rowFill(g: *const gfx.Gfx, on: bool, x: f32, y: f32, w: f32) ?gfx.Color {
-    if (on) return gfx.accent;
-    return if (g.hit(x, y, w, (menu_row - 4) * g.h / 720)) gfx.rule else null;
 }
 
 /// Rooms are private, so a code takes the place of osu!lazer's room list.
@@ -435,28 +408,34 @@ fn drawLounge(a: *App) void {
     const g = &a.g;
     const v = &a.versus;
     const u = g.h / 720;
-    const f = frame(a);
-    g.panel(f.x, f.top, f.w, f.bottom - f.top, "");
-    _ = g.text(tr("Lounge"), f.x + 18 * u, f.top + 10 * u, g.scaled(24), gfx.white);
-    const rx = f.x + 8 * u;
-    const rw = f.w - 16 * u;
     const song = select.selectedSong(&a.sel);
+    if (song) |s| drawChart(a, s);
+    const rw = g.w * 0.462;
+    const rx = if (song != null) g.w * 0.498 else (g.w - rw) / 2;
+    _ = g.text(tr("Lounge"), rx, 211 * u, g.scaled(32), gfx.white);
+    const rh = 80 * u;
     for ([_][]const u8{ tr("Create a room"), tr("Join a room") }, 0..) |label, i| {
-        const ry = f.top + menu_row * u * @as(f32, @floatFromInt(i + 1));
+        const ry = (276 + 96 * @as(f32, @floatFromInt(i))) * u;
         const join = i == 1;
         const on = join == v.join_row;
-        const value_col = if (on) gfx.white else gfx.dim;
-        const value = if (join) (if (v.joining) "" else tr("Room code")) else if (song) |s| s.title else tr("No chart yet");
-        drawRow(g, rx, ry, rw, label, gfx.white, value, value_col, rowFill(g, on, rx, ry, rw));
+        const hover = !v.joining and g.hit(rx, ry, rw, rh);
+        const fill = if (on) (if (hover) gfx.hover else gfx.accent) else if (hover) gfx.slab else gfx.plate;
+        g.round(rx, ry, rw, rh, 22 * u, fill);
+        const label_w = g.text(label, rx + 26 * u, ry + 26 * u, g.scaled(20), if (on) gfx.ink else gfx.white).w;
+        const fx = rx + label_w + 50 * u;
+        const fw = rw - label_w - 76 * u;
         if (join and v.joining) {
-            const rh = (menu_row - 4) * u;
-            const fx = rx + 260 * u;
-            g.round(fx, ry + (rh - 30 * u) / 2, rx + rw - 14 * u - fx, 30 * u, 6 * u, gfx.well);
+            g.round(fx, ry + 18 * u, fw, 44 * u, 12 * u, gfx.ink);
             var up: [32]u8 = undefined;
             const n = @min(a.text.items.len, up.len);
-            g.fmt(fx + 10 * u, ry + (rh - 22 * u) / 2, g.scaled(16), gfx.white, "{s}_", .{std.ascii.upperString(up[0..n], a.text.items[0..n])});
+            var buf: [33]u8 = undefined;
+            const code = std.fmt.bufPrint(&buf, "{s}_", .{std.ascii.upperString(up[0..n], a.text.items[0..n])}) catch "";
+            g.textClip(code, fx + 16 * u, ry + 26 * u, fw - 32 * u, g.scaled(20), gfx.white);
+        } else {
+            const value = if (join) tr("Room code") else if (song) |s| s.title else tr("No chart yet");
+            g.textClip(value, fx + @max(0, fw - g.measure(value, g.scaled(16))), ry + 29 * u, fw, g.scaled(16), if (on) gfx.ink else gfx.dim);
         }
-        if (!v.joining and g.clickIn(rx, ry, rw, (menu_row - 4) * u)) {
+        if (!v.joining and g.clickIn(rx, ry, rw, rh)) {
             v.join_row = join;
             a.click_key = c.SDL_SCANCODE_RETURN;
         }
@@ -477,10 +456,9 @@ fn drawLounge(a: *App) void {
 fn drawHelp(a: *App, help: []const u8, message: []const u8) void {
     const g = &a.g;
     const u = g.h / 720;
-    const f = frame(a);
-    g.panel(f.x, f.help_y, f.w, 56 * u, "");
-    g.textClip(help, f.x + 18 * u, f.help_y + 8 * u, f.w - 36 * u, g.scaled(14), gfx.sky);
-    g.textClip(message, f.x + 18 * u, f.help_y + 30 * u, f.w - 36 * u, g.scaled(14), gfx.white);
+    const text = if (message.len > 0) message else help;
+    const w = @min(g.measure(text, g.scaled(16)), g.w * 0.92);
+    g.textClip(text, (g.w - w) / 2, 649 * u, w, g.scaled(16), if (message.len > 0) gfx.amber else gfx.white);
 }
 
 fn drawRoom(a: *App) void {
@@ -488,37 +466,24 @@ fn drawRoom(a: *App) void {
     const v = &a.versus;
     const u = g.h / 720;
     const code_w = g.measure(&v.view.code, g.scaled(32));
-    g.textRight(&v.view.code, g.w - 22 * u, 18 * u, g.scaled(32), gfx.cyan);
-    g.textRight(tr("Room code"), g.w - 34 * u - code_w, 30 * u, g.scaled(14), gfx.dim);
+    g.textRight(&v.view.code, g.w * 0.96, 13 * u, g.scaled(32), gfx.accent);
+    g.textRight(tr("Room code"), g.w * 0.96 - 16 * u - code_w, 26 * u, g.scaled(14), gfx.dim);
 
-    const f = frame(a);
-    const lw = (f.w - 14 * u) / 2;
-    g.panel(f.x, f.top, lw, f.bottom - f.top, "");
-    _ = g.text(tr("Players"), f.x + 18 * u, f.top + 10 * u, g.scaled(24), gfx.white);
-    g.fmt(f.x + 30 * u + g.measure(tr("Players"), g.scaled(24)), f.top + 18 * u, g.scaled(16), gfx.dim, "{d} / {d}", .{ v.view.count, room_mod.max_players });
+    const rx = g.w * 0.498;
+    const rw = g.w * 0.462;
+    const label_w = g.text(tr("Players"), rx, 110 * u, g.scaled(24), gfx.white).w;
+    g.fmt(rx + label_w + 14 * u, 117 * u, g.scaled(16), gfx.dim, "{d} / {d}", .{ v.view.count, room_mod.max_players });
     var order: [room_mod.max_players]*const room_mod.Player = undefined;
     const list = sorted(&v.view, &order);
     const top_player = roundWinner(v, list);
-    for (list, 0..) |p, i| drawPlayer(a, p, top_player, f.x + 8 * u, f.top + menu_row * u * @as(f32, @floatFromInt(i + 1)), lw - 16 * u);
-
-    const rx = f.x + lw + 14 * u;
-    const rw = f.w - lw - 14 * u;
-    g.panel(rx, f.top, rw, f.bottom - f.top, "");
-    _ = g.text(tr("Chart"), rx + 18 * u, f.top + 10 * u, g.scaled(24), gfx.white);
-    if (v.chart) |song| {
-        g.textRight(song.shownLevel(), rx + rw - 18 * u, f.top + 10 * u, g.scaled(24), gfx.cyan);
-        g.textRight(tr("LEVEL"), rx + rw - 26 * u - g.measure(song.shownLevel(), g.scaled(24)), f.top + 18 * u, g.scaled(14), gfx.dim);
-    }
-    drawChart(a, rx + 8 * u, f.top + menu_row * u, rw - 16 * u);
-    const sy = f.bottom - 8 * u - (menu_row - 4) * u;
-    if (!v.view.host) {
-        drawRow(g, rx + 8 * u, sy, rw - 16 * u, tr("Waiting for the host"), gfx.dim, "", gfx.dim, null);
-    } else if (!hasChart(&v.view)) {
-        drawRow(g, rx + 8 * u, sy, rw - 16 * u, tr("Start"), gfx.dim, "", gfx.dim, null);
-    } else {
-        drawRow(g, rx + 8 * u, sy, rw - 16 * u, tr("Start"), gfx.white, "Enter", gfx.white, rowFill(g, true, rx + 8 * u, sy, rw - 16 * u));
-        if (g.clickIn(rx + 8 * u, sy, rw - 16 * u, (menu_row - 4) * u)) a.click_key = c.SDL_SCANCODE_RETURN;
-    }
+    for (list, 0..) |p, i| drawPlayer(a, p, top_player, rx, (158 + 47 * @as(f32, @floatFromInt(i))) * u, rw);
+    drawChart(a, v.chart);
+    const active = v.view.host and hasChart(&v.view);
+    const sy = 546 * u;
+    const h = 54 * u;
+    g.round(rx, sy, rw, h, h / 2, if (!active) gfx.plate else if (g.hit(rx, sy, rw, h)) gfx.hover else gfx.accent);
+    g.textCentered(if (v.view.host) tr("Start") else tr("Waiting for the host"), rx + rw / 2, sy + 15 * u, g.scaled(16), if (active) gfx.ink else gfx.dim);
+    if (active and g.clickIn(rx, sy, rw, h)) a.click_key = c.SDL_SCANCODE_RETURN;
     drawHelp(a, tr("Everyone plays with the same seed, in LN mode, with no assist options."), if (v.view.order_failed) tr("The room did not take that") else v.message);
 
     const board = if (a.cfg.versus_panel_left) tr("L Score board: left") else tr("L Score board: right");
@@ -540,13 +505,14 @@ fn drawPlayer(a: *App, p: *const room_mod.Player, top_player: ?*const room_mod.P
     const u = g.h / 720;
     const v = &a.versus.view;
     const seat = seatOf(p, v, top_player);
-    var buf: [16]u8 = undefined;
-    const score = if (v.round == 0 or (p.final_ex == null and p.judged == 0)) "" else std.fmt.bufPrint(&buf, "{d}", .{shownEx(p)}) catch "";
+    var buf: [13]u8 = undefined;
+    const score = if (v.round == 0 or (p.final_ex == null and p.judged == 0)) "" else result.scoreText(&buf, shownEx(p));
     const score_col = if (seat == .winner) gfx.amber else if (p.final_ex == null) gfx.sky else gfx.white;
-    drawRow(g, x, y, w, p.name(), if (p.you) gfx.cyan else gfx.white, score, score_col, if (p.you) gfx.slab else null);
-    var tx = x + w * 0.62;
-    const ty = y + ((menu_row - 4) * u - 22 * u) / 2 + u;
-    if (p.host) tx += g.text(tr("HOST"), tx, ty, g.scaled(14), gfx.sky).w + 12 * u;
+    if (p.you) g.round(x, y, w, 44 * u, 14 * u, gfx.sheet);
+    const ty = y + 11 * u;
+    const right = x + w - 16 * u;
+    g.textRight(score, right, ty, g.scaled(16), score_col);
+    var tx = right - @max(90 * u, g.measure(score, g.scaled(16)) + 12 * u);
     const tag: struct { []const u8, gfx.Color } = switch (seat) {
         .idle => .{ "", gfx.dim },
         .no_chart => .{ tr("NO CHART"), gfx.amber },
@@ -554,23 +520,39 @@ fn drawPlayer(a: *App, p: *const room_mod.Player, top_player: ?*const room_mod.P
         .results => .{ tr("RESULTS"), gfx.dim },
         .winner => .{ tr("WINNER"), gfx.amber },
     };
-    _ = g.text(tag[0], tx, ty, g.scaled(14), tag[1]);
+    g.textRight(tag[0], tx, ty + u, g.scaled(14), tag[1]);
+    tx -= g.measure(tag[0], g.scaled(14)) + 16 * u;
+    if (p.host) {
+        g.textRight(tr("HOST"), tx, ty + u, g.scaled(14), gfx.sky);
+        tx -= g.measure(tr("HOST"), g.scaled(14)) + 16 * u;
+    }
+    g.textClip(p.name(), x + 16 * u, ty, tx - x - 16 * u, g.scaled(16), if (p.you) gfx.sky else gfx.white);
 }
 
-fn drawChart(a: *App, x: f32, y: f32, w: f32) void {
+fn drawChart(a: *App, chart: ?db_mod.Song) void {
     const g = &a.g;
     const v = &a.versus;
     const u = g.h / 720;
-    const step = menu_row * u;
-    if (!hasChart(&v.view)) {
-        const hint = if (v.view.host) tr("Tab opens song select to pick one.") else "";
-        return drawRow(g, x, y, w, tr("No chart yet"), gfx.dim, hint, gfx.dim, null);
-    }
-    const song = v.chart orelse {
-        g.textClip(v.view.title(), x + 10 * u, y, w - 20 * u, g.scaled(24), gfx.white);
-        return drawRow(g, x, y + step, w, tr("You do not have this chart"), gfx.amber, "", gfx.dim, null);
+    const x = g.w * 0.04;
+    const w = g.w * 0.413;
+    const song = chart orelse {
+        g.round(x, 122 * u, w, 460 * u, 30 * u, gfx.plate);
+        const missing = hasChart(&v.view);
+        const title = if (missing) v.view.title() else tr("No chart yet");
+        const hint = if (missing) tr("You do not have this chart") else if (v.view.host) tr("Tab opens song select to pick one.") else "";
+        g.textClip(title, x + 24 * u, 306 * u, w - 48 * u, g.scaled(24), gfx.white);
+        g.textClip(hint, x + 24 * u, 352 * u, w - 48 * u, g.scaled(16), if (missing) gfx.amber else gfx.dim);
+        return;
     };
-    _ = select.drawSongData(g, song, x + 10 * u, y, w - 20 * u);
+    select.updateJacket(a, song);
+    g.textClip(song.genre, x, 120 * u, w * 0.55, g.scaled(16), gfx.dim);
+    const diff = select.difficultyName(song.difficulty);
+    const level = song.shownLevel();
+    const lw = @min(g.measure(level, g.scaled(16)), 0.18 * w);
+    g.textClip(level, x + w - lw, 120 * u, lw, g.scaled(16), gfx.sky);
+    g.textRight(if (diff.len > 0) diff else tr("LEVEL"), x + w - lw - 8 * u, 120 * u, g.scaled(16), gfx.sky);
+    select.drawCover(a, .{ .label = song.title, .song = song }, x, 158 * u, w, 374 * u, false);
+    select.drawMetadata(g, song, x, 562 * u, w);
 }
 
 pub fn drawCountdown(a: *App) void {

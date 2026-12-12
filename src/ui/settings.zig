@@ -312,6 +312,11 @@ pub const State = struct {
     capture_group: Item = .bind_7k,
     capture_buf: [128]u8 = undefined,
     inside: bool = false,
+    focus_y: f32 = 0,
+    focus_at: u64 = 0,
+    shown_section: ?Section = null,
+    section_at: u64 = 0,
+    section_direction: f32 = 0,
     table_row: usize = 0,
     table_first: usize = 0,
     /// A native dialog is open. Its callback may run on another thread and only fills these.
@@ -605,8 +610,9 @@ fn drawSlider(s: *State, it: Item, g: *gfx.Gfx, right: f32, y: f32, h: f32, v: f
     const x = right - w - 72 * u;
     const th = 6 * u;
     const ty = y + (h - th) / 2;
-    g.round(x, ty, w, th, 3 * u, if (on) gfx.white.alpha(70) else gfx.rule);
-    g.round(x, ty, @max(w * v, th), th, 3 * u, if (on) gfx.white else gfx.accent);
+    g.round(x, ty, w, th, 3 * u, gfx.steel);
+    g.round(x, ty, @max(w * v, th), th, 3 * u, gfx.accent);
+    if (on) g.disc(x + w * v, y + h / 2, 12 * u, gfx.accent.alpha(90));
     g.disc(x + w * v, y + h / 2, 8 * u, gfx.white);
     var buf: [8]u8 = undefined;
     g.textRight(std.fmt.bufPrint(&buf, "{d:.0}%", .{v * 100}) catch "", right, y + (h - 22 * u) / 2, g.scaled(16), gfx.white);
@@ -625,10 +631,10 @@ fn drawToggle(g: *gfx.Gfx, right: f32, y: f32, h: f32, v: bool, on: bool) void {
     const w = 48 * u;
     const th = 26 * u;
     const ty = y + (h - th) / 2;
-    const fill = if (v) (if (on) gfx.white else gfx.accent) else (if (on) gfx.white.alpha(70) else gfx.rule);
-    g.round(right - w, ty, w, th, th / 2, fill);
-    const knob = if (v and on) gfx.accent else gfx.white;
-    g.disc(if (v) right - th / 2 else right - w + th / 2, ty + th / 2, 9 * u, knob);
+    g.round(right - w, ty, w, th, th / 2, if (v) gfx.accent else gfx.bg);
+    if (!v) g.outline(right - w, ty, w, th, th / 2, 1.5 * u, if (on) gfx.sky else gfx.steel);
+    const knob = if (v) gfx.ink else if (on) gfx.white else gfx.dim;
+    g.disc(if (v) right - th / 2 else right - w + th / 2, ty + th / 2, if (v) 9 * u else 7 * u, knob);
 }
 
 fn drawChoices(g: *gfx.Gfx, right: f32, y: f32, h: f32, names: []const []const u8, picked: usize, on: bool) ?usize {
@@ -638,12 +644,13 @@ fn drawChoices(g: *gfx.Gfx, right: f32, y: f32, h: f32, names: []const []const u
     const ch = 30 * u;
     const x0 = right - cell * @as(f32, @floatFromInt(names.len));
     const cy = y + (h - ch) / 2;
-    g.round(x0, cy, right - x0, ch, 8 * u, if (on) gfx.white.alpha(50) else gfx.well);
+    g.round(x0, cy, right - x0, ch, ch / 2, gfx.bg);
     for (names, 0..) |n, i| {
         const x = x0 + cell * @as(f32, @floatFromInt(i));
         if (g.clickIn(x, cy, cell, ch)) chosen = i;
-        if (i == picked) g.round(x, cy, cell, ch, 8 * u, if (on) gfx.white else gfx.accent);
-        g.textCentered(n, x + cell / 2, cy + 5 * u, g.scaled(14), if (i != picked) gfx.dim else if (on) gfx.accent else gfx.white);
+        const hover = g.hit(x, cy, cell, ch);
+        if (i == picked or hover) g.round(x, cy, cell, ch, ch / 2, if (i == picked) gfx.accent else gfx.slab);
+        g.textCentered(n, x + cell / 2, cy + 5 * u, g.scaled(14), if (i == picked) gfx.ink else if (on or hover) gfx.white else gfx.dim);
     }
     return chosen;
 }
@@ -653,7 +660,7 @@ fn drawDropValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, value: [
     const u = g.h / 720;
     const ty = y + (h - 22 * u) / 2;
     const w = @min(g.measure(value, g.scaled(16)), right - x - 330 * u);
-    g.textRight("v", right, ty, g.scaled(16), if (on) gfx.white else gfx.dim);
+    g.chevron(right - 6 * u, y + h / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
     g.textClip(value, right - 30 * u - w, ty, w, g.scaled(16), gfx.white);
     if (a.set.drop.open and a.set.drop_for == it) a.set.drop.anchor(y, h, right);
     if (g.clickIn(right - 38 * u - w, y, w + 46 * u, h)) openDrop(a, it);
@@ -774,18 +781,30 @@ fn chooseDrop(a: *App, i: usize) void {
     a.saveConfig();
 }
 
+pub fn drawArrows(g: *gfx.Gfx, left: f32, right: f32, y: f32, h: f32, on: bool) i32 {
+    const u = g.h / 720;
+    const cy = y + h / 2;
+    var step: i32 = 0;
+    for ([_]f32{ left, right }, [_]i32{ -1, 1 }) |edge, dir| {
+        const x = edge - 28 * u;
+        const cx = edge - 10 * u;
+        const dx = @as(f32, @floatFromInt(dir)) * 2.5 * u;
+        const hover = g.hit(x, y, 36 * u, h);
+        if (hover) g.disc(cx, cy, 14 * u, gfx.slab);
+        const col = if (hover) gfx.white else if (on) gfx.accent else gfx.dim;
+        g.stroke(cx - dx, cy - 5 * u, cx + dx, cy, 2 * u, col);
+        g.stroke(cx - dx, cy + 5 * u, cx + dx, cy, 2 * u, col);
+        if (g.clickIn(x, y, 36 * u, h)) step = dir;
+    }
+    return step;
+}
+
 fn drawStepper(g: *gfx.Gfx, right: f32, y: f32, h: f32, value: []const u8, on: bool) i32 {
     const u = g.h / 720;
     const ty = y + (h - 22 * u) / 2;
-    const col = if (on) gfx.white else gfx.dim;
-    g.textRight(">", right, ty, g.scaled(16), col);
     // Wide enough for the longest beatoraja option name, SELECT TO UNDER.
-    g.textCentered(value, right - 105 * u, ty, g.scaled(16), gfx.white);
-    g.textRight("<", right - 200 * u, ty, g.scaled(16), col);
-    const box = 36 * u;
-    if (g.clickIn(right - 200 * u - box + 8 * u, y, box, h)) return -1;
-    if (g.clickIn(right - box + 8 * u, y, box, h)) return 1;
-    return 0;
+    g.textCentered(value, right - 110 * u, ty, g.scaled(16), gfx.white);
+    return drawArrows(g, right - 200 * u, right, y, h, on);
 }
 
 fn drawKeys(a: *App, it: Item, right: f32, y: f32, h: f32, on: bool) void {
@@ -805,8 +824,9 @@ fn drawKeys(a: *App, it: Item, right: f32, y: f32, h: f32, on: bool) void {
         const bw = @max(g.measure(name, size) + 14 * u, 30 * u);
         x -= bw;
         const hot = capturing and a.set.capture_slot.? == i;
-        g.round(x, by, bw, bh, 5 * u, if (hot) gfx.white else if (on) gfx.white.alpha(50) else gfx.well);
-        g.textCentered(name, x + bw / 2, by + 6 * u, size, if (hot) gfx.accent else gfx.white);
+        g.round(x, by, bw, bh, 6 * u, if (hot) gfx.accent else gfx.bg);
+        if (!hot) g.outline(x, by, bw, bh, 6 * u, u, if (on) gfx.sky else gfx.steel);
+        g.textCentered(name, x + bw / 2, by + 5 * u, size, if (hot) gfx.ink else gfx.white);
         x -= 4 * u;
     }
 }
@@ -820,7 +840,9 @@ fn drawValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, on: bool) vo
     if (a.set.editing == it) {
         const fx = x + 260 * u;
         const fh = 30 * u;
-        g.round(fx, y + (h - fh) / 2, right - fx, fh, 6 * u, gfx.well);
+        g.round(fx, y + (h - fh) / 2, right - fx, fh, 10 * u, gfx.bg);
+        g.clip(fx, y, right - fx, h);
+        defer g.unclip();
         switch (it) {
             .ir_rename => g.fmtTr(fx + 10 * u, text_y, g.scaled(16), gfx.white, "New name: {s}_", .{a.text.items}),
             .ir_signup, .ir_signin => if (a.set.account_name == null) {
@@ -922,7 +944,7 @@ fn drawValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, on: bool) vo
         .remove_root => drawDropValue(a, it, x, right, y, h, "", on),
         .green => {
             step(a, it, drawStepper(g, right, y, h, std.fmt.bufPrint(&buf, "{d}", .{greenShown(cfg.green_ms)}) catch "", on));
-            g.textCentered(std.fmt.bufPrint(&buf, "{d} ms", .{cfg.green_ms}) catch "", right - 80 * u, y + h - 17 * u, g.scaled(12), if (on) gfx.white else gfx.dim);
+            g.textCentered(std.fmt.bufPrint(&buf, "{d} ms", .{cfg.green_ms}) catch "", right - 110 * u, y + h - 17 * u, g.scaled(12), if (on) gfx.sky else gfx.dim);
         },
         .bgm_set, .sound_set => {
             const path = if (it == .bgm_set) cfg.bgm_path else cfg.sound_path;
@@ -959,11 +981,31 @@ fn drawValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, on: bool) vo
     }
 }
 
+fn focusInset(s: *State, y: f32) f32 {
+    const now = c.SDL_GetTicks();
+    if (s.focus_y != y) {
+        s.focus_y = y;
+        s.focus_at = now;
+    }
+    return 6 - 9 * gfx.fast(now -| s.focus_at);
+}
+
+pub fn drawRow(a: *App, x: f32, y: f32, w: f32, h: f32, on: bool) bool {
+    const g = &a.g;
+    const u = g.h / 720;
+    const hover = g.hit(x, y, w, h);
+    const inset = if (on) focusInset(&a.set, y) * u else 0;
+    const fill = if (on) gfx.mix(gfx.plate, gfx.accent, 0.2) else if (hover) gfx.slab else gfx.plate;
+    g.round(x + inset, y, w - 2 * inset, h, 12 * u, fill);
+    if (on) g.outline(x + inset, y, w - 2 * inset, h, 12 * u, 2 * u, gfx.accent);
+    return hover;
+}
+
 fn drawNav(a: *App, current: Section, nav_w: f32) void {
     const g = &a.g;
     const s = &a.set;
     const u = g.h / 720;
-    _ = g.text(tr("Settings"), 22 * u, 18 * u, g.scaled(32), gfx.white);
+    _ = g.text(tr("Settings"), 30 * u, 18 * u, g.scaled(32), gfx.white);
     var sy = 76 * u;
     for (std.enums.values(Section)) |sec| {
         const here = sec == current;
@@ -976,10 +1018,13 @@ fn drawNav(a: *App, current: Section, nav_w: f32) void {
             s.inside = true;
             s.dragging = null;
         }
-        if (here and !s.inside) {
-            g.round(14 * u, sy, nav_w, 38 * u, 8 * u, gfx.accent);
-        } else if (here or hover) g.round(14 * u, sy, nav_w, 38 * u, 8 * u, gfx.plate);
-        _ = g.text(sec.title(), 30 * u, sy + 8 * u, g.scaled(16), if (here or hover) gfx.white else gfx.dim);
+        const focused = here and !s.inside;
+        if (here or hover) {
+            const inset = if (focused) focusInset(s, sy) * u else 0;
+            g.round(14 * u + inset, sy, nav_w - 2 * inset, 38 * u, 19 * u, if (focused) gfx.accent else gfx.plate);
+        }
+        const col = if (focused) gfx.ink else if (here) gfx.accent else if (hover) gfx.white else gfx.dim;
+        _ = g.text(sec.title(), 30 * u, sy + 7 * u, g.scaled(17), col);
         sy += 42 * u;
     }
 }
@@ -988,8 +1033,6 @@ fn drawRows(a: *App, current: Section, px: f32, pw: f32, help_y: f32) void {
     const g = &a.g;
     const s = &a.set;
     const u = g.h / 720;
-    g.panel(px, 18 * u, pw, help_y - 26 * u, "");
-    _ = g.text(current.title(), px + 18 * u, 28 * u, g.scaled(24), if (s.inside) gfx.white else gfx.dim);
     var y = 72 * u;
     var rows: f32 = 0;
     for (items) |it| {
@@ -1006,10 +1049,7 @@ fn drawRows(a: *App, current: Section, px: f32, pw: f32, help_y: f32) void {
         const rx = px + 8 * u;
         const rw = pw - 16 * u;
         const rh = row_h - 4 * u;
-        const hover = g.hit(rx, y, rw, rh);
-        if (on) {
-            g.round(rx, y, rw, rh, 8 * u, gfx.accent);
-        } else if (hover) g.round(rx, y, rw, rh, 8 * u, gfx.rule);
+        const hover = drawRow(a, rx, y, rw, rh, on);
         _ = g.text(it.name(), rx + 12 * u, y + (rh - 22 * u) / 2, g.scaled(16), if (s.inside or hover) gfx.white else gfx.dim);
         if (s.capture_slot == null and s.editing == null) {
             // Controls take their own clicks first; anywhere else on the row selects it.
@@ -1028,11 +1068,12 @@ fn drawRows(a: *App, current: Section, px: f32, pw: f32, help_y: f32) void {
     }
 }
 
-fn drawHelp(a: *App, px: f32, pw: f32, help_y: f32, help_h: f32) void {
+fn drawHelp(a: *App, help_y: f32) void {
     const g = &a.g;
     const s = &a.set;
     const u = g.h / 720;
-    g.panel(px, help_y, pw, help_h, "");
+    g.rect(0, help_y, g.w, g.h - help_y, gfx.plate);
+    g.rect(0, help_y, g.w, u, gfx.rule);
     const help = if (s.picker_for != null)
         tr("Waiting for the file dialog...")
     else if (s.capture_slot) |slot|
@@ -1045,11 +1086,14 @@ fn drawHelp(a: *App, px: f32, pw: f32, help_y: f32, help_h: f32) void {
         items[s.cursor].help()
     else
         tr("Enter or click to open this tab.");
-    g.textClip(help, px + 18 * u, help_y + 8 * u, pw - 36 * u, g.scaled(14), gfx.sky);
     s.message_fade.tick(&s.message, c.SDL_GetTicks());
-    if (s.message.len > 0) g.textClip(s.message, px + 18 * u, help_y + 30 * u, pw - 36 * u, g.scaled(14), gfx.white);
+    const x = 30 * u;
+    const w = g.w - 2 * x;
+    const gap = if (s.message.len > 0) 11 * u else 22 * u;
+    g.textClip(help, x, help_y + gap, w, g.scaled(15), gfx.white);
+    if (s.message.len > 0) g.textClip(s.message, x, help_y + 34 * u, w, g.scaled(15), gfx.sky);
     const hint = if (s.inside) tr("Up/Down select    Left/Right change    Enter edit    Esc or right click back") else tr("Up/Down choose a tab    Enter open    Esc or right click leave");
-    _ = g.text(hint, px, g.h - 26 * u, g.scaled(12), gfx.dim);
+    g.textClip(hint, x, g.h - gap - 19 * u, w, g.scaled(14), gfx.dim);
 }
 
 pub fn draw(a: *App) void {
@@ -1066,12 +1110,25 @@ pub fn draw(a: *App) void {
     drawNav(a, current, nav_w);
     const px = 14 * u + nav_w + 14 * u;
     const pw = g.w - px - 14 * u;
-    const help_h = 56 * u;
-    const help_y = g.h - 34 * u - help_h;
+    const help_y = g.h - 90 * u;
+    g.rect(px - 4 * u, 18 * u, u, help_y - 36 * u, gfx.rule);
+    const now = c.SDL_GetTicks();
+    if (s.shown_section) |previous| {
+        if (previous != current) {
+            s.section_direction = if (@backingInt(current) > @backingInt(previous)) 1 else -1;
+            s.section_at = now;
+        }
+    }
+    s.shown_section = current;
+    const age = now - s.section_at;
+    const slide = g.slide(0, s.section_direction * 24 * u * (1 - gfx.space(age)));
+    if (!skinconf.isOpen(a)) _ = g.text(current.title(), px + 20 * u, 22 * u, g.scaled(26), gfx.white);
     if (current == .skin) {
         if (skinconf.isOpen(a)) skinconf.drawInline(a, px, pw, help_y) else skinslots.drawInline(a, px, pw, help_y);
     } else drawRows(a, current, px, pw, help_y);
-    drawHelp(a, px, pw, help_y, help_h);
+    slide.end(g);
+    if (s.section_direction != 0) g.fadeIn(px, 0, g.w - px, help_y, age, 155);
+    drawHelp(a, help_y);
     if (s.drop.open) {
         if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
     }
@@ -1407,14 +1464,11 @@ fn drawTableList(a: *App, item_index: usize, x: f32, w: f32, top: f32, bottom: f
     for (s.table_first..@min(s.table_first + visible, count)) |i| {
         const row = tableRow(a, i) orelse break;
         const on = s.inside and items[s.cursor] == .table_list and i == s.table_row;
-        const hover = g.hit(x, y, w, rh - 4 * u);
-        if (on) {
-            g.round(x, y, w, rh - 4 * u, 8 * u, gfx.accent);
-        } else if (hover) g.round(x, y, w, rh - 4 * u, 8 * u, gfx.rule);
+        const hover = drawRow(a, x, y, w, rh - 4 * u, on);
         const added = tableAdded(a, row.url);
         const name_y = y + (rh - 4 * u - 22 * u) / 2;
         g.textClip(row.name, x + 12 * u, name_y, w - 140 * u, g.scaled(16), if (added or on or hover) gfx.white else gfx.dim);
-        g.textRight(if (added) (if (on) tr("Remove") else tr("Added")) else tr("Add"), x + w - 14 * u, name_y + 2 * u, g.scaled(14), if (on) gfx.white else if (added) gfx.cyan else gfx.dim);
+        g.textRight(if (added) (if (on) tr("Remove") else tr("Added")) else tr("Add"), x + w - 14 * u, name_y + 2 * u, g.scaled(14), if (added and on) gfx.amber else if (on or added) gfx.sky else gfx.dim);
         if (hover and s.capture_slot == null and s.editing == null and g.clickIn(x, y, w, rh - 4 * u)) {
             s.cursor = item_index;
             s.table_row = i;
@@ -1690,6 +1744,18 @@ test "a click selects first, and stepped rows never open a dialog" {
     try std.testing.expect(clickActs(true, .add_root));
     try std.testing.expect(!clickActs(true, .skin));
     try std.testing.expect(!clickActs(true, .sound_set));
+}
+
+test "scaled stepper arrows consume only their own clicks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var g: gfx.Gfx = .{ .gpa = arena.allocator(), .win = undefined, .max_texture = 0, .h = 1080, .my = 120 };
+    for ([_]f32{ 665, 840, 1005 }, [_]i32{ -1, 0, 1 }) |x, expected| {
+        g.mx = x;
+        g.clicked = true;
+        try std.testing.expectEqual(expected, drawArrows(&g, 700, 1000, 100, 50, true));
+        try std.testing.expectEqual(expected == 0, g.clicked);
+    }
 }
 
 test "table addresses must be web addresses" {

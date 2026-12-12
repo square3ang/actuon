@@ -122,6 +122,7 @@ pub fn finish(a: *App) void {
     defer r.arena.deinit();
     const passed = r.stage == std.math.maxInt(usize);
     const res = &a.res;
+    res.course = .{ .played = @min(r.stage, r.paths.len), .total = r.paths.len };
     res.clear = if (passed) .normal else .failed;
     res.snap.score = r.total;
     res.notes = r.notes;

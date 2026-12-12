@@ -107,11 +107,10 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     const s = &a.skinconf;
     const u = g.h / 720;
     if (!isOpen(a)) return;
-    g.panel(px, 18 * u, pw, help_y - 26 * u, "");
-
     const back_label = tr("< Back");
     const back_w = g.measure(back_label, g.scaled(13)) + 16 * u;
     const back_x = px + 14 * u;
+    g.round(back_x, 26 * u, back_w, 28 * u, 14 * u, gfx.slab);
     if (g.ghost(back_x, 26 * u, back_w, 28 * u, back_label, g.scaled(13), gfx.sky, gfx.white)) {
         a.sfx(.back);
         close(a);
@@ -121,10 +120,10 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
     var title_buf: [128]u8 = undefined;
     const title = std.fmt.bufPrint(&title_buf, "{s} > {s}", .{ tr("Skin"), skinslots.slotName(s.slot) }) catch tr("Skin");
     const skin_name = if (s.root.len == 0) tr("Built-in") else std.fs.path.basename(s.root);
-    const name_w = g.measure(skin_name, g.scaled(14));
+    const name_w = @min(g.measure(skin_name, g.scaled(14)), pw * 0.45);
     const title_x = back_x + back_w + 12 * u;
     g.textClip(title, title_x, 28 * u, @max(pw - (title_x - px) - name_w - 32 * u, 40 * u), g.scaled(22), gfx.white);
-    g.textRight(skin_name, px + pw - 16 * u, 33 * u, g.scaled(14), gfx.dim);
+    g.textClip(skin_name, px + pw - 16 * u - name_w, 31 * u, name_w, g.scaled(14), gfx.dim);
 
     const top = 72 * u;
     const bottom = help_y - 12 * u;
@@ -139,9 +138,7 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         const y = top + @as(f32, @floatFromInt(i - s.first)) * row_h;
         const rh = row_h - 4 * u;
         const on = i == s.cursor;
-        if (on) {
-            g.round(rx, y, rw, rh, 8 * u, gfx.accent);
-        } else if (g.hit(rx, y, rw, rh)) g.round(rx, y, rw, rh, 8 * u, gfx.rule);
+        _ = settings.drawRow(a, rx, y, rw, rh, on);
         const ty = y + (rh - 22 * u) / 2;
         var buf: [32]u8 = undefined;
         var label_buf: [512]u8 = undefined;
@@ -155,18 +152,11 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
             break :blk std.fmt.bufPrint(&buf, "{d}", .{v.axis(o.field).*}) catch "";
         } else picked(s, o);
         const w = @min(g.measure(value, g.scaled(16)), @max(value_w - 60 * u, 40 * u));
-        const col = if (on) gfx.white else gfx.dim;
-        g.textRight(">", right, ty, g.scaled(16), col);
         g.textClip(value, right - 30 * u - w, ty, w, g.scaled(16), gfx.white);
-        const left_x = right - 44 * u - w;
-        g.textRight("<", left_x, ty, g.scaled(16), col);
-        const box = 36 * u;
-        if (g.clickIn(left_x - box + 8 * u, y, box, rh)) {
+        const dir = settings.drawArrows(g, right - 44 * u - w, right, y, rh, on);
+        if (dir != 0) {
             s.cursor = i;
-            change(a, i, -1);
-        } else if (g.clickIn(right - box + 8 * u, y, box, rh)) {
-            s.cursor = i;
-            change(a, i, 1);
+            change(a, i, dir);
         } else if (g.clickIn(rx, y, rw, rh)) {
             a.sfx(.move);
             s.cursor = i;

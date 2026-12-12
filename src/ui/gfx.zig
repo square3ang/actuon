@@ -13,27 +13,72 @@ pub const Color = struct {
     }
 };
 
-pub const white: Color = .{ .r = 236, .g = 240, .b = 248 };
-pub const dim: Color = .{ .r = 168, .g = 180, .b = 206 };
-pub const bg: Color = .{ .r = 10, .g = 15, .b = 28 };
-pub const well: Color = .{ .r = 5, .g = 8, .b = 16 };
-pub const rule: Color = .{ .r = 52, .g = 68, .b = 104 };
-pub const accent: Color = .{ .r = 38, .g = 92, .b = 240 };
-pub const slab: Color = .{ .r = 22, .g = 40, .b = 88 };
-pub const cyan: Color = .{ .r = 176, .g = 212, .b = 255 };
-pub const steel: Color = .{ .r = 92, .g = 106, .b = 134 };
-pub const plate: Color = .{ .r = 26, .g = 36, .b = 64 };
-pub const sky: Color = .{ .r = 130, .g = 190, .b = 255 };
-pub const danger: Color = .{ .r = 214, .g = 62, .b = 54 };
-pub const amber: Color = .{ .r = 240, .g = 170, .b = 70 };
+pub fn rgb(value: u24) Color {
+    return .{ .r = @truncate(value >> 16), .g = @truncate(value >> 8), .b = @truncate(value) };
+}
+
+pub const white = rgb(0xecf0f8);
+pub const dim = rgb(0xa7b4cf);
+pub const bg = rgb(0x0a0e18);
+pub const well = rgb(0x050810);
+pub const rule = rgb(0x263044);
+pub const plate = rgb(0x141b2b);
+pub const sheet = rgb(0x1a2438);
+pub const slab = rgb(0x242f46);
+pub const accent = rgb(0x489cff);
+pub const ink = rgb(0x04152e);
+pub const hover = rgb(0x78b6ff);
+pub const sky = rgb(0x88bfff);
+pub const cyan = rgb(0xb0d4ff);
+pub const steel = rgb(0x697a9b);
+pub const danger = rgb(0xff7179);
+pub const amber = rgb(0xffc968);
+
+// Unit step from rest, evaluated at elapsed time so a dropped frame cannot change the trajectory.
+fn spring(ms: u64, comptime damping: f32, comptime stiffness: f32) f32 {
+    const t = @as(f32, @floatFromInt(ms)) * (@sqrt(stiffness) / 1000);
+    const envelope = @exp(-damping * t);
+    if (damping == 1) return 1 - envelope * (1 + t);
+    const freq = @sqrt(1 - damping * damping);
+    return 1 - envelope * (@cos(freq * t) + damping / freq * @sin(freq * t));
+}
+
+pub fn fast(ms: u64) f32 {
+    return if (ms >= 320) 1 else spring(ms, 0.6, 800);
+}
+
+pub fn space(ms: u64) f32 {
+    return if (ms >= 460) 1 else spring(ms, 0.8, 380);
+}
+
+pub fn slowSpace(ms: u64) f32 {
+    return if (ms >= 640) 1 else spring(ms, 0.8, 200);
+}
+
+pub fn fade(ms: u64) f32 {
+    return if (ms >= 190) 1 else spring(ms, 1, 1600);
+}
+
+test "only spatial springs overshoot, then settle" {
+    try std.testing.expectEqual(@as(f32, 0), fast(0));
+    try std.testing.expectEqual(@as(f32, 0), space(0));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.094), fast(144), 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.015), space(276), 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.015), slowSpace(370), 0.001);
+    try std.testing.expectEqual(@as(f32, 1), fast(320));
+    try std.testing.expectEqual(@as(f32, 1), space(460));
+    try std.testing.expectEqual(@as(f32, 1), slowSpace(640));
+    try std.testing.expectEqual(@as(f32, 0), fade(0));
+    for (0..190) |ms| try std.testing.expect(fade(ms) < fade(ms + 1));
+    try std.testing.expectEqual(@as(f32, 1), fade(190));
+}
 
 // SUITE covers Latin and Hangul; Noto Sans CJK is built in for kana and hanzi.
 const font_medium = @embedFile("font_medium");
-const backdrop_jpg = @embedFile("backdrop");
 const font_heavy = @embedFile("font_heavy");
 const font_cjk_medium = @embedFile("font_cjk_medium");
 const font_cjk_heavy = @embedFile("font_cjk_heavy");
-const heavy_from_size = 24;
+const heavy_from_size = 20;
 
 fn openMemFont(data: []const u8, size: u16) ?*c.TTF_Font {
     const io = c.SDL_IOFromConstMem(data.ptr, data.len);
@@ -267,25 +312,20 @@ pub const Gfx = struct {
     text_cache: std.AutoHashMapUnmanaged(TextKey, TextEntry) = .empty,
     shot: ?*Shot = null,
     frame: u64 = 0,
-    backdrop_tex: ?*Texture = null,
-    backdrop_started: bool = false,
-    backdrop_thread: ?*c.SDL_Thread = null,
-    backdrop_done: std.atomic.Value(bool) = .init(false),
-    backdrop_px: ?[*]u8 = null,
-    backdrop_w: c_int = 0,
-    backdrop_h: c_int = 0,
     w: f32 = 1280,
     h: f32 = 720,
 
     /// In render pixels.
     mx: f32 = -1,
     my: f32 = -1,
+    offset_x: f32 = 0,
+    offset_y: f32 = 0,
     down: bool = false,
     clicked: bool = false,
     right_clicked: bool = false,
     wheel: f32 = 0,
 
-    const font_sizes = [_]u16{ 12, 14, 16, 20, 24, 32, 48, 72, 96, 144 };
+    const font_sizes = [_]u16{ 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 28, 32, 36, 40, 48, 56, 64, 72, 96, 144 };
 
     pub fn init(gpa: std.mem.Allocator, win: *c.SDL_Window) !Gfx {
         if (!c.TTF_Init()) return error.Ttf;
@@ -439,8 +479,6 @@ pub const Gfx = struct {
         for (g.fonts) |f| if (f != null) c.TTF_CloseFont(f);
         for (g.cjk_fonts) |f| if (f != null) c.TTF_CloseFont(f);
         c.TTF_Quit();
-        g.collectBackdrop(false);
-        if (g.backdrop_tex) |t| g.destroyTexture(t);
         g.destroyTexture(g.white);
         g.reapTextures();
         g.dead.deinit(g.gpa);
@@ -506,18 +544,6 @@ pub const Gfx = struct {
         var state = g.state;
         state.add = o.add;
         state.nearest = o.nearest;
-        g.batch.push(g.gpa, t, state, &v, &.{ 0, 1, 2, 0, 2, 3 });
-    }
-
-    pub fn spriteHFade(g: *Gfx, t: *Texture, src: c.SDL_FRect, dst: c.SDL_FRect, left_a: u8, right_a: u8) void {
-        var v = spriteVerts(t.w, t.h, src, dst, .{});
-        v[0].col[3] = left_a;
-        v[3].col[3] = left_a;
-        v[1].col[3] = right_a;
-        v[2].col[3] = right_a;
-        var state = g.state;
-        state.add = false;
-        state.nearest = false;
         g.batch.push(g.gpa, t, state, &v, &.{ 0, 1, 2, 0, 2, 3 });
     }
 
@@ -823,37 +849,6 @@ pub const Gfx = struct {
         g.push(&v, &idx);
     }
 
-    pub fn backdrop(g: *Gfx) void {
-        if (!g.backdrop_started) {
-            g.backdrop_started = true;
-            g.backdrop_thread = c.SDL_CreateThread(decodeBackdrop, "backdrop", g);
-            if (g.backdrop_thread == null) _ = decodeBackdrop(g);
-        }
-        if (g.backdrop_done.load(.acquire)) g.collectBackdrop(true);
-        const tex = g.backdrop_tex orelse return g.vgrad(0, 0, g.w, g.h, .{ .r = 22, .g = 36, .b = 78 }, well);
-        const k = @min(tex.w / g.w, tex.h / g.h);
-        g.sprite(tex, .{ .x = (tex.w - g.w * k) / 2, .y = (tex.h - g.h * k) / 2, .w = g.w * k, .h = g.h * k }, .{ .x = 0, .y = 0, .w = g.w, .h = g.h }, .{});
-        g.rect(0, 0, g.w, g.h, .{ .r = 0, .g = 0, .b = 0, .a = 215 });
-    }
-
-    fn decodeBackdrop(ud: ?*anyopaque) callconv(.c) c_int {
-        const g: *Gfx = @ptrCast(@alignCast(ud));
-        defer g.backdrop_done.store(true, .release);
-        var n: c_int = 0;
-        g.backdrop_px = c.stbi_load_from_memory(backdrop_jpg.ptr, @intCast(backdrop_jpg.len), &g.backdrop_w, &g.backdrop_h, &n, 4);
-        return 0;
-    }
-
-    fn collectBackdrop(g: *Gfx, upload: bool) void {
-        c.SDL_WaitThread(g.backdrop_thread, null);
-        g.backdrop_thread = null;
-        g.backdrop_done.store(false, .release);
-        const px = g.backdrop_px orelse return;
-        g.backdrop_px = null;
-        defer c.stbi_image_free(px);
-        if (upload) g.backdrop_tex = g.textureFromPixels(px, g.backdrop_w, g.backdrop_h, @intCast(g.backdrop_w * 4));
-    }
-
     pub fn vgrad(g: *Gfx, x: f32, y: f32, w: f32, h: f32, top: Color, bottom: Color) void {
         g.quad(.{ vert(x, y, top), vert(x + w, y, top), vert(x + w, y + h, bottom), vert(x, y + h, bottom) });
     }
@@ -864,32 +859,142 @@ pub const Gfx = struct {
 
     /// `from`, `to` in radians.
     pub fn ring(g: *Gfx, cx: f32, cy: f32, r: f32, thick: f32, from: f32, to: f32, col: Color) void {
+        if (r <= 0 or thick <= 0 or from == to) return;
+        if (@abs(to - from) >= std.math.tau) return g.outline(cx - r, cy - r, 2 * r, 2 * r, r, thick, col);
         const segs = 48;
-        var v: [2 * (segs + 1)]Vertex = undefined;
-        var idx: [6 * segs]u32 = undefined;
+        const aa = @min(0.5, thick / 2);
+        const radii = [_]f32{ r + aa, r - aa, @max(0, r - thick + aa), @max(0, r - thick - aa) };
+        var v: [4 * (segs + 1)]Vertex = undefined;
         for (0..segs + 1) |i| {
             const a = from + (to - from) * @as(f32, @floatFromInt(i)) / segs;
-            v[i * 2] = vert(cx + @cos(a) * r, cy + @sin(a) * r, col);
-            v[i * 2 + 1] = vert(cx + @cos(a) * (r - thick), cy + @sin(a) * (r - thick), col);
+            const dx = @cos(a);
+            const dy = @sin(a);
+            for (radii, 0..) |radius, j| {
+                v[i * 4 + j] = vert(cx + dx * radius, cy + dy * radius, if (j == 0 or j == 3) col.alpha(0) else col);
+            }
+            if (i == 0 or i == segs) g.disc(cx + dx * (r - thick / 2), cy + dy * (r - thick / 2), thick / 2, col);
         }
-        for (0..segs) |i| {
-            const b: u32 = @intCast(i * 2);
-            idx[i * 6 ..][0..6].* = .{ b, b + 1, b + 3, b, b + 3, b + 2 };
+        g.arcStrip(&v);
+    }
+
+    fn arcStrip(g: *Gfx, v: anytype) void {
+        const segs = v.len / 4 - 1;
+        const idx = comptime blk: {
+            var strip: [18 * segs]u32 = undefined;
+            for (0..segs) |i| for (0..3) |j| {
+                const b = i * 4 + j;
+                strip[18 * i + 6 * j ..][0..6].* = .{ b, b + 1, b + 5, b, b + 5, b + 4 };
+            };
+            break :blk strip;
+        };
+        g.push(v, &idx);
+    }
+
+    pub fn heart(g: *Gfx, cx: f32, cy: f32, r: f32, col: Color) void {
+        // One continuous stroke per half avoids overlapping round caps along the lobes.
+        const Point = @Vector(2, f32);
+        const curves = [2][4]Point{
+            .{ .{ 0, -0.42 }, .{ 0.32, -1.01 }, .{ 0.92, -0.81 }, .{ 0.92, -0.30 } },
+            .{ .{ 0.92, -0.30 }, .{ 0.92, 0.13 }, .{ 0.46, 0.48 }, .{ 0, 0.86 } },
+        };
+        const path = comptime blk: {
+            @setEvalBranchQuota(5000);
+            var points: [49]struct { p: Point, n: Point } = undefined;
+            for (&points, 0..) |*pt, i| {
+                const k: usize = @min(i / 24, 1);
+                const a, const b, const c1, const d = curves[k];
+                const t: f32 = @as(f32, @floatFromInt(i - 24 * k)) / 24;
+                const s = 1 - t;
+                const p = a * @as(Point, @splat(s * s)) + b * @as(Point, @splat(2 * s * t)) + c1 * @as(Point, @splat(t * t));
+                const q = b * @as(Point, @splat(s * s)) + c1 * @as(Point, @splat(2 * s * t)) + d * @as(Point, @splat(t * t));
+                const v = q - p;
+                pt.* = .{ .p = p + v * @as(Point, @splat(t)), .n = Point{ v[1], -v[0] } / @as(Point, @splat(@sqrt(@reduce(.Add, v * v)))) };
+            }
+            break :blk points;
+        };
+        const half = 0.09 * r;
+        const aa = @min(0.5, half);
+        for ([_]f32{ -1, 1 }) |sign| {
+            var strip: [4 * path.len]Vertex = undefined;
+            for (path, 0..) |pt, i| {
+                for ([_]f32{ half + aa, half - aa, aa - half, -half - aa }, 0..) |offset, j| {
+                    const p = pt.p * @as(Point, @splat(r)) + pt.n * @as(Point, @splat(offset));
+                    strip[i * 4 + j] = vert(cx + sign * p[0], cy + p[1], if (j == 0 or j == 3) col.alpha(0) else col);
+                }
+            }
+            g.arcStrip(&strip);
         }
-        g.push(&v, &idx);
+        for ([_]usize{ 0, path.len - 1 }) |i| g.disc(cx, cy + path[i].p[1] * r, half, col);
+    }
+
+    pub fn swords(g: *Gfx, cx: f32, cy: f32, u: f32, col: Color) void {
+        for ([_]f32{ -1, 1 }) |sign| {
+            const dx = sign * u;
+            const end: f32 = if (sign < 0) -2.2 else 5;
+            var blade: [2][5]Vertex = undefined;
+            for (&blade, [_]f32{ 0.5, -0.5 }) |*v, edge| {
+                const tip = -9.7 * u - edge * 1.6;
+                const long = -8.5 * u - edge;
+                const short = -6.2 * u + edge * 0.4;
+                const wide = (end + 1.15) * u + edge * 1.414;
+                const narrow = (end - 1.15) * u;
+                const color = if (edge > 0) col.alpha(0) else col;
+                v.* = .{
+                    vert(cx + sign * tip, cy + tip, color),
+                    vert(cx + sign * short, cy + long, color),
+                    vert(cx + sign * wide, cy + narrow, color),
+                    vert(cx + sign * narrow, cy + wide, color),
+                    vert(cx + sign * long, cy + short, color),
+                };
+            }
+            g.push(&blade[1], fan[0..9]);
+            g.band(blade[0], blade[1]);
+            if (sign < 0) g.stroke(cx + 3.1 * dx, cy + 3.1 * u, cx + 5 * dx, cy + 5 * u, 3.2 * u, col);
+            g.stroke(cx + 2.2 * dx, cy + 7.8 * u, cx + 7.8 * dx, cy + 2.2 * u, 1.8 * u, col);
+            g.stroke(cx + 5 * dx, cy + 5 * u, cx + 9 * dx, cy + 9 * u, 1.9 * u, col);
+            g.disc(cx + 9 * dx, cy + 9 * u, 1.4 * u, col);
+        }
     }
 
     pub fn disc(g: *Gfx, cx: f32, cy: f32, r: f32, col: Color) void {
-        g.ring(cx, cy, r, r, 0, std.math.tau, col);
+        g.round(cx - r, cy - r, 2 * r, 2 * r, r, col);
     }
 
-    pub fn line(g: *Gfx, x0: f32, y0: f32, x1: f32, y1: f32, col: Color) void {
+    pub fn stroke(g: *Gfx, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, col: Color) void {
+        if (thick <= 0) return;
         const dx = x1 - x0;
         const dy = y1 - y0;
-        const len = @max(@sqrt(dx * dx + dy * dy), 0.001);
-        const nx = -dy / len / 2;
-        const ny = dx / len / 2;
-        g.quad(.{ vert(x0 + nx, y0 + ny, col), vert(x1 + nx, y1 + ny, col), vert(x1 - nx, y1 - ny, col), vert(x0 - nx, y0 - ny, col) });
+        const len = @sqrt(dx * dx + dy * dy);
+        if (len == 0) return g.disc(x0, y0, thick / 2, col);
+        const cap = 7;
+        const r = @max(0, (thick - 1) / 2);
+        const fill = if (thick < 1) col.alpha(@intFromFloat(@as(f32, @floatFromInt(col.a)) * thick)) else col;
+        var inner: [2 * cap]Vertex = undefined;
+        var outer: [2 * cap]Vertex = undefined;
+        inline for (0..cap) |i| {
+            const a = @as(f32, std.math.pi) * i / (cap - 1);
+            const nx = (-dy * @cos(a) - dx * @sin(a)) / len;
+            const ny = (dx * @cos(a) - dy * @sin(a)) / len;
+            inner[i] = vert(x0 + nx * r, y0 + ny * r, fill);
+            inner[i + cap] = vert(x1 - nx * r, y1 - ny * r, fill);
+            outer[i] = vert(x0 + nx * (r + 1), y0 + ny * (r + 1), col.alpha(0));
+            outer[i + cap] = vert(x1 - nx * (r + 1), y1 - ny * (r + 1), col.alpha(0));
+        }
+        if (r > 0) g.push(&inner, fan[0 .. 3 * (inner.len - 2)]);
+        g.band(outer, inner);
+    }
+
+    pub fn chevron(g: *Gfx, cx: f32, cy: f32, width: f32, thick: f32, col: Color) void {
+        const dy = width / 4;
+        g.stroke(cx - width / 2, cy - dy, cx, cy + dy, thick, col);
+        g.stroke(cx + width / 2, cy - dy, cx, cy + dy, thick, col);
+    }
+
+    pub fn arrow(g: *Gfx, cx: f32, cy: f32, width: f32, thick: f32, col: Color) void {
+        const left = cx - width / 2;
+        g.stroke(left, cy, cx + width / 2, cy, thick, col);
+        g.stroke(left, cy, cx, cy - width / 2, thick, col);
+        g.stroke(left, cy, cx, cy + width / 2, thick, col);
     }
 
     /// Sprites choose their own blending.
@@ -901,73 +1006,184 @@ pub const Gfx = struct {
         return g.mx >= x and g.mx < x + w and g.my >= y and g.my < y + h;
     }
 
+    const Slide = struct {
+        dx: f32,
+        dy: f32,
+        first_vertex: usize,
+        mx: f32,
+        my: f32,
+
+        pub fn end(s: Slide, g: *Gfx) void {
+            if (s.dx == 0 and s.dy == 0) return;
+            g.mx = s.mx;
+            g.my = s.my;
+            g.offset_x -= s.dx;
+            g.offset_y -= s.dy;
+            for (g.batch.verts.items[s.first_vertex..]) |*v| {
+                v.x += s.dx;
+                v.y += s.dy;
+            }
+        }
+    };
+
+    pub fn slide(g: *Gfx, x: f32, y: f32) Slide {
+        const s = Slide{
+            .dx = @round(x),
+            .dy = @round(y),
+            .first_vertex = g.batch.verts.items.len,
+            .mx = g.mx,
+            .my = g.my,
+        };
+        g.mx -= s.dx;
+        g.my -= s.dy;
+        g.offset_x += s.dx;
+        g.offset_y += s.dy;
+        return s;
+    }
+
+    pub fn fadeIn(g: *Gfx, x: f32, y: f32, w: f32, h: f32, age: u64, opacity: f32) void {
+        const alpha: u8 = @intFromFloat(opacity * (1 - fade(age)));
+        if (alpha > 0) g.rect(x, y, w, h, bg.alpha(alpha));
+    }
+
     pub fn clickIn(g: *Gfx, x: f32, y: f32, w: f32, h: f32) bool {
         if (!g.clicked or !g.hit(x, y, w, h)) return false;
         g.clicked = false;
         return true;
     }
 
-    pub fn round(g: *Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, col: Color) void {
-        const r = @min(radius, @min(w, h) / 2);
-        const per = 6;
-        var v: [1 + 4 * per]Vertex = undefined;
-        var idx: [3 * 4 * per]u32 = undefined;
-        v[0] = vert(x + w / 2, y + h / 2, col);
-        const cx = [4]f32{ x + w - r, x + r, x + r, x + w - r };
-        const cy = [4]f32{ y + h - r, y + h - r, y + r, y + r };
-        for (0..4) |q| for (0..per) |i| {
-            const a = (@as(f32, @floatFromInt(q)) + @as(f32, @floatFromInt(i)) / (per - 1)) * std.math.pi / 2;
-            v[1 + q * per + i] = vert(cx[q] + @cos(a) * r, cy[q] + @sin(a) * r, col);
-        };
-        for (0..4 * per) |i| {
-            const b: u32 = @intCast(i + 1);
-            const n: u32 = @intCast((i + 1) % (4 * per) + 1);
-            idx[i * 3 ..][0..3].* = .{ 0, b, n };
+    const per_corner = 9;
+    const rim_len = 4 * per_corner;
+    const fan = blk: {
+        var idx: [3 * (rim_len - 2)]u32 = undefined;
+        for (0..rim_len - 2) |i| idx[i * 3 ..][0..3].* = .{ 0, i + 1, i + 2 };
+        break :blk idx;
+    };
+
+    fn rim(x: f32, y: f32, w: f32, h: f32, radius: f32, inset: f32, col: Color) [rim_len]Vertex {
+        const r = @max(0, @min(radius, w / 2, h / 2) - inset);
+        var v: [rim_len]Vertex = undefined;
+        inline for (0..per_corner) |i| {
+            const a = @as(f32, std.math.pi) / 2 * i / (per_corner - 1);
+            const dx = inset + r * (1 - @cos(a));
+            const dy = inset + r * (1 - @sin(a));
+            v[i] = vert(x + w - dx, y + h - dy, col);
+            v[per_corner + i] = vert(x + dy, y + h - dx, col);
+            v[2 * per_corner + i] = vert(x + dx, y + dy, col);
+            v[3 * per_corner + i] = vert(x + w - dy, y + dx, col);
         }
-        g.push(&v, &idx);
+        return v;
+    }
+
+    pub fn round(g: *Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, col: Color) void {
+        if (w <= 0 or h <= 0) return;
+        const inside = rim(x, y, w, h, radius, @min(0.5, w / 2, h / 2), col);
+        g.push(&inside, &fan);
+        g.band(rim(x, y, w, h, radius, -0.5, col.alpha(0)), inside);
+    }
+
+    pub fn outline(g: *Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, thick: f32, col: Color) void {
+        if (thick <= 0) return;
+        if (2 * thick >= @min(w, h)) return g.round(x, y, w, h, radius, col);
+        const aa = @min(0.5, thick / 2);
+        const outer = rim(x, y, w, h, radius, aa, col);
+        const inner = rim(x, y, w, h, radius, thick - aa, col);
+        g.band(rim(x, y, w, h, radius, -aa, col.alpha(0)), outer);
+        if (thick > 1) g.band(outer, inner);
+        g.band(inner, rim(x, y, w, h, radius, @min(thick + aa, w / 2, h / 2), col.alpha(0)));
+    }
+
+    fn band(g: *Gfx, outer: anytype, inner: @TypeOf(outer)) void {
+        const idx = comptime blk: {
+            const n = outer.len;
+            var strip: [6 * n]u32 = undefined;
+            for (0..n) |i| {
+                const j = (i + 1) % n;
+                strip[i * 6 ..][0..6].* = .{ i, j, i + n, j, j + n, i + n };
+            }
+            break :blk strip;
+        };
+        g.push(&(outer ++ inner), &idx);
+    }
+
+    pub fn corners(g: *Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, col: Color) void {
+        const v = rim(x, y, w, h, radius, 0, col);
+        const tips = [_]Vertex{ vert(x + w, y + h, col), vert(x, y + h, col), vert(x, y, col), vert(x + w, y, col) };
+        for (tips, 0..) |tip, i| g.push(&([_]Vertex{tip} ++ v[i * per_corner ..][0..per_corner].*), fan[0 .. 3 * (per_corner - 1)]);
+    }
+
+    const Cover = struct { crop_y: f32 = 0.5, alpha: u8 = 255, enter_ms: ?u64 = null };
+
+    pub fn cover(g: *Gfx, t: *Texture, x: f32, y: f32, w: f32, h: f32, radius: f32, opt: Cover) void {
+        if (w <= 0 or h <= 0 or opt.alpha == 0) return;
+        var v = rim(x, y, w, h, radius, 0, opaque_white.alpha(opt.alpha));
+        // Clamp the spatial overshoot so the crop never samples outside the jacket.
+        const zoom = if (opt.enter_ms) |age| 1 + 0.06 * @max(0, 1 - space(age)) else 1;
+        const k = @min(t.w / w, t.h / h) / zoom;
+        const top = (t.h - h * k) * opt.crop_y;
+        const left = (t.w - w * k) / 2;
+        for (&v) |*p| {
+            // Negative U is reserved for untextured shapes.
+            p.u = @max(0, (left + (p.x - x) * k) / t.w);
+            p.v = (top + (p.y - y) * k) / t.h;
+        }
+        var state = g.state;
+        state.add = false;
+        state.nearest = false;
+        g.batch.push(g.gpa, t, state, &v, &fan);
+    }
+
+    pub fn coverShade(g: *Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32) void {
+        const mid = rgb(0x06102f).alpha(68);
+        g.vgrad(x, y + h * 0.33, w, h * 0.19, mid.alpha(0), mid);
+        g.vgrad(x, y + h * 0.52, w, h * 0.48, mid, rgb(0x070b1a).alpha(247));
+        g.corners(x, y, w, h, radius, bg);
+    }
+
+    pub fn rowShade(g: *Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, selected: f32) void {
+        const stops = if (g.w <= 960) [5]f32{ 0, 0.36, 0.56, 0.65, 0.87 } else [5]f32{ 0, 0.30, 0.60, 0.69, 0.97 };
+        const shades = [_]Color{
+            mix(rgb(0x060e22).alpha(250), rgb(0x095acf).alpha(245), selected),
+            mix(rgb(0x081127).alpha(232), rgb(0x073d97).alpha(222), selected),
+            mix(rgb(0x071125).alpha(71), rgb(0x0757b8).alpha(8), selected),
+            mix(rgb(0x071127).alpha(85), rgb(0x04388f).alpha(51), selected),
+            mix(rgb(0x060c1b).alpha(232), rgb(0x062963).alpha(237), selected),
+        };
+        for (1..stops.len) |i| g.hgrad(x + w * stops[i - 1], y, w * (stops[i] - stops[i - 1]), h, shades[i - 1], shades[i]);
+        g.rect(x + w * stops[4], y, w * (1 - stops[4]), h, shades[4]);
+        g.corners(x, y, w, h, radius, bg);
     }
 
     pub fn panel(g: *Gfx, x: f32, y: f32, w: f32, h: f32, label: []const u8) void {
         const u = g.h / 720;
-        g.round(x, y, w, h, 8 * u, plate.alpha(225));
+        g.round(x, y, w, h, 16 * u, plate);
         if (label.len > 0) _ = g.text(label, x + 10 * u, y + 4 * u, g.scaled(12), dim);
     }
 
     pub fn ghost(g: *Gfx, x: f32, y: f32, w: f32, h: f32, label: []const u8, size: u16, col: Color, hover_col: Color) bool {
-        const u = g.h / 720;
-        const hover = g.hit(x, y, w, h);
-        if (hover) g.round(x, y, w, h, 6 * u, rule.alpha(160));
-        g.textCentered(label, x + w / 2, y + (h - @as(f32, @floatFromInt(size)) * 1.3) / 2, size, if (hover) hover_col else col);
+        const hot = g.hit(x, y, w, h);
+        if (hot) g.round(x, y, w, h, h / 2, if (g.down) sheet else slab);
+        g.textCentered(label, x + w / 2, y + (h - @as(f32, @floatFromInt(size)) * 1.3) / 2, size, if (hot) hover_col else col);
         return g.clickIn(x, y, w, h);
     }
 
-    pub fn digits(g: *Gfx, right: f32, y: f32, size: u16, cells: u8, value: u64, col: Color) void {
-        const cell = g.measure("0", size);
-        var v = value;
-        var i: u8 = 0;
-        while (i < cells) : (i += 1) {
-            const lit = v > 0 or (i == 0);
-            const ch = [1]u8{'0' + @as(u8, @intCast(v % 10))};
-            g.textCentered(&ch, right - cell * (@as(f32, @floatFromInt(i)) + 0.5), y, size, if (lit) col else col.alpha(34));
-            v /= 10;
-        }
-    }
-
-    pub fn textPop(g: *Gfx, s: []const u8, cx: f32, y: f32, size: u16, col: Color, scale: f32) void {
-        const edge = g.textEntry(s, size, .{ .r = 4, .g = 8, .b = 20 }) orelse return;
-        const o = @as(f32, @floatFromInt(size)) * 0.05 + 1;
-        const w = edge.w * scale;
-        const h = edge.h * scale;
-        const top = y + (edge.h - h) / 2;
+    pub fn textPop(g: *Gfx, s: []const u8, cx: f32, y: f32, size: u16, col: Color, max_w: f32) void {
+        const e = g.textEntry(s, size, opaque_white) orelse return;
+        const px: f32 = @floatFromInt(size);
+        const k = px / @as(f32, @floatFromInt(font_sizes[fontIndex(size)]));
+        const scale = @min(k, max_w / e.w);
+        const o = px * 0.05 + 1;
+        const w = e.w * scale;
+        const h = e.h * scale;
+        const top = y + (e.h * k - h) / 2;
         for ([_][2]f32{ .{ -o, 0 }, .{ o, 0 }, .{ 0, -o }, .{ 0, o } }) |d| {
-            g.sprite(edge.tex, null, .{ .x = cx - w / 2 + d[0], .y = top + d[1], .w = w, .h = h }, .{});
+            g.sprite(e.tex, null, .{ .x = cx - w / 2 + d[0], .y = top + d[1], .w = w, .h = h }, .{ .col = rgb(0x040814) });
         }
-        const e = g.textEntry(s, size, col) orelse return;
-        g.sprite(e.tex, null, .{ .x = cx - w / 2, .y = top, .w = w, .h = h }, .{ .col = opaque_white.alpha(col.a) });
+        g.sprite(e.tex, null, .{ .x = cx - w / 2, .y = top, .w = w, .h = h }, .{ .col = col });
     }
 
     pub fn clip(g: *Gfx, x: f32, y: f32, w: f32, h: f32) void {
-        g.state.clip = .{ .x = @intFromFloat(x), .y = @intFromFloat(y), .w = @intFromFloat(w), .h = @intFromFloat(h) };
+        g.state.clip = .{ .x = @intFromFloat(@trunc(x) + g.offset_x), .y = @intFromFloat(@trunc(y) + g.offset_y), .w = @intFromFloat(w), .h = @intFromFloat(h) };
     }
 
     pub fn unclip(g: *Gfx) void {
@@ -1085,14 +1301,34 @@ pub const Gfx = struct {
         g.drawEntry(e, null, .{ .x = @round(cx - e.w / 2), .y = @round(y), .w = e.w, .h = e.h }, col.a);
     }
 
+    pub fn rank(g: *Gfx, label: []const u8, cx: f32, cy: f32, height: f32, col: Color) void {
+        // Scale a fixed glyph texture so animating the grade never uploads a new font size.
+        const count = if (std.mem.startsWith(u8, label, "A")) label.len else 1;
+        const e = g.textEntry(if (count > 1) "A" else label, 144, col) orelse return;
+        const h = e.h * height / 144;
+        const w = e.w * height / 144;
+        const step = height * 0.72;
+        const dst: c.SDL_FRect = .{ .x = cx - (w + @as(f32, @floatFromInt(count - 1)) * step) / 2, .y = cy - h / 2, .w = w, .h = h };
+        var v = spriteVerts(e.w, e.h, .{ .x = 0, .y = 0, .w = e.w, .h = e.h }, dst, .{ .col = opaque_white.alpha(col.a) });
+        for (&v) |*p| p.x += (cy - p.y) * @tan(std.math.degreesToRadians(@as(f32, 10)));
+        for (0..count) |_| {
+            g.batch.push(g.gpa, e.tex, g.state, &v, &.{ 0, 1, 2, 0, 2, 3 });
+            for (&v) |*p| p.x += step;
+        }
+    }
+
     pub fn textRight(g: *Gfx, s: []const u8, right: f32, y: f32, size: u16, col: Color) void {
         const e = g.textEntry(s, size, col) orelse return;
         g.drawEntry(e, null, .{ .x = @round(right - e.w), .y = @round(y), .w = e.w, .h = e.h }, col.a);
     }
 
     pub fn measure(g: *Gfx, s: []const u8, size: u16) f32 {
-        const e = g.textEntry(s, size, white) orelse return 0;
-        return e.w;
+        return g.measureSize(s, size).w;
+    }
+
+    pub fn measureSize(g: *Gfx, s: []const u8, size: u16) Size {
+        const e = g.textEntry(s, size, white) orelse return .{ .w = 0, .h = 0 };
+        return .{ .w = e.w, .h = e.h };
     }
 
     pub fn textClip(g: *Gfx, s: []const u8, x: f32, y: f32, max_w: f32, size: u16, col: Color) void {
@@ -1320,6 +1556,90 @@ test "batch keeps one draw while only shapes and one texture alternate" {
     b.push(gpa, &tex_b, .{}, &v, &idx);
     b.push(gpa, null, .{ .add = true }, &v, &idx);
     try std.testing.expectEqual(@as(usize, 3), b.cmds.items.len);
+}
+
+test "nested slides move drawing, hits and clip together without moving adjacent controls" {
+    var g: Gfx = .{ .gpa = std.testing.allocator, .win = undefined, .max_texture = 8192, .mx = 28, .my = 10 };
+    defer g.batch.deinit(g.gpa);
+    g.rect(0, 0, 1, 1, white);
+    const scene = g.slide(8, 0);
+    const pane = g.slide(0, -5);
+    try std.testing.expect(g.hit(20, 15, 1, 1));
+    g.clip(20, 15, 1, 1);
+    g.rect(20, 15, 1, 1, white);
+    g.unclip();
+    pane.end(&g);
+    try std.testing.expect(g.hit(20, 10, 1, 1));
+    scene.end(&g);
+    try std.testing.expect(g.hit(28, 10, 1, 1));
+    const box = g.batch.cmds.items[1].state.clip.?;
+    try std.testing.expectEqual(28, box.x);
+    try std.testing.expectEqual(10, box.y);
+    try std.testing.expectEqual(0, g.batch.verts.items[0].x);
+    try std.testing.expectEqual(28, g.batch.verts.items[4].x);
+    try std.testing.expectEqual(10, g.batch.verts.items[4].y);
+}
+
+test "icon strokes fade for one pixel around both caps and keep subpixel weight" {
+    var g: Gfx = .{ .gpa = std.testing.allocator, .win = undefined, .max_texture = 8192 };
+    defer g.batch.deinit(g.gpa);
+    for ([_]f32{ 2, 0.5 }, [_]u8{ 200, 100 }, [_]f32{ 0.5, 0 }) |width, alpha, radius| {
+        g.batch.reset();
+        g.stroke(0, 0, 6, 8, width, white.alpha(200));
+        var fringe = false;
+        var core = false;
+        for (g.batch.verts.items) |v| {
+            const t = std.math.clamp((6 * v.x + 8 * v.y) / 100, 0, 1);
+            const dx = v.x - 6 * t;
+            const dy = v.y - 8 * t;
+            const distance = @sqrt(dx * dx + dy * dy);
+            if (v.col[3] == 0) {
+                fringe = true;
+                try std.testing.expectApproxEqAbs(radius + 1, distance, 0.001);
+            } else {
+                core = true;
+                try std.testing.expectEqual(alpha, v.col[3]);
+                try std.testing.expectApproxEqAbs(radius, distance, 0.001);
+            }
+        }
+        try std.testing.expect(fringe and core);
+    }
+    g.ring(10, 10, 8, 2, 0, std.math.pi, white);
+    g.ring(10, 10, 8, 2, 0, std.math.tau, white);
+    try std.testing.expectEqual(@as(usize, 1), g.batch.cmds.items.len);
+    for (g.batch.idx.items) |i| try std.testing.expect(i < g.batch.verts.items.len);
+}
+
+test "rounded row crops the texture without stretching and batches both fades and border" {
+    var g: Gfx = .{ .gpa = std.testing.allocator, .win = undefined, .max_texture = 8192 };
+    defer g.batch.deinit(g.gpa);
+    var t: Texture = .{ .w = 100, .h = 100 };
+    g.cover(&t, 10, 20, 200, 40, 8, .{ .crop_y = 0.25, .alpha = 180 });
+    for (g.batch.verts.items) |v| {
+        try std.testing.expectApproxEqAbs((v.x - 10) / 200, v.u, 0.0001);
+        try std.testing.expectApproxEqAbs(0.2 + (v.y - 20) / 200, v.v, 0.0001);
+        try std.testing.expectEqual(@as(u8, 180), v.col[3]);
+        try std.testing.expect(v.x > 10 or v.y > 20);
+    }
+    g.rowShade(10, 20, 200, 40, 8, 1);
+    g.outline(10, 20, 200, 40, 8, 3, accent);
+    try std.testing.expectEqual(@as(usize, 1), g.batch.cmds.items.len);
+    try std.testing.expectEqual(&t, g.batch.cmds.items[0].tex.?);
+    for (g.batch.idx.items) |i| try std.testing.expect(i < g.batch.verts.items.len);
+}
+
+test "cover entrance keeps the rounded mask fixed and the crop inside the image" {
+    var g: Gfx = .{ .gpa = std.testing.allocator, .win = undefined, .max_texture = 8192 };
+    defer g.batch.deinit(g.gpa);
+    var tex: Texture = .{ .w = 200, .h = 100 };
+    for ([_]u64{ 0, 276, 460 }) |age| {
+        g.batch.reset();
+        g.cover(&tex, 0, 0, 200, 100, 10, .{ .enter_ms = age });
+        const edge = g.batch.verts.items[0];
+        try std.testing.expectEqual(200, edge.x);
+        try std.testing.expect(if (age == 0) edge.u < 1 else edge.u == 1);
+        for (g.batch.verts.items) |p| try std.testing.expect(p.u >= 0 and p.u <= 1 and p.v >= 0 and p.v <= 1);
+    }
 }
 
 test "sprite flips by swapping texture coordinates and turns about its pivot" {
