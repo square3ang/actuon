@@ -26,13 +26,26 @@ fn foldSql(ctx: ?*c.sqlite3_context, _: c_int, argv: [*c]?*c.sqlite3_value) call
 fn foldCase(text: []const u8, out: []u8) void {
     var i: usize = 0;
     while (i < text.len) {
-        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+        const b = text[i];
+        if (b < 0x80) {
+            out[i] = if (b >= 'A' and b <= 'Z') b + 32 else b;
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch 0;
         const r = if (n > 0 and i + n <= text.len) std.unicode.utf8Decode(text[i .. i + n]) catch null else null;
         if (r) |cp| {
-            _ = std.unicode.utf8Encode(foldRune(cp), out[i .. i + n]) catch unreachable;
+            const folded = foldRune(cp);
+            if (folded != cp) {
+                var buf: [4]u8 = undefined;
+                const m = std.unicode.utf8Encode(folded, &buf) catch 0;
+                @memcpy(out[i .. i + n], if (m == n) buf[0..n] else text[i .. i + n]);
+            } else {
+                @memcpy(out[i .. i + n], text[i .. i + n]);
+            }
             i += n;
         } else {
-            out[i] = text[i];
+            out[i] = b;
             i += 1;
         }
     }
@@ -61,6 +74,34 @@ test "bytes that are not UTF-8 pass through the fold" {
     var out: [text.len]u8 = undefined;
     foldCase(text, &out);
     try std.testing.expectEqualStrings("\xC3\xA0\x80\xDE\xFFa", &out);
+}
+
+test "foldCase handles every Unicode codepoint and invalid/overlong/surrogate bytes without trapping" {
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        if (cp >= 0xD800 and cp <= 0xDFFF) continue;
+        var in: [4]u8 = undefined;
+        var out: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &in) catch unreachable;
+        foldCase(in[0..n], out[0..n]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out[0..n]));
+        const folded = foldRune(cp);
+        var want: [4]u8 = undefined;
+        const m = std.unicode.utf8Encode(folded, &want) catch 0;
+        try std.testing.expectEqualSlices(u8, if (m == n) want[0..n] else in[0..n], out[0..n]);
+    }
+    // Invalid start/continuation bytes, overlong encodings, UTF-8 surrogates, out-of-range 4-byte, truncated sequences.
+    const bad = [_][]const u8{
+        "\x80",             "\xBF",             "\xC0\xAF",     "\xC1\xBF",
+        "\xE0\x80\xAF",     "\xED\xA0\x80",     "\xED\xBF\xBF", "\xF0\x80\x80\xAF",
+        "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xFE\xFF",     "\xC3",
+        "\xE3\x81",         "\xF0\x9F\x98",
+    };
+    for (bad) |s| {
+        var out: [8]u8 = undefined;
+        foldCase(s, out[0..s.len]);
+        try std.testing.expectEqualSlices(u8, s, out[0..s.len]);
+    }
 }
 
 pub const Stmt = struct {
