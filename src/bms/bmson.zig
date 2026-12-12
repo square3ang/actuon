@@ -417,14 +417,16 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) !Chart {
     var id: i32 = 0;
     for (root.sound_channels) |*sc| {
         wavs.appendAssumeCapacity(try dupeStr(a, sc.name));
-        var sorted = true;
-        for (1..sc.notes.len) |idx| {
-            if (sc.notes[idx].y < sc.notes[idx - 1].y) {
-                sorted = false;
-                break;
+        if (sc.notes.len > 1) {
+            var sorted = true;
+            for (1..sc.notes.len) |idx| {
+                if (sc.notes[idx].y < sc.notes[idx - 1].y) {
+                    sorted = false;
+                    break;
+                }
             }
+            if (!sorted) std.mem.sort(JNote, sc.notes, {}, ByY.note);
         }
-        if (!sorted) std.mem.sort(JNote, sc.notes, {}, ByY.note);
         var start_time: i64 = 0;
         var later: usize = 0;
         var tl_cur: usize = 0;
@@ -750,13 +752,14 @@ test "parsed strings outlive input buffer and custom note parser ignores unknown
     const raw = try a.dupe(u8,
         \\{"info":{"title":"Esc \"Title\"","subtitle":"Sub","artist":"Art","genre":"G","init_bpm":120,"resolution":240},
         \\ "lines":[{"y":960,"extra":1}],
-        \\ "sound_channels":[{"name":"k.wav","notes":[{"x":1,"y":240.0,"l":0,"c":false,"t":0,"up":false,"extra":{"a":[1,2]}}]}]}
+        \\ "sound_channels":[{"name":"empty.wav","notes":[]},{"name":"k.wav","notes":[{"x":1,"y":240.0,"l":0,"c":false,"t":0,"up":false,"extra":{"a":[1,2]}}]}]}
     );
     var c = try parse(a, raw);
     a.free(raw);
     defer c.deinit();
     try std.testing.expectEqualStrings("Esc \"Title\"", c.title);
-    try std.testing.expectEqualStrings("k.wav", c.wavs[0]);
+    try std.testing.expectEqualStrings("empty.wav", c.wavs[0]);
+    try std.testing.expectEqualStrings("k.wav", c.wavs[1]);
     try std.testing.expectEqual(@as(u32, 1), c.total_notes);
     try std.testing.expectEqual(@as(i64, 500_000), c.notes[0].time_us);
 }
