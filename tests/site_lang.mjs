@@ -54,9 +54,10 @@ assert.equal(visit({ stored: "zh", languages: ["en"] }).went, "/zh/");
 for (const [page, lang] of [["index.html", "en"], ["ko/index.html", "ko"], ["ja/index.html", "ja"], ["zh/index.html", "zh-Hans"]]) {
   const html = readFileSync(new URL(page, root), "utf8");
   assert.ok(html.includes(`<html lang="${lang}">`), page);
-  for (const file of ["base.css", "style.css", "lang.js"]) {
+  for (const file of ["base.css", "style.css", "lang.js", "icons.svg"]) {
     const hash = createHash("sha256").update(readFileSync(new URL(file, root))).digest("hex").slice(0, 8);
-    assert.ok(html.includes(`"/${file}?v=${hash}"`), `${page} needs /${file}?v=${hash}`);
+    const urls = [...html.matchAll(/(?:href|src)="\/([^"#?]+)([^"#]*)/g)].filter(m => m[1] === file);
+    assert.ok(urls.length && urls.every(m => m[2] === `?v=${hash}`), `${page} needs /${file}?v=${hash}`);
   }
   for (const code of ["en", "ko", "ja", "zh-Hans", "x-default"]) assert.ok(html.includes(`rel="alternate" hreflang="${code}"`), `${page} ${code}`);
   for (const code of ["en", "ko", "ja", "zh"]) assert.ok(html.includes(`hreflang="${code}" lang=`), `${page} switcher ${code}`);

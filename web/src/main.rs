@@ -243,10 +243,11 @@ fn not_found() -> String {
 fn document(title: &str, main: String) -> String {
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} - actuon IR</title><link rel="stylesheet" href="/style.css?v=2"><link rel="icon" href="/icon.svg"></head>
+<title>{title} - actuon IR</title><link rel="stylesheet" href="/style.css?v=3"><link rel="icon" href="/icon.svg"></head>
 <body><header><a class="logo" href="https://actuon.app"><img src="/logo.svg" width="948" height="364" alt="actuon"></a>
-<nav><a href="/"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h12v6a6 6 0 0 1-12 0zM6 5H2v1a6 6 0 0 0 5 6m11-7h4v1a6 6 0 0 1-5 6M12 15v5m-4 1h8"/></svg>Rankings</a>
-<a href="https://actuon.app/#start">Download</a></nav></header><main>{main}</main></body></html>"#
+<nav class="tabs"><a href="https://actuon.app/"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18m6-18v18m5-18 7 18"/></svg>Game</a>
+<a href="/" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h12v6a6 6 0 0 1-12 0zM6 5H2v1a6 6 0 0 0 5 6m11-7h4v1a6 6 0 0 1-5 6M12 15v5m-4 1h8"/></svg>Rankings</a></nav>
+<a href="https://actuon.app/#start">Download</a></header><main>{main}</main></body></html>"#
     )
 }
 
@@ -306,7 +307,8 @@ fn decode_query_value(s: &str) -> String {
 fn respond(url: &str, ir: &ureq::Agent, ir_url: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     match path {
-        "/style.css" => asset(CSS.as_bytes(), "text/css; charset=utf-8"),
+        "/style.css" => with_type(Response::from_string(CSS), "text/css; charset=utf-8")
+            .with_header(Header::from_bytes("Cache-Control", "no-cache").unwrap()),
         "/logo.svg" => asset(LOGO.as_bytes(), "image/svg+xml"),
         "/icon.svg" => asset(ICON.as_bytes(), "image/svg+xml"),
         "/fonts/SUITE-Medium.ttf" => asset(FONT_MEDIUM, "font/ttf"),
