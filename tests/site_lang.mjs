@@ -1,5 +1,6 @@
 // Usage: node tests/site_lang.mjs
 import assert from "node:assert";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
@@ -53,7 +54,10 @@ assert.equal(visit({ stored: "zh", languages: ["en"] }).went, "/zh/");
 for (const [page, lang] of [["index.html", "en"], ["ko/index.html", "ko"], ["ja/index.html", "ja"], ["zh/index.html", "zh-Hans"]]) {
   const html = readFileSync(new URL(page, root), "utf8");
   assert.ok(html.includes(`<html lang="${lang}">`), page);
-  assert.ok(html.includes('<script src="/lang.js"></script>'), page);
+  for (const file of ["base.css", "style.css", "lang.js"]) {
+    const hash = createHash("sha256").update(readFileSync(new URL(file, root))).digest("hex").slice(0, 8);
+    assert.ok(html.includes(`"/${file}?v=${hash}"`), `${page} needs /${file}?v=${hash}`);
+  }
   for (const code of ["en", "ko", "ja", "zh-Hans", "x-default"]) assert.ok(html.includes(`rel="alternate" hreflang="${code}"`), `${page} ${code}`);
   for (const code of ["en", "ko", "ja", "zh"]) assert.ok(html.includes(`hreflang="${code}" lang=`), `${page} switcher ${code}`);
 }
