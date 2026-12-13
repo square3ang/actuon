@@ -6,6 +6,7 @@
 <title>actuon - 新一代 BMS 播放器</title>
 <meta name="description" content="actuon 是一款面向 Windows、macOS 和 Linux 的开源 BMS 播放器，提供经过验证的在线排名。">
 <link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/base.css">
 <link rel="stylesheet" href="/style.css">
 <link rel="alternate" hreflang="en" href="https://actuon.app/">
 <link rel="alternate" hreflang="ko" href="https://actuon.app/ko/">
@@ -15,13 +16,15 @@
 <script src="/lang.js"></script>
 </head>
 <body>
+<a class="skip" href="#content">跳至正文</a>
 <header>
   <a class="logo" href="/zh/"><img src="/logo.svg" alt="actuon" width="948" height="364"></a>
-  <nav>
-    <a href="https://ir.actuon.app">排名</a>
-    <a href="https://github.com/square3ang/actuon">源代码</a>
+  <nav aria-label="主菜单">
+    <a href="https://ir.actuon.app"><svg aria-hidden="true"><use href="/icons.svg#trophy"/></svg>排名</a>
+    <a href="https://github.com/square3ang/actuon"><svg aria-hidden="true"><use href="/icons.svg#source"/></svg>GitHub</a>
   </nav>
-  <nav class="langs" aria-label="Language">
+  <button popovertarget="langs" aria-label="语言: 简体中文"><svg aria-hidden="true"><use href="/icons.svg#language"/></svg><span>简体中文</span></button>
+  <nav class="langs" id="langs" popover aria-label="语言">
     <a href="/?lang=en" hreflang="en" lang="en">English</a>
     <a href="/ko/" hreflang="ko" lang="ko">한국어</a>
     <a href="/ja/" hreflang="ja" lang="ja">日本語</a>
@@ -30,23 +33,21 @@
 </header>
 <main>
   <section class="hero">
-    <div>
-      <h1>你与音符之间，别无他物。</h1>
-      <p>新一代 BMS 播放器。成绩、皮肤和难度表都能带来，判定始终诚实。</p>
-      <div class="actions">
-        <a class="button" href="https://github.com/square3ang/actuon/releases/latest">下载 actuon</a>
-        <a class="link" href="https://ir.actuon.app">查看排名</a>
-      </div>
-    </div>
-    <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="actuon 选曲界面：谱面插画铺满屏幕，衬在谱面信息和歌曲轮盘之后">
-  </section>
-
-  <section class="art">
-    <h2>每首歌都有自己的画面。</h2>
-    <div class="pair">
+    <h1 id="content" tabindex="-1">你与音符之间，<span>别无他物。</span></h1>
+    <p>支持 Windows、macOS 和 Linux 的开源 BMS 播放器。</p>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg#download"/></svg>下载 actuon</a>
+    <fieldset class="preview">
+      <legend>预览演示谱面</legend>
+      <input type="radio" name="song" id="song0" checked>
+      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="选曲界面显示 Tick Clock 的雪山封面和音符密度图" fetchpriority="high">
+      <label for="song0" lang="en">Tick Clock</label>
+      <input type="radio" name="song" id="song1">
       <img class="screen" src="/screens/select2.webp" width="1280" height="720" loading="lazy" alt="选曲界面，谱面插画是雾中的湖">
+      <label for="song1" lang="en">Green Number</label>
+      <input type="radio" name="song" id="song2">
       <img class="screen" src="/screens/select3.webp" width="1280" height="720" loading="lazy" alt="选曲界面，谱面插画是山间的湖">
-    </div>
+      <label for="song2" lang="en">Kernel Time</label>
+    </fieldset>
   </section>
 
   <section class="moment">
@@ -81,7 +82,7 @@
   <section id="start" class="start">
     <h2>开始游玩。</h2>
     <p>基于 GPLv3 免费开源，支持 Windows、macOS 和 Linux。</p>
-    <a class="button" href="https://github.com/square3ang/actuon/releases/latest">下载 actuon</a>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg#download"/></svg>下载 actuon</a>
   </section>
 </main>
 <footer>

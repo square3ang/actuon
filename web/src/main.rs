@@ -4,7 +4,10 @@ use serde::{de::DeserializeOwned, Deserialize};
 use std::{sync::Arc, thread, time::Duration};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-const CSS: &str = include_str!("style.css");
+const CSS: &str = concat!(
+    include_str!("../../site/base.css"),
+    include_str!("style.css")
+);
 const LOGO: &str = include_str!("../../assets/brand/actuon_widelogo.svg");
 const ICON: &str = include_str!("../../assets/brand/actuon_icon.svg");
 const FONT_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/SUITE-Medium.ttf");
@@ -106,18 +109,10 @@ fn esc(s: &str) -> String {
     out
 }
 
-fn digits(n: u32, cells: usize) -> String {
-    let text = format!("{n:0cells$}");
-    let lit = text.trim_start_matches('0');
-    let lit = if lit.is_empty() { "0" } else { lit };
-    let off = &text[..text.len() - lit.len()];
-    format!(r#"<span class="digits"><span class="off">{off}</span>{lit}</span>"#)
-}
-
 fn lamp(clear: usize) -> String {
     let known = clear.min(CLEAR_NAMES.len() - 1);
     format!(
-        r#"<span class="lamp lamp-{known}"><i></i>{}</span>"#,
+        r#"<span class="lamp lamp-{known}">{}</span>"#,
         CLEAR_NAMES[known]
     )
 }
@@ -133,7 +128,10 @@ fn lookup(refused: bool) -> String {
         ""
     };
     format!(
-        r#"<form action="/" method="get" class="lookup"><label for="chart">CHART SHA-256</label><input id="chart" name="chart" required maxlength="128" autocomplete="off" spellcheck="false"><button>Open</button>{alert}</form>"#
+        r#"<form action="/" method="get" class="lookup">
+<label><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+<input name="chart" aria-label="Chart SHA-256" placeholder="Chart SHA-256" required maxlength="128" autocomplete="off" spellcheck="false"></label>
+<button class="button">Open</button>{alert}</form>"#
     )
 }
 
@@ -146,13 +144,13 @@ fn recent_rows(scores: Vec<RecentScore>) -> String {
         .iter()
         .map(|s| {
             format!(
-                r#"<tr><td class="clip"><a href="/charts/{}">{}</a></td><td class="clip">{}</td><td>{}</td><td class="num">{}</td><td class="num wide">{}</td><td class="num wide dim">{}</td></tr>"#,
-                esc(&s.sha256), chart_name(&s.title, &s.sha256), esc(&s.name), lamp(s.clear), digits(s.ex, 5), s.miss, utc_date(s.date)
+                r#"<tr><th scope="row"><a href="/charts/{}">{}</a></th><td class="player">{}</td><td>{}</td><td class="ex">{}</td><td class="bp">{}</td><td class="date">{}</td></tr>"#,
+                esc(&s.sha256), chart_name(&s.title, &s.sha256), esc(&s.name), lamp(s.clear), s.ex, s.miss, utc_date(s.date)
             )
         })
         .collect();
     format!(
-        r#"<table><thead><tr><th>CHART</th><th>PLAYER</th><th class="lamp-col">LAMP</th><th class="num ex">EX SCORE</th><th class="num wide">BP</th><th class="num wide">DATE</th></tr></thead><tbody>{rows}</tbody></table>"#
+        r#"<table aria-labelledby="recent"><thead><tr><th>Chart</th><th>Player</th><th>Clear lamp</th><th class="ex">EX score</th><th class="bp">BP</th><th class="date">Date</th></tr></thead><tbody>{rows}</tbody></table>"#
     )
 }
 
@@ -163,15 +161,8 @@ fn home(recent: Option<Recent>, refused: bool) -> String {
         Some(r) => recent_rows(r.scores),
     };
     format!(
-        r#"{}<section class="panel"><h1>RECENT VERIFIED SCORES</h1>{body}</section>"#,
+        r#"<div class="heading"><h1 id="recent">Recent verified scores</h1>{}</div>{body}"#,
         lookup(refused)
-    )
-}
-
-fn readout(label: &str, n: u32) -> String {
-    format!(
-        r#"<div class="panel readout"><span>{label}</span>{}</div>"#,
-        digits(n, 5)
     )
 }
 
@@ -182,13 +173,13 @@ fn ranking_rows(scores: Vec<RankedScore>, offset: u32) -> String {
         .map(|(i, s)| {
             let claim = if s.verified { "" } else { r#"<span class="claim">UNVERIFIED</span>"# };
             format!(
-                r#"<tr><td class="num">{}</td><td class="clip">{}{claim}</td><td>{}</td><td class="num">{}</td><td class="num wide">{}</td><td class="num wide">{}</td><td class="num wide dim">{}</td></tr>"#,
-                offset as usize + i + 1, esc(&s.name), lamp(s.clear), digits(s.ex, 5), s.miss, s.max_combo, utc_date(s.date)
+                r#"<tr><td class="rank">{}</td><th scope="row">{}{claim}</th><td>{}</td><td class="ex">{}</td><td class="bp">{}</td><td class="combo">{}</td><td class="date">{}</td></tr>"#,
+                offset as usize + i + 1, esc(&s.name), lamp(s.clear), s.ex, s.miss, s.max_combo, utc_date(s.date)
             )
         })
         .collect();
     format!(
-        r#"<table><thead><tr><th class="num rank">RANK</th><th>PLAYER</th><th class="lamp-col">LAMP</th><th class="num ex">EX SCORE</th><th class="num wide">BP</th><th class="num wide">MAX COMBO</th><th class="num wide">DATE</th></tr></thead><tbody>{rows}</tbody></table>"#
+        r#"<table aria-labelledby="ranking"><thead><tr><th class="rank">Rank</th><th>Player</th><th>Clear lamp</th><th class="ex">EX score</th><th class="bp">BP</th><th class="combo">Max combo</th><th class="date">Date</th></tr></thead><tbody>{rows}</tbody></table>"#
     )
 }
 
@@ -217,7 +208,10 @@ fn chart(sha: &str, offset: u32, ranking: Option<Ranking>) -> String {
             });
             let next = (offset.saturating_add(shown) < r.total && shown > 0).then(|| {
                 let forward = offset.saturating_add(PAGE_SIZE);
-                format!(r#"<a href="/charts/{}?offset={forward}">Next</a>"#, esc(sha))
+                format!(
+                    r#"<a href="/charts/{}?offset={forward}">Next</a>"#,
+                    esc(sha)
+                )
             });
             let pager = if prev.is_some() || next.is_some() {
                 format!(
@@ -229,14 +223,15 @@ fn chart(sha: &str, offset: u32, ranking: Option<Ranking>) -> String {
                 String::new()
             };
             format!(
-                r#"<div class="readouts">{}{}</div><section class="panel"><h1>RANKING</h1>{list}{pager}</section>"#,
-                readout("PLAYERS", r.total),
-                readout("CLEARS", r.clears[FIRST_CLEAR..].iter().sum())
+                r#"<div class="heading"><h2 id="ranking">Ranking</h2><dl>
+<div><dt>Players</dt><dd>{}</dd></div><div><dt>Clears</dt><dd>{}</dd></div></dl></div>{list}{pager}"#,
+                r.total,
+                r.clears[FIRST_CLEAR..].iter().sum::<u32>()
             )
         }
     };
     format!(
-        r#"<div class="chart-head"><h1 class="title">{title}</h1><p class="artist">{artist}</p><p class="sha">{}</p></div>{body}"#,
+        r#"<div class="chart-head"><h1>{title}</h1><p class="artist">{artist}</p><p class="sha">{}</p></div>{body}"#,
         esc(sha)
     )
 }
@@ -247,7 +242,11 @@ fn not_found() -> String {
 
 fn document(title: &str, main: String) -> String {
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} - actuon IR</title><link rel="stylesheet" href="/style.css"><link rel="icon" href="/icon.svg"></head><body><header><a href="https://actuon.app"><img src="/logo.svg" alt="actuon"></a></header><main>{main}</main></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} - actuon IR</title><link rel="stylesheet" href="/style.css?v=2"><link rel="icon" href="/icon.svg"></head>
+<body><header><a class="logo" href="https://actuon.app"><img src="/logo.svg" width="948" height="364" alt="actuon"></a>
+<nav><a href="/"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h12v6a6 6 0 0 1-12 0zM6 5H2v1a6 6 0 0 0 5 6m11-7h4v1a6 6 0 0 1-5 6M12 15v5m-4 1h8"/></svg>Rankings</a>
+<a href="https://actuon.app/#start">Download</a></nav></header><main>{main}</main></body></html>"#
     )
 }
 
@@ -443,9 +442,25 @@ mod tests {
     }
 
     #[test]
-    fn digits_dim_only_leading_zeros() {
-        assert!(digits(1842, 5).contains(">0</span>1842"));
-        assert!(digits(0, 5).contains(">0000</span>0"));
+    fn a_recent_score_links_to_its_chart_and_shows_the_actual_ex() {
+        let sha = "a0".repeat(32);
+        let page = home(
+            Some(Recent {
+                scores: vec![RecentScore {
+                    sha256: sha.clone(),
+                    title: "A & B".into(),
+                    name: "Player".into(),
+                    ex: 42,
+                    clear: 7,
+                    miss: 0,
+                    date: 0,
+                }],
+            }),
+            false,
+        );
+        assert!(page.contains(&format!(r#"href="/charts/{sha}">A &amp; B</a>"#)));
+        assert!(page.contains(r#"<td class="ex">42</td>"#));
+        assert!(page.contains("EX HARD"));
     }
 
     #[test]

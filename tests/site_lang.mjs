@@ -6,7 +6,7 @@ import vm from "node:vm";
 const root = new URL("../site/", import.meta.url);
 const script = readFileSync(new URL("lang.js", root), "utf8");
 
-function visit({ path = "/", search = "", languages = ["en"], stored = null, blocked = false }) {
+function visit({ path = "/", search = "", hash = "", languages = ["en"], stored = null, blocked = false }) {
   let went = null;
   const store = { lang: stored };
   const localStorage = {
@@ -19,7 +19,7 @@ function visit({ path = "/", search = "", languages = ["en"], stored = null, blo
     navigator: { languages },
     URLSearchParams,
     document: { addEventListener(_, fn) { click = fn; } },
-    location: { pathname: path, search, replace(to) { went = to; } },
+    location: { pathname: path, search, hash, replace(to) { went = to; } },
   });
   return {
     went,
@@ -29,6 +29,7 @@ function visit({ path = "/", search = "", languages = ["en"], stored = null, blo
 }
 
 assert.equal(visit({ languages: ["ko-KR", "en"] }).went, "/ko/");
+assert.equal(visit({ languages: ["ko-KR"], hash: "#start" }).went, "/ko/#start");
 assert.equal(visit({ languages: ["ja"] }).went, "/ja/");
 assert.equal(visit({ languages: ["zh-TW"] }).went, "/zh/");
 assert.equal(visit({ languages: ["en-US", "ko"] }).went, null);

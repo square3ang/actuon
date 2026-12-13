@@ -27,5 +27,5 @@
   // The English link carries this, so it still works where storage is blocked.
   if (new URLSearchParams(location.search).get("lang") === "en") return save("en");
   var lang = saved() || preferred(navigator.languages || [navigator.language || ""]);
-  if (pages.indexOf(lang) >= 0) location.replace("/" + lang + "/");
+  if (pages.indexOf(lang) >= 0) location.replace("/" + lang + "/" + location.hash);
 })();

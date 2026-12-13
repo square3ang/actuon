@@ -1,0 +1,69 @@
+@font-face { font-family: "SUITE"; font-weight: 500; font-display: swap; src: url(/fonts/SUITE-Medium.ttf) format("truetype"); }
+@font-face { font-family: "SUITE"; font-weight: 800; font-display: swap; src: url(/fonts/SUITE-ExtraBold.ttf) format("truetype"); }
+:root {
+  color-scheme: dark;
+  --bg: #0a0e18;
+  --plate: #141b2b;
+  --sheet: #1a2438;
+  --slab: #242f46;
+  --rule: #263044;
+  --white: #ecf0f8;
+  --dim: #a7b4cf;
+  --accent: #489cff;
+  --hover: #78b6ff;
+  --sky: #88bfff;
+  --ink: #04152e;
+  --danger: #ff7179;
+  --gutter: max(5%, (100% - 76rem) / 2);
+  --small: .9375rem;
+  background: var(--bg);
+  color: var(--white);
+  font: 500 100%/1.5 "SUITE", system-ui, sans-serif;
+}
+body, h1, h2, p { margin: 0; }
+header, main, footer { margin-inline: var(--gutter); }
+h1, h2 { font-weight: 800; line-height: 1.16; letter-spacing: -.035em; text-wrap: balance; overflow-wrap: anywhere; }
+a { color: var(--sky); text-underline-offset: .2em; }
+a:hover { color: var(--white); }
+:focus-visible { outline: 3px solid var(--sky); outline-offset: 3px; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; }
+header, header nav, header a, header button, .button {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+}
+header { min-block-size: 4.75rem; flex-wrap: wrap; }
+.logo { margin-inline-end: auto; }
+.logo img { display: block; width: 6.5rem; height: auto; }
+header a, header button {
+  min-block-size: 2.75rem;
+  font-size: var(--small);
+  color: var(--dim);
+  text-decoration: none;
+  border-radius: 2rem;
+}
+header nav a, header button { padding-inline: .875rem; }
+header nav a:hover, header button:hover { background: var(--plate); color: var(--white); }
+svg { width: 1.2em; height: 1.2em; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.button {
+  display: inline-flex;
+  justify-content: center;
+  padding: .8em 1.55em;
+  border-radius: 3rem;
+  text-decoration: none;
+  font-weight: 800;
+  background: var(--accent);
+  color: var(--ink);
+}
+.button:hover { background: var(--hover); color: var(--ink); }
+@media (prefers-reduced-motion: no-preference) {
+  .button { transition: background-color 160ms, transform 200ms cubic-bezier(.2, .9, .25, 1.4); }
+  .button:active { transform: scale(.96); }
+}
+@media (max-width: 38rem) {
+  header { min-block-size: 4rem; gap: .25rem; }
+  .logo img { width: 5rem; }
+  header nav { gap: 0; }
+  header nav a, header button { padding-inline: .55rem; }
+}

@@ -6,6 +6,7 @@
 <title>actuon - 次世代BMSプレイヤー</title>
 <meta name="description" content="actuonはWindows、macOS、Linux向けのオープンソースBMSプレイヤーで、検証済みのオンラインランキングを備えています。">
 <link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/base.css">
 <link rel="stylesheet" href="/style.css">
 <link rel="alternate" hreflang="en" href="https://actuon.app/">
 <link rel="alternate" hreflang="ko" href="https://actuon.app/ko/">
@@ -15,13 +16,15 @@
 <script src="/lang.js"></script>
 </head>
 <body>
+<a class="skip" href="#content">本文へ移動</a>
 <header>
   <a class="logo" href="/ja/"><img src="/logo.svg" alt="actuon" width="948" height="364"></a>
-  <nav>
-    <a href="https://ir.actuon.app">ランキング</a>
-    <a href="https://github.com/square3ang/actuon">ソース</a>
+  <nav aria-label="メイン">
+    <a href="https://ir.actuon.app"><svg aria-hidden="true"><use href="/icons.svg#trophy"/></svg>ランキング</a>
+    <a href="https://github.com/square3ang/actuon"><svg aria-hidden="true"><use href="/icons.svg#source"/></svg>GitHub</a>
   </nav>
-  <nav class="langs" aria-label="Language">
+  <button popovertarget="langs" aria-label="言語: 日本語"><svg aria-hidden="true"><use href="/icons.svg#language"/></svg><span>日本語</span></button>
+  <nav class="langs" id="langs" popover aria-label="言語">
     <a href="/?lang=en" hreflang="en" lang="en">English</a>
     <a href="/ko/" hreflang="ko" lang="ko">한국어</a>
     <a href="/ja/" hreflang="ja" lang="ja" aria-current="page">日本語</a>
@@ -30,23 +33,21 @@
 </header>
 <main>
   <section class="hero">
-    <div>
-      <h1>あなたとノーツの間に、何も置かない。</h1>
-      <p>次世代BMSプレイヤー。スコアもスキンも難易度表もそのままに、タイミングは正直に。</p>
-      <div class="actions">
-        <a class="button" href="https://github.com/square3ang/actuon/releases/latest">actuonをダウンロード</a>
-        <a class="link" href="https://ir.actuon.app">ランキングを見る</a>
-      </div>
-    </div>
-    <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="actuonの選曲画面: 譜面のアートワークが情報と曲ホイールの背後に広がる">
-  </section>
-
-  <section class="art">
-    <h2>曲ごとに、それぞれのアートを。</h2>
-    <div class="pair">
+    <h1 id="content" tabindex="-1">あなたとノーツの間に、<span>何も置かない。</span></h1>
+    <p>Windows、macOS、Linuxで遊べるオープンソースのBMSプレイヤー。</p>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg#download"/></svg>actuonをダウンロード</a>
+    <fieldset class="preview">
+      <legend>デモ譜面のプレビュー</legend>
+      <input type="radio" name="song" id="song0" checked>
+      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="選曲画面に表示されたTick Clockの山の写真とノーツ密度グラフ" fetchpriority="high">
+      <label for="song0" lang="en">Tick Clock</label>
+      <input type="radio" name="song" id="song1">
       <img class="screen" src="/screens/select2.webp" width="1280" height="720" loading="lazy" alt="霧の湖をアートワークにした譜面の選曲画面">
+      <label for="song1" lang="en">Green Number</label>
+      <input type="radio" name="song" id="song2">
       <img class="screen" src="/screens/select3.webp" width="1280" height="720" loading="lazy" alt="山の湖をアートワークにした譜面の選曲画面">
-    </div>
+      <label for="song2" lang="en">Kernel Time</label>
+    </fieldset>
   </section>
 
   <section class="moment">
@@ -81,7 +82,7 @@
   <section id="start" class="start">
     <h2>プレイしよう。</h2>
     <p>GPLv3の無料オープンソース。Windows、macOS、Linux向け。</p>
-    <a class="button" href="https://github.com/square3ang/actuon/releases/latest">actuonをダウンロード</a>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg#download"/></svg>actuonをダウンロード</a>
   </section>
 </main>
 <footer>
