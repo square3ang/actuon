@@ -46,7 +46,9 @@ header button::after {
   header button:hover { background: var(--slab); }
   header:has(:popover-open) button::after { transform: translateY(.1em) rotate(225deg); }
   .langs {
+    display: block;
     position: fixed;
+    z-index: 1;
     inset: 4rem var(--gutter) auto auto;
     margin: 0;
     padding: .35rem;
@@ -55,11 +57,28 @@ header button::after {
     border-radius: .9rem;
     box-shadow: 0 1rem 3rem #0006;
   }
-  .langs:not(:popover-open) { display: none; }
-  .langs:popover-open { display: block; }
+  .langs:not(:popover-open) {
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    interactivity: inert;
+  }
   .langs a { min-inline-size: 8rem; border-radius: .6rem; padding-inline: 1rem; }
   .langs a:hover { background: var(--sheet); }
   body:has(.langs:popover-open) :is(main, footer, header nav:not(.langs), .logo) { pointer-events: none; }
+  @media (prefers-reduced-motion: no-preference) {
+    /* Visibility also defers hiding in browsers that cannot transition display. */
+    .langs {
+      transition: opacity 180ms ease-in, visibility 180ms, overlay 180ms;
+      transition-behavior: allow-discrete;
+    }
+    .langs:popover-open { transition-timing-function: ease-out; }
+    .langs a { transition: min-block-size 320ms cubic-bezier(.2, .9, .25, 1.2); }
+    .langs:not(:popover-open) a {
+      min-block-size: 1.5rem;
+      transition: min-block-size 180ms ease-in;
+    }
+  }
 }
 main { display: grid; gap: clamp(4rem, 9vw, 8rem); padding-block: clamp(3rem, 5vw, 5rem) 0; }
 section { min-width: 0; }
@@ -150,8 +169,5 @@ footer, .credits { font-size: var(--small); }
 }
 @media (prefers-reduced-motion: no-preference) {
   .preview img { animation: reveal 210ms cubic-bezier(.22, 1, .36, 1); }
-  .langs:popover-open { animation: reveal 160ms ease-out; overflow: clip; }
-  .langs:popover-open a { animation: expand 320ms cubic-bezier(.2, .9, .25, 1.2); }
-  @keyframes expand { from { min-block-size: 1.5rem; } }
   @keyframes reveal { from { opacity: .35; transform: translateY(-.4rem); } }
 }
