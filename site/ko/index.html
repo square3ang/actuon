@@ -37,16 +37,16 @@
     <p>Windows, macOS, Linux에서 즐기는 오픈소스 BMS 플레이어</p>
     <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#download"/></svg>actuon 다운로드</a>
     <fieldset class="preview">
-      <legend>데모 채보 미리보기</legend>
-      <input type="radio" name="song" id="song0" checked>
-      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="선곡 화면에 표시된 Tick Clock의 산 사진과 노트 밀도 그래프" fetchpriority="high">
-      <label for="song0" lang="en">Tick Clock</label>
-      <input type="radio" name="song" id="song1">
-      <img class="screen" src="/screens/select2.webp" width="1280" height="720" loading="lazy" alt="안개 낀 호수 아트워크 채보의 곡 선택 화면">
-      <label for="song1" lang="en">Green Number</label>
-      <input type="radio" name="song" id="song2">
-      <img class="screen" src="/screens/select3.webp" width="1280" height="720" loading="lazy" alt="산속 호수 아트워크 채보의 곡 선택 화면">
-      <label for="song2" lang="en">Kernel Time</label>
+      <legend>게임 화면 미리보기</legend>
+      <input type="radio" name="screen" id="select" checked>
+      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="곡 목록과 선택한 채보의 노트 밀도 그래프" fetchpriority="high">
+      <label for="select">선곡</label>
+      <input type="radio" name="screen" id="play">
+      <img class="screen" src="/screens/play.webp" width="1280" height="720" alt="노트가 내려오는 레인과 옆에서 재생되는 BGA" fetchpriority="low">
+      <label for="play">플레이</label>
+      <input type="radio" name="screen" id="result">
+      <img class="screen" src="/screens/result.webp" width="1280" height="720" alt="AAA 랭크와 MAX 램프가 표시된 결과 화면" fetchpriority="low">
+      <label for="result">결과</label>
     </fieldset>
   </section>
 

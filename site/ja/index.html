@@ -37,16 +37,16 @@
     <p>Windows、macOS、Linuxで遊べるオープンソースのBMSプレイヤー。</p>
     <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#download"/></svg>actuonをダウンロード</a>
     <fieldset class="preview">
-      <legend>デモ譜面のプレビュー</legend>
-      <input type="radio" name="song" id="song0" checked>
-      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="選曲画面に表示されたTick Clockの山の写真とノーツ密度グラフ" fetchpriority="high">
-      <label for="song0" lang="en">Tick Clock</label>
-      <input type="radio" name="song" id="song1">
-      <img class="screen" src="/screens/select2.webp" width="1280" height="720" loading="lazy" alt="霧の湖をアートワークにした譜面の選曲画面">
-      <label for="song1" lang="en">Green Number</label>
-      <input type="radio" name="song" id="song2">
-      <img class="screen" src="/screens/select3.webp" width="1280" height="720" loading="lazy" alt="山の湖をアートワークにした譜面の選曲画面">
-      <label for="song2" lang="en">Kernel Time</label>
+      <legend>ゲーム画面のプレビュー</legend>
+      <input type="radio" name="screen" id="select" checked>
+      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="曲一覧と選択した譜面のノーツ密度グラフ" fetchpriority="high">
+      <label for="select">選曲</label>
+      <input type="radio" name="screen" id="play">
+      <img class="screen" src="/screens/play.webp" width="1280" height="720" alt="ノーツが流れるレーンとその横で再生されるBGA" fetchpriority="low">
+      <label for="play">プレイ</label>
+      <input type="radio" name="screen" id="result">
+      <img class="screen" src="/screens/result.webp" width="1280" height="720" alt="ランクAAAとMAXランプが表示されたリザルト画面" fetchpriority="low">
+      <label for="result">リザルト</label>
     </fieldset>
   </section>
 

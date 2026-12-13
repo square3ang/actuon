@@ -18,8 +18,6 @@ LANES = ["11", "12", "13", "14", "15", "18", "19"]
 # Name: keys pressed in song select (sorted by title, starting on Empty Poor), or a chart and when to shoot it.
 SHOTS = {
     "select": (["Return", "Return", "Up"], None, 12000),
-    "select2": (["Return", "Return", "Down"], None, 12000),
-    "select3": (["Return", "Return", "Down", "Down", "Down"], None, 12000),
     "play": ([], "kernel_time.bms", 26000),
     "result": ([], "kernel_time.bms", 62000),
 }

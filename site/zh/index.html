@@ -37,16 +37,16 @@
     <p>支持 Windows、macOS 和 Linux 的开源 BMS 播放器。</p>
     <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#download"/></svg>下载 actuon</a>
     <fieldset class="preview">
-      <legend>预览演示谱面</legend>
-      <input type="radio" name="song" id="song0" checked>
-      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="选曲界面显示 Tick Clock 的雪山封面和音符密度图" fetchpriority="high">
-      <label for="song0" lang="en">Tick Clock</label>
-      <input type="radio" name="song" id="song1">
-      <img class="screen" src="/screens/select2.webp" width="1280" height="720" loading="lazy" alt="选曲界面，谱面插画是雾中的湖">
-      <label for="song1" lang="en">Green Number</label>
-      <input type="radio" name="song" id="song2">
-      <img class="screen" src="/screens/select3.webp" width="1280" height="720" loading="lazy" alt="选曲界面，谱面插画是山间的湖">
-      <label for="song2" lang="en">Kernel Time</label>
+      <legend>游戏画面预览</legend>
+      <input type="radio" name="screen" id="select" checked>
+      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="曲目列表和所选谱面的音符密度图" fetchpriority="high">
+      <label for="select">选曲</label>
+      <input type="radio" name="screen" id="play">
+      <img class="screen" src="/screens/play.webp" width="1280" height="720" alt="音符沿轨道下落，旁边正在播放 BGA" fetchpriority="low">
+      <label for="play">游玩</label>
+      <input type="radio" name="screen" id="result">
+      <img class="screen" src="/screens/result.webp" width="1280" height="720" alt="显示 AAA 评级和 MAX 灯的结算界面" fetchpriority="low">
+      <label for="result">结算</label>
     </fieldset>
   </section>
 
