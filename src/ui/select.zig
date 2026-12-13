@@ -1324,6 +1324,33 @@ fn lampName(clear: u8) []const u8 {
     return if (clear == 0 or clear >= result.clear_names.len) tr("Unplayed") else result.clear_names[clear];
 }
 
+fn lampColor(clear: u8, unplayed: gfx.Color) gfx.Color {
+    return switch (std.enums.fromInt(core.types.Clear, clear) orelse .no_play) {
+        .no_play => unplayed,
+        .failed => gfx.rgb(0xffa9a1),
+        .assist_easy => gfx.rgb(0xc99aff),
+        .light_assist_easy => gfx.rgb(0xe5bcff),
+        .easy => gfx.rgb(0x83dbc1),
+        .normal => gfx.sky,
+        .hard => gfx.danger,
+        .exhard => gfx.amber,
+        .full_combo => gfx.rgb(0x96e9ff),
+        .perfect => gfx.rgb(0xffb4db),
+        .max => gfx.rgb(0xffed96),
+    };
+}
+
+test "song lamps keep their colors on selected rows and leave unplayed text neutral" {
+    try std.testing.expectEqual(gfx.dim, lampColor(255, gfx.dim));
+    try std.testing.expectEqual(gfx.white, lampColor(0, gfx.white));
+    for (1..result.clear_names.len) |i| {
+        const clear: u8 = @intCast(i);
+        const color = lampColor(clear, gfx.white);
+        try std.testing.expectEqual(color, lampColor(clear, gfx.dim));
+        for (0..i) |j| try std.testing.expect(!std.meta.eql(color, lampColor(@intCast(j), gfx.white)));
+    }
+}
+
 fn visibleRows(g: *const gfx.Gfx) usize {
     return @intFromFloat(@round((g.h / g.unit() - 261) / 76));
 }
@@ -1413,7 +1440,7 @@ fn drawWheel(a: *App, wheel_x: f32, dock_y: f32) void {
             g.textClip(text, tx + inset, sy, @max(0, tw - inset), small, sub);
             const gs = g.scaled(18);
             g.textRight(if (song.ex > 0) result.rankOf(song.ex, song.notes) else "—", right, centeredY(cy - 11 * u, 0, gs), gs, gfx.white);
-            g.textRight(lampName(song.clear), right, sy, small, sub);
+            g.textRight(lampName(song.clear), right, sy, small, lampColor(song.clear, sub));
         } else {
             const col = if (row.kind == .missing) gfx.dim else gfx.white;
             g.textClip(row.label, wheel_x + 26 * u, centeredY(cy, 0, tsize), @max(width - 90 * u, 0), tsize, col);
@@ -1572,11 +1599,7 @@ fn drawChartInfo(a: *App, wheel_x: f32, dock_y: f32) void {
     const label_right = left + g.text(label, left, ty, small, gfx.dim).w;
     const lamp = lampName(song.clear);
     const lamp_x = right - g.measure(lamp, small);
-    const lamp_col = switch (song.clear) {
-        0 => gfx.dim,
-        1 => gfx.rgb(0xffa9a1),
-        else => gfx.sky,
-    };
+    const lamp_col = lampColor(song.clear, gfx.dim);
     g.textRight(lamp, right, ty, small, lamp_col);
     if (song.clear > 1) {
         const cx = lamp_x - 14 * u;
