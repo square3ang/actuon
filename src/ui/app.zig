@@ -133,6 +133,7 @@ pub const App = struct {
     load_result: ?*Session = null,
     text: std.ArrayList(u8) = .empty,
     text_active: bool = false,
+    search_escape_held: bool = false,
     joy_axis: [32]i16 = @splat(0),
     joy_axis_at: [32]u64 = @splat(0),
     practice: practice.State = .{},
@@ -832,6 +833,15 @@ pub const App = struct {
     }
 
     fn sdlKey(a: *App, sc: u32, ts: u64, down: bool, repeat: bool) void {
+        if (sc == c.SDL_SCANCODE_ESCAPE) {
+            if (a.search_escape_held) {
+                if (!down) a.search_escape_held = false;
+                return;
+            }
+            if (repeat) return;
+            // Mouse and scripted commands have no matching keyboard release.
+            if (down and ts != 0 and a.scene == .select and a.sel.searching) a.search_escape_held = true;
+        }
         if (sc == c.SDL_SCANCODE_F12) {
             if (down and !repeat) a.shot_wanted = true;
             return;
@@ -876,7 +886,7 @@ pub const App = struct {
             }
             return;
         }
-        if (!down) return;
+        if (!down or (a.sel.quit_open and repeat)) return;
         switch (a.scene) {
             .select => select.key(a, sc),
             .result => result.key(a, sc),
@@ -936,6 +946,7 @@ pub const App = struct {
                 c.SDL_EVENT_WINDOW_FOCUS_LOST => {
                     input.focused.store(false, .release);
                     a.g.down = false;
+                    a.search_escape_held = false;
                 },
                 c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                     const down = ev.type == c.SDL_EVENT_KEY_DOWN;
@@ -1318,6 +1329,24 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, opts: Options) !void {
     // Quit during decide or loading: nothing took what the loader made.
     if (app.load_result) |loaded| loaded.destroy();
     app.dropChartImages();
+}
+
+test "F6 then Escape consumes the whole press through release" {
+    const testing = @import("testing.zig");
+    const a = try testing.open();
+    defer testing.close(a);
+    a.sdlKey(c.SDL_SCANCODE_F6, 1, true, false);
+    a.sdlKey(c.SDL_SCANCODE_F6, 2, false, false);
+    try std.testing.expect(a.sel.searching);
+    a.sdlKey(c.SDL_SCANCODE_ESCAPE, 3, true, false);
+    try std.testing.expect(a.running and !a.sel.searching and !a.text_active);
+    a.sdlKey(c.SDL_SCANCODE_ESCAPE, 4, true, true);
+    a.sdlKey(c.SDL_SCANCODE_ESCAPE, 5, true, false);
+    a.sdlKey(c.SDL_SCANCODE_ESCAPE, 6, false, false);
+    try std.testing.expect(a.running and !a.sel.quit_open);
+    a.sdlKey(c.SDL_SCANCODE_ESCAPE, 7, true, false);
+    a.sdlKey(c.SDL_SCANCODE_RETURN, 8, true, true);
+    try std.testing.expect(a.running and a.sel.quit_open);
 }
 
 test "a chart image claiming to be huge is refused before decoding" {

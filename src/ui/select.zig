@@ -142,6 +142,7 @@ pub const State = struct {
     actions_row: u8 = 0,
     options_open: bool = false,
     options_row: u8 = 0,
+    quit_open: bool = false,
 };
 
 // Option names in the order of their config values, which are beatoraja's but for HS FIX.
@@ -337,11 +338,11 @@ test "a click does not reach the list under an overlay" {
     const a = try t.open();
     defer t.close(a);
     a.g.clicked = true;
-    try std.testing.expect(!overlayClick(&a.sel, a.g.clicked));
+    try std.testing.expect(!sheetOpen(&a.sel));
     blockClickUnderOverlay(a);
     try std.testing.expect(a.g.clicked);
     a.sel.options_open = true;
-    try std.testing.expect(overlayClick(&a.sel, a.g.clicked));
+    try std.testing.expect(sheetOpen(&a.sel));
     blockClickUnderOverlay(a);
     try std.testing.expect(!a.g.clicked);
     a.sel.options_open = false;
@@ -536,6 +537,7 @@ fn rootRows(a: *App, al: std.mem.Allocator, rows: *std.ArrayList(Row)) !void {
     // Without folders, scores imported or left from removed folders still have a place.
     if (roots.len == 0) try rows.append(al, .{ .label = tr("Library"), .kind = .group });
     for (roots) |r| try rows.append(al, .{ .label = rootName(r), .kind = .group, .target = r });
+    try rows.append(al, .{ .label = tr("All songs"), .kind = .group, .id = 3 });
     try rows.append(al, .{ .label = tr("Favorites"), .kind = .group, .id = 2 });
     const st = try a.db.prepare("SELECT url,name,symbol FROM bms_table ORDER BY name");
     defer st.deinit();
@@ -1013,11 +1015,6 @@ fn sortName(i: u8) []const u8 {
 
 fn openSortDrop(a: *App) void {
     const s = &a.sel;
-    if (s.drop.open and s.drop_kind == .sort) {
-        s.drop.open = false;
-        s.drop_kind = .none;
-        return;
-    }
     for (0..sort_count) |i| s.drop_labels[i] = sortName(@intCast(i));
     s.drop_kind = .sort;
     s.drop.show(&a.g, s.drop_labels[0..sort_count], s.sort);
@@ -1026,11 +1023,6 @@ fn openSortDrop(a: *App) void {
 
 fn openModeDrop(a: *App) void {
     const s = &a.sel;
-    if (s.drop.open and s.drop_kind == .mode) {
-        s.drop.open = false;
-        s.drop_kind = .none;
-        return;
-    }
     for (mode_filters, 0..) |m, i| s.drop_labels[i] = m.name;
     s.drop_kind = .mode;
     s.drop.show(&a.g, s.drop_labels[0..mode_filters.len], s.mode_filter);
@@ -1040,11 +1032,6 @@ fn openModeDrop(a: *App) void {
 fn openReplayDrop(a: *App, replays: u8) void {
     const s = &a.sel;
     if (replays == 0) return;
-    if (s.drop.open and s.drop_kind == .replay) {
-        s.drop.open = false;
-        s.drop_kind = .none;
-        return;
-    }
     const n: usize = @min(replays, max_replays);
     for (0..n) |i| s.drop_labels[i] = i18n.bufPrint(&s.replay_label_bufs[i], "Replay: {d}/{d}", .{ i + 1, n }) catch "";
     s.drop_kind = .replay;
@@ -1054,9 +1041,7 @@ fn openReplayDrop(a: *App, replays: u8) void {
 
 fn chooseDrop(a: *App, i: usize) void {
     const s = &a.sel;
-    const kind = s.drop_kind;
-    s.drop_kind = .none;
-    switch (kind) {
+    switch (s.drop_kind) {
         .sort => {
             s.sort = @intCast(i);
             reload(a);
@@ -1095,6 +1080,22 @@ fn keyHint(g: *gfx.Gfx, label: []const u8, x: f32, cy: f32, w: f32, col: gfx.Col
     g.textCentered(label, x + w / 2, centeredY(cy, 0, g.scaled(14)), g.scaled(14), col);
 }
 
+fn shortcutButton(g: *gfx.Gfx, right: *f32, cy: f32, label: []const u8, hint: []const u8, col: gfx.Color) bool {
+    const u = g.unit();
+    const sz = g.scaled(14);
+    const kw = g.measure(hint, sz) + 14 * u;
+    const w = g.measure(label, sz) + kw + 32 * u;
+    const y = cy - 20 * u;
+    right.* -= w;
+    const x = right.*;
+    const hot = g.hit(x, y, w, 40 * u);
+    const ink = if (hot) gfx.white else col;
+    if (hot) g.round(x, y, w, 40 * u, 20 * u, if (g.down) gfx.sheet else gfx.slab);
+    _ = g.text(label, x + 12 * u, centeredY(cy, 0, sz), sz, ink);
+    keyHint(g, hint, x + w - kw - 12 * u, cy, kw, ink);
+    return g.clickIn(x, y, w, 40 * u);
+}
+
 fn drawHeader(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
@@ -1130,8 +1131,9 @@ fn drawHeader(a: *App) void {
     }
     const first_x = x;
     var first_w: f32 = 0;
-    for ([_][]const u8{ tr("All songs"), tr("Favorites"), tr("Versus") }, 0..) |label, i| {
-        const w = g.measure(label, sz) + icon_w;
+    for ([_][]const u8{ tr("Library"), tr("Favorites"), tr("Versus") }, 0..) |label, i| {
+        const label_w = g.measure(label, sz) + icon_w;
+        const w = if (i == 2) label_w + 32 * u else label_w;
         const on = i == @as(usize, @intFromBool(favorites));
         const col = if (on) gfx.accent else if (g.hit(x, 0, w, bar_h)) gfx.white else gfx.dim;
         if (i == 0) first_w = w;
@@ -1146,19 +1148,23 @@ fn drawHeader(a: *App) void {
             else => g.swords(x + 11 * u, cy, u, col),
         };
         _ = g.text(label, x + icon_w, centeredY(0, bar_h, sz), sz, col);
+        if (i == 2) keyHint(g, "V", x + label_w + 8 * u, cy, 24 * u, col);
         if (g.clickIn(x, 0, w, bar_h)) {
             if (s.searching or s.search.len != 0) clearSearch(a);
-            if (i == 2) versus.openScreen(a) else go(a, if (i == 0) .all else .favorites);
-            a.sfx(.confirm);
+            if (i == 2) {
+                versus.openScreen(a);
+            } else {
+                if (i == 0) back(a, .root) else go(a, .favorites);
+                a.sfx(.confirm);
+            }
         }
         x += w + gap * 0.6;
     }
 
     const fsiz = g.scaled(14);
-    const settings_w = g.measure(tr("Settings"), fsiz) + 22 * u;
-    const rx = g.w - gap - settings_w;
+    var rx = g.w - gap + 12 * u;
     const y = cy - 22 * u;
-    if (g.ghost(rx + 10 * u, y, settings_w, 44 * u, tr("Settings"), fsiz, gfx.dim, gfx.white)) {
+    if (shortcutButton(g, &rx, cy, tr("Settings"), "F10", gfx.dim)) {
         if (s.searching) _ = keySearching(a, c.SDL_SCANCODE_RETURN);
         key(a, c.SDL_SCANCODE_F10);
     }
@@ -1196,6 +1202,20 @@ fn drawHeader(a: *App) void {
     }
 }
 
+test "the Library tab returns from all songs to the library root" {
+    const a = try testing.open();
+    defer testing.close(a);
+    key(a, c.SDL_SCANCODE_DOWN);
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expectEqual(.all, a.sel.view);
+    var logo: gfx.Texture = .{ .w = 100, .h = 40 };
+    a.sel.logo = &logo;
+    a.g = .{ .gpa = a.arena.allocator(), .win = undefined, .max_texture = 8192, .mx = 196, .my = 32, .clicked = true };
+    drawHeader(a);
+    try std.testing.expectEqual(.root, a.sel.view);
+    try std.testing.expectEqualStrings("All songs", a.sel.rows[a.sel.cursor].label);
+}
+
 test "the Versus icon opens the lounge even on a 4:3 screen" {
     const t = @import("testing.zig");
     const a = try t.open();
@@ -1206,8 +1226,11 @@ test "the Versus icon opens the lounge even on a 4:3 screen" {
     a.sel.logo = &logo;
     // Without fonts the tabs are only as wide as their icons.
     a.g = .{ .gpa = a.arena.allocator(), .win = undefined, .max_texture = 8192, .w = 960, .mx = 268, .my = 36, .clicked = true };
+    a.sfx_ready.store(true, .release);
+    const slot = a.sfx_slot;
     drawHeader(a);
     try std.testing.expectEqual(.versus, a.scene);
+    try std.testing.expectEqual(slot + 1, a.sfx_slot);
     for (a.g.batch.verts.items) |v| {
         if (@abs(v.x - a.g.mx) < 11 and @abs(v.y - a.g.my) < 11) return;
     }
@@ -1247,9 +1270,12 @@ fn drawCollection(a: *App, x: f32, w: f32) void {
     var buf: [64]u8 = undefined;
     const sort = i18n.bufPrint(&buf, "Sort: {s}", .{sortName(s.sort)}) catch sortName(s.sort);
     for ([_][]const u8{ sort, mode_filters[s.mode_filter].name }, 0..) |label, i| {
-        const bw = g.measure(label, sz) + (if (i == 0) @as(f32, 70) else 44) * u;
+        const hint = if (i == 0) (if (a.cfg.beatoraja_select) "2" else "F4") else "1";
+        const kw = g.measure(hint, sz) + 14 * u;
+        const bw = g.measure(label, sz) + kw + (if (i == 0) @as(f32, 78) else 52) * u;
         const bx = right - bw;
-        const open = s.drop.open and (if (i == 0) s.drop_kind == .sort else s.drop_kind == .mode);
+        const active = if (i == 0) s.drop_kind == .sort else s.drop_kind == .mode;
+        const open = s.drop.open and active;
         if (open) s.drop.anchor(y, h + 4 * u, right);
         const col = if (open or (i == 1 and s.mode_filter != 0)) gfx.sky else gfx.white;
         g.round(bx, y, bw, h, h / 2, if (g.hit(bx, y, bw, h)) gfx.slab else gfx.plate);
@@ -1260,8 +1286,9 @@ fn drawCollection(a: *App, x: f32, w: f32) void {
                 g.stroke(bx + 16 * u, ly, bx + 28 * u - offset, ly, 1.5 * u, col);
             }
         }
-        g.textRight(label, right - 32 * u, centeredY(y, h, sz), sz, col);
-        g.chevron(right - 18 * u, y + h / 2, 9 * u, 1.5 * u, col);
+        g.textRight(label, right - 40 * u - kw, centeredY(y, h, sz), sz, col);
+        keyHint(g, hint, right - 32 * u - kw, y + h / 2, kw, gfx.dim);
+        s.drop.chevron(g, active, right - 18 * u, y + h / 2, 9 * u, 1.5 * u, col);
         if (g.clickIn(bx, y, bw, h)) {
             if (i == 0) openSortDrop(a) else openModeDrop(a);
         }
@@ -1657,10 +1684,10 @@ fn drawDock(a: *App, dock_y: f32) void {
         return;
     }
 
-    const compact = g.w < 1000 * u;
+    const compact = g.w < 1150 * u;
     const opt_label = if (compact) tr("Options") else tr("Play Options");
     const opt_sz = g.scaled(if (compact) 15 else 17);
-    const opt_w = g.measure(opt_label, opt_sz) + 74 * u;
+    const opt_w = g.measure(opt_label, opt_sz) + 108 * u;
     const opt_h = 54 * u;
     const opt_x = g.w * 0.04;
     const opt_y = dock_y + (bar_h - opt_h) / 2;
@@ -1674,6 +1701,7 @@ fn drawDock(a: *App, dock_y: f32) void {
         g.ring(cx, ly, 3.6 * u, 1.6 * u, 0, std.math.tau, gfx.white);
     }
     _ = g.text(opt_label, opt_x + 52 * u, centeredY(opt_y, opt_h, opt_sz), opt_sz, gfx.white);
+    keyHint(g, "O", opt_x + opt_w - 46 * u, cy, 24 * u, gfx.dim);
     if (g.clickIn(opt_x, opt_y, opt_w, opt_h)) a.click_key = c.SDL_SCANCODE_O;
 
     const song = selectedSong(s);
@@ -1694,26 +1722,18 @@ fn drawDock(a: *App, dock_y: f32) void {
 
     var hint_rx = bx - 12 * u;
     const hsz = g.scaled(14);
-    const hy = cy - 20 * u;
     if (song) |sg| {
-        const tab_label = tr("Tab Actions");
-        const tab_w = g.measure(tab_label, hsz) + 24 * u;
-        hint_rx -= tab_w;
-        if (g.ghost(hint_rx, hy, tab_w, 40 * u, tab_label, hsz, gfx.dim, gfx.white)) a.click_key = c.SDL_SCANCODE_TAB;
+        if (shortcutButton(g, &hint_rx, cy, tr("Actions"), "Tab", gfx.dim)) a.click_key = c.SDL_SCANCODE_TAB;
         const replays = replaysOf(a, sg.sha256);
         if (replays > 0) {
             var rep_buf: [48]u8 = undefined;
             const rep_label = i18n.bufPrint(&rep_buf, "Replay: {d}/{d}", .{ replaySlot(s.replay_slot, replays) + 1, replays }) catch "";
-            const rep_w = g.measure(rep_label, hsz) + 24 * u;
-            if (s.drop.open and s.drop_kind == .replay) s.drop.anchor(hy, 40 * u, hint_rx);
-            hint_rx -= rep_w;
-            if (g.ghost(hint_rx, hy, rep_w, 40 * u, rep_label, hsz, gfx.sky, gfx.white)) openReplayDrop(a, replays);
+            if (s.drop.open and s.drop_kind == .replay) s.drop.anchor(cy - 20 * u, 40 * u, hint_rx);
+            if (shortcutButton(g, &hint_rx, cy, rep_label, "4", gfx.sky)) openReplayDrop(a, replays);
         }
     } else {
-        const esc_label = tr("Esc Back");
-        const esc_w = g.measure(esc_label, hsz) + 24 * u;
-        hint_rx -= esc_w;
-        if (g.ghost(hint_rx, hy, esc_w, 40 * u, esc_label, hsz, gfx.dim, gfx.white)) a.click_key = c.SDL_SCANCODE_ESCAPE;
+        const esc_label = if (s.view == .root and !s.searching and s.search.len == 0 and !a.versus.picking) tr("Quit") else tr("Back");
+        if (shortcutButton(g, &hint_rx, cy, esc_label, "Esc", gfx.dim)) a.click_key = c.SDL_SCANCODE_ESCAPE;
     }
 
     var green_buf: [16]u8 = undefined;
@@ -1725,9 +1745,11 @@ fn drawDock(a: *App, dock_y: f32) void {
         .{ .label = tr("Green number"), .value = std.fmt.bufPrint(&green_buf, "{d} ms", .{cfg.green_ms}) catch "", .row = 5 },
         .{ .label = tr("Autoplay"), .value = if (s.autoplay) "ON" else "OFF", .row = null },
     };
-    var x = opt_x + opt_w + 20 * u;
+    const inset = if (hint_rx - opt_x - opt_w < 560 * u) 8 * u else 16 * u;
+    var x = opt_x + opt_w + inset + 4 * u;
     for (segs) |seg| {
-        const seg_w = @max(g.measure(seg.label, hsz), g.measure(seg.value, opt_sz)) + 32 * u;
+        const value_w = g.measure(seg.value, opt_sz);
+        const seg_w = @max(g.measure(seg.label, hsz), if (seg.row == null) value_w + 38 * u else value_w) + 2 * inset;
         if (x + seg_w > hint_rx) break;
         if (g.hit(x, opt_y, seg_w, opt_h)) g.round(x, opt_y, seg_w, opt_h, 12 * u, gfx.slab);
         if (g.clickIn(x, opt_y, seg_w, opt_h)) {
@@ -1741,8 +1763,10 @@ fn drawDock(a: *App, dock_y: f32) void {
             }
         }
         const auto_on = seg.row == null and s.autoplay;
-        _ = g.text(seg.label, x + 16 * u, centeredY(cy - 13 * u, 0, hsz), hsz, if (auto_on) gfx.sky else gfx.dim);
-        _ = g.text(seg.value, x + 16 * u, centeredY(cy + 12 * u, 0, opt_sz), opt_sz, if (auto_on) gfx.sky else gfx.white);
+        const col = if (auto_on) gfx.sky else gfx.dim;
+        _ = g.text(seg.label, x + inset, centeredY(cy - 13 * u, 0, hsz), hsz, col);
+        _ = g.text(seg.value, x + inset, centeredY(cy + 12 * u, 0, opt_sz), opt_sz, if (auto_on) gfx.sky else gfx.white);
+        if (seg.row == null) keyHint(g, "F5", x + inset + value_w + 8 * u, cy + 12 * u, 30 * u, col);
         x += seg_w;
     }
 }
@@ -1799,22 +1823,21 @@ fn tickBoard(a: *App, now_ms: u64) void {
     a.select_state.ir_board = s.board;
 }
 
-fn overlayClick(s: *const State, clicked: bool) bool {
-    return (s.actions_open or s.options_open or s.query != null) and clicked;
+fn sheetOpen(s: *const State) bool {
+    return s.actions_open or s.options_open or s.query != null or s.quit_open;
 }
 
 fn blockClickUnderOverlay(a: *App) void {
-    if (a.practice.open or overlayClick(&a.sel, a.g.clicked)) a.g.clicked = false;
+    if (a.practice.open or sheetOpen(&a.sel)) a.g.clicked = false;
 }
 
 pub fn draw(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
-    const overlay_click = overlayClick(s, g.clicked);
-    if (!s.actions_open and !s.options_open and s.query == null) s.sheet_at = c.SDL_GetTicks();
+    const overlay_click = g.clicked and sheetOpen(s);
+    if (!sheetOpen(s)) s.sheet_at = c.SDL_GetTicks();
     blockClickUnderOverlay(a);
-    const drop_click = s.drop.open and g.clicked;
-    if (drop_click) g.clicked = false;
+    const drop_click = s.drop.capture(g);
     tickScan(a);
     s.status_fade.tick(&s.status, c.SDL_GetTicks());
     tickDownload(a);
@@ -1841,19 +1864,22 @@ pub fn draw(a: *App) void {
     }
     tickBoard(a, c.SDL_GetTicks());
     updatePreview(a);
-    if (a.select_skin != null) return drawSkinned(a, overlay_click);
-    tickJacket(a, if (s.cursor < s.rows.len) s.rows[s.cursor].artwork() else null);
-    drawChartInfo(a, wheel_x, dock_y);
-    drawDock(a, dock_y);
-    drawStatusPill(a);
-    drawPanel(a);
+    if (a.select_skin != null) {
+        drawSkinned(a);
+    } else {
+        tickJacket(a, if (s.cursor < s.rows.len) s.rows[s.cursor].artwork() else null);
+        drawChartInfo(a, wheel_x, dock_y);
+        drawDock(a, dock_y);
+        drawStatusPill(a);
+        drawPanel(a);
+    }
+    g.hits_blocked = false;
     drawActions(a, overlay_click);
     drawQuickOptions(a, overlay_click);
     drawQuery(a, overlay_click);
-    if (s.drop.open) {
-        if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
-        if (!s.drop.open) s.drop_kind = .none;
-    }
+    if (s.quit_open) return drawQuit(a, overlay_click);
+    if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
+    if (!s.drop.open and s.drop.closed_at == null) s.drop_kind = .none;
 }
 
 const actions_count = 7;
@@ -1938,6 +1964,32 @@ fn sheet(a: *App, label: []const u8, x: f32, w: f32, h: f32) f32 {
 fn dismissSheet(g: *gfx.Gfx, x: f32, y: f32, w: f32, h: f32) bool {
     const u = g.unit();
     return !g.hit(x, y, w, h) or g.hit(x + w - 56 * u, y + 12 * u, 40 * u, 40 * u);
+}
+
+fn drawQuit(a: *App, click: bool) void {
+    const g = &a.g;
+    const u = g.unit();
+    const w = @min(432 * u, g.w - 24 * u);
+    const h = 152 * u;
+    const x = (g.w - w) / 2;
+    const y = sheet(a, tr("Quit the game?"), x, w, h);
+    if (click and dismissSheet(g, x, y, w, h)) return key(a, c.SDL_SCANCODE_ESCAPE);
+    const bw = (w - 60 * u) / 2;
+    const by = y + 76 * u;
+    const size = g.scaled(17);
+    for ([_][]const u8{ tr("Cancel"), tr("Quit") }, 0..) |label, i| {
+        const quit = i == 1;
+        const bx = if (quit) x + w - 24 * u - bw else x + 24 * u;
+        const hover = g.hit(bx, by, bw, 52 * u);
+        const fill = if (quit) (if (hover) gfx.hover else gfx.accent) else if (hover) gfx.slab else gfx.plate;
+        const col = if (quit) gfx.ink else gfx.white;
+        g.round(bx, by, bw, 52 * u, 15 * u, fill);
+        const kw = if (quit) 50 * u else 38 * u;
+        const tx = bx + (bw - g.measure(label, size) - kw - 12 * u) / 2;
+        const tw = g.text(label, tx, centeredY(by, 52 * u, size), size, col).w;
+        keyHint(g, if (quit) "Enter" else "Esc", tx + tw + 12 * u, by + 26 * u, kw, col);
+        if (click and hover) return key(a, if (quit) c.SDL_SCANCODE_RETURN else c.SDL_SCANCODE_ESCAPE);
+    }
 }
 
 fn drawActions(a: *App, click: bool) void {
@@ -2263,7 +2315,7 @@ fn fillSkinState(a: *App) void {
 }
 
 /// Search, status and the IR ranking have no place in a skin, so they are drawn here.
-fn drawSkinned(a: *App, overlay_click: bool) void {
+fn drawSkinned(a: *App) void {
     const g = &a.g;
     const s = &a.sel;
     const song = selectedSong(s);
@@ -2320,9 +2372,6 @@ fn drawSkinned(a: *App, overlay_click: bool) void {
         g.textClip(s.status, 26 * u, 19 * u, g.w - 52 * u, g.scaled(14), gfx.sky);
     }
     if (s.rows.len == 0) g.textCentered(if (a.cfg.roots.len == 0) (if (a.cfg.beatoraja_select) tr("No library folders yet. Press 6 to add one.") else tr("No library folders yet. Press F10 to add one.")) else if (s.search.len > 0) tr("No charts match.") else tr("Nothing here."), g.w * 0.72, g.h * 0.48, g.scaled(16), gfx.white);
-    drawActions(a, overlay_click);
-    drawQuickOptions(a, overlay_click);
-    drawQuery(a, overlay_click);
 }
 
 fn drawQuery(a: *App, click: bool) void {
@@ -2389,7 +2438,7 @@ fn setFolder(a: *App, f: []const u8) void {
 fn go(a: *App, view: View) void {
     if (a.sel.view != view) {
         a.sel.page_at = c.SDL_GetTicks();
-        a.sel.page_direction = if (a.sel.view == .favorites and view == .all) -1 else 1;
+        a.sel.page_direction = 1;
     }
     a.sel.view = view;
     a.sel.cursor = 0;
@@ -2404,7 +2453,8 @@ fn back(a: *App, view: View) void {
     for (s.rows, 0..) |row, i| {
         const opened = switch (from) {
             .favorites => row.kind == .group and row.id == 2,
-            .root, .all => false,
+            .root => false,
+            .all => row.kind == .group and row.id == 3,
             .library => row.kind == .group and row.id == 0 and std.mem.eql(u8, row.target, s.library_root),
             .courses => row.kind == .group and row.id == 1,
             .folder => row.kind == .folder and std.mem.eql(u8, row.target, s.folder),
@@ -2800,6 +2850,7 @@ fn openRow(a: *App) void {
             go(a, switch (row.id) {
                 1 => .courses,
                 2 => .favorites,
+                3 => .all,
                 else => .library,
             });
         },
@@ -2832,7 +2883,8 @@ fn goBack(a: *App) void {
         reload(a);
     } else switch (s.view) {
         .root => if (a.versus.picking) versus.stopPicking(a) else {
-            a.running = false;
+            s.quit_open = true;
+            s.pad_scroll = 0;
         },
         .library, .courses, .table, .favorites, .all => back(a, .root),
         .folder => back(a, .library),
@@ -3012,6 +3064,11 @@ pub fn pad(a: *App, code: u16, down: bool, repeat: bool) bool {
         return false;
     }
     const bound = at != null or is_start or is_select;
+    if (s.quit_open) {
+        if (code == c.SDL_SCANCODE_ESCAPE or code == c.SDL_SCANCODE_RETURN) return false;
+        if (down and !repeat) if (at) |i| if (overlayKey(i)) |sc| key(a, sc);
+        return bound;
+    }
     // Unbound keys go on to select.key, so Esc, Enter and the arrows still work here.
     if (a.practice.open) {
         s.pad_scroll = 0;
@@ -3114,11 +3171,21 @@ fn tickPadScroll(a: *App, now_ms: u64) void {
 
 pub fn key(a: *App, sc: u32) void {
     const s = &a.sel;
+    if (s.quit_open) {
+        switch (sc) {
+            c.SDL_SCANCODE_ESCAPE => {
+                s.quit_open = false;
+                a.sfx(.back);
+            },
+            c.SDL_SCANCODE_RETURN => a.running = false,
+            else => {},
+        }
+        return;
+    }
     if (a.practice.open) return practice.key(a, sc);
     if (s.query != null) return keyQuery(a, sc);
     if (s.drop.open) {
         if (s.drop.key(a, sc)) |i| chooseDrop(a, i);
-        if (!s.drop.open) s.drop_kind = .none;
         return;
     }
     if (s.actions_open) return keyActions(a, sc);
@@ -3225,7 +3292,7 @@ test "each library folder is its own row and lists only what it holds" {
     defer testing.close(a);
     a.cfg.roots = &.{ "/a", "/b", "/a/inner" };
     reload(a);
-    try expectRows(a, &.{ "a", "b", "Favorites", "Table", "Courses" });
+    try expectRows(a, &.{ "a", "b", "All songs", "Favorites", "Table", "Courses" });
     key(a, c.SDL_SCANCODE_DOWN);
     key(a, c.SDL_SCANCODE_RETURN);
     try expectRows(a, &.{"Delta  (1)"});
@@ -3246,6 +3313,7 @@ test "all songs keeps each chart's own artwork, even for shared file names" {
     try std.testing.expect(a.sel.rows[3].artwork() == null);
     key(a, c.SDL_SCANCODE_ESCAPE);
     try std.testing.expectEqual(.root, a.sel.view);
+    key(a, c.SDL_SCANCODE_UP);
     key(a, c.SDL_SCANCODE_RETURN);
     try std.testing.expectEqualStrings("cover.png", a.sel.rows[0].artwork().?.name);
     try std.testing.expect(selectedSong(&a.sel) == null);
@@ -3284,7 +3352,7 @@ test "a chart's folder opened from another library folder goes back to its own" 
 test "enter walks into folders and escape comes back to the row it opened" {
     const a = try testing.open();
     defer testing.close(a);
-    try expectRows(a, &.{ "Library", "Favorites", "Table", "Courses" });
+    try expectRows(a, &.{ "Library", "All songs", "Favorites", "Table", "Courses" });
     key(a, c.SDL_SCANCODE_RETURN);
     try std.testing.expectEqual(.library, a.sel.view);
     try expectRows(a, &.{ "Alpha  (3)", "Delta  (1)" });
@@ -3300,12 +3368,37 @@ test "enter walks into folders and escape comes back to the row it opened" {
     try std.testing.expectEqual(@as(usize, 0), a.sel.cursor);
     try std.testing.expect(a.running);
     key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expect(a.running and a.sel.quit_open);
+    key(a, c.SDL_SCANCODE_F6);
+    try std.testing.expect(!a.sel.searching);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expect(a.running and !a.sel.quit_open);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    key(a, c.SDL_SCANCODE_RETURN);
+    try std.testing.expect(!a.running);
+}
+
+test "the quit prompt takes clicks and pad input before the library" {
+    const a = try testing.open();
+    defer testing.close(a);
+    a.cfg.beatoraja_select = true;
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    a.g.clicked = true;
+    blockClickUnderOverlay(a);
+    try std.testing.expect(!a.g.clicked);
+    try std.testing.expect(pad(a, a.cfg.p1[0], true, true));
+    try std.testing.expect(a.running and a.sel.quit_open);
+    try std.testing.expect(pad(a, a.cfg.p1[1], true, false));
+    try std.testing.expect(a.running and !a.sel.quit_open);
+    key(a, c.SDL_SCANCODE_ESCAPE);
+    try std.testing.expect(pad(a, a.cfg.p1[0], true, false));
     try std.testing.expect(!a.running);
 }
 
 test "a table opens by level and lists charts the library lacks" {
     const a = try testing.open();
     defer testing.close(a);
+    key(a, c.SDL_SCANCODE_DOWN);
     key(a, c.SDL_SCANCODE_DOWN);
     key(a, c.SDL_SCANCODE_DOWN);
     key(a, c.SDL_SCANCODE_RETURN);
@@ -3336,7 +3429,7 @@ test "a table opens by level and lists charts the library lacks" {
     try std.testing.expectEqual(.table, a.sel.view);
     key(a, c.SDL_SCANCODE_ESCAPE);
     try std.testing.expectEqual(.root, a.sel.view);
-    try std.testing.expectEqual(@as(usize, 2), a.sel.cursor);
+    try std.testing.expectEqual(@as(usize, 3), a.sel.cursor);
 }
 
 test "a chart opened from a table names that table, not the first listing it" {
@@ -3364,7 +3457,7 @@ test "the courses row lists courses by table" {
     try std.testing.expectEqual(.courses, a.sel.view);
     try expectRows(a, &.{"Table: Dan"});
     key(a, c.SDL_SCANCODE_ESCAPE);
-    try std.testing.expectEqual(@as(usize, 3), a.sel.cursor);
+    try std.testing.expectEqual(@as(usize, 4), a.sel.cursor);
 }
 
 test "play options are set in settings, number keys change them only under beatoraja controls" {
@@ -3754,14 +3847,14 @@ test "escape drops a search before it leaves the view" {
     try expectRows(a, &.{"Delta"});
     key(a, c.SDL_SCANCODE_ESCAPE);
     try std.testing.expect(a.running);
-    try expectRows(a, &.{ "Library", "Favorites", "Table", "Courses" });
+    try expectRows(a, &.{ "Library", "All songs", "Favorites", "Table", "Courses" });
     key(a, c.SDL_SCANCODE_F6);
     a.gpa.free(a.sel.search);
     a.sel.search = try a.gpa.dupe(u8, "elt");
     reload(a);
     key(a, c.SDL_SCANCODE_ESCAPE);
     try std.testing.expect(!a.sel.searching);
-    try expectRows(a, &.{ "Library", "Favorites", "Table", "Courses" });
+    try expectRows(a, &.{ "Library", "All songs", "Favorites", "Table", "Courses" });
 }
 
 test "a chart's ranking is asked for once the cursor rests, and only when signed in" {
@@ -3883,6 +3976,14 @@ test "Tab opens song actions only on a song row and toggles favorite" {
     key(a, c.SDL_SCANCODE_RETURN);
     try std.testing.expect(!a.sel.actions_open);
     try std.testing.expect(a.sel.rows[a.sel.cursor].song.?.favorite);
+}
+
+test "clicking the O hint sends the play options shortcut" {
+    const a = try testing.open();
+    defer testing.close(a);
+    a.g = .{ .gpa = a.arena.allocator(), .win = undefined, .max_texture = 8192, .mx = 121, .my = 680, .clicked = true };
+    drawDock(a, 640);
+    try std.testing.expect(a.click_key == c.SDL_SCANCODE_O);
 }
 
 test "O opens quick play options and adjusts values" {

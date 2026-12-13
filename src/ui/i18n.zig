@@ -359,6 +359,10 @@ const rows = [_]Row{
     .{ "P Practice", "P 연습", "P 練習", "P 练习" },
     .{ "F Favorite", "F 즐겨찾기", "F お気に入り", "F 收藏" },
     .{ "Esc Back", "Esc 뒤로", "Esc 戻る", "Esc 返回" },
+    .{ "Back", "뒤로", "戻る", "返回" },
+    .{ "Quit the game?", "게임을 종료할까요?", "ゲームを終了しますか？", "要退出游戏吗？" },
+    .{ "Cancel", "취소", "キャンセル", "取消" },
+    .{ "Quit", "종료", "終了", "退出" },
     .{ "{s} Open", "{s} 열기", "{s} 開く", "{s} 打开" },
     .{ "{s} Auto", "{s} 오토", "{s} オート", "{s} 自动" },
     .{ "{s} Replay", "{s} 리플레이", "{s} リプレイ", "{s} 回放" },
@@ -505,7 +509,7 @@ const rows = [_]Row{
     .{ "Autoplay", "오토플레이", "オートプレイ", "自动演奏" },
     .{ "Assist options...", "어시스트 옵션...", "アシストオプション...", "辅助选项..." },
     .{ "All settings...", "전체 설정...", "すべての設定...", "全部设置..." },
-    .{ "Tab Actions", "Tab 메뉴", "Tab メニュー", "Tab 操作" },
+    .{ "Actions", "메뉴", "メニュー", "操作" },
     .{ "Left/Right changes values. Enter selects. Esc closes.", "좌우로 값을 바꾸고 Enter로 선택해요. Esc로 닫아요.", "左右で変更、Enterで決定、Escで閉じます。", "左右键调整，Enter 确认，Esc 关闭。" },
 };
 

@@ -21,6 +21,7 @@ SCREENS = {
     "select_songs": (["Return", "Return", "Down"], [], EXACT),
     "select_options": (["F4", "F5"], [], EXACT),
     "select_search": (["F6"], [], EXACT),
+    "select_quit": (["Escape"], [], EXACT),
     "select_courses": (["Up", "Return"], [], EXACT),
     "select_ir": (["F9"], [], EXACT),
     "settings_tabs": (tab(0), [], EXACT),

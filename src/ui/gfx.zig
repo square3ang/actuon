@@ -59,6 +59,10 @@ pub fn fade(ms: u64) f32 {
     return if (ms >= 190) 1 else spring(ms, 1, 1600);
 }
 
+pub fn fastFade(ms: u64) f32 {
+    return if (ms >= 125) 1 else spring(ms, 1, 3800);
+}
+
 test "only spatial springs overshoot, then settle" {
     try std.testing.expectEqual(@as(f32, 0), fast(0));
     try std.testing.expectEqual(@as(f32, 0), space(0));
@@ -71,6 +75,8 @@ test "only spatial springs overshoot, then settle" {
     try std.testing.expectEqual(@as(f32, 0), fade(0));
     for (0..190) |ms| try std.testing.expect(fade(ms) < fade(ms + 1));
     try std.testing.expectEqual(@as(f32, 1), fade(190));
+    for (0..125) |ms| try std.testing.expect(fastFade(ms) < fastFade(ms + 1));
+    try std.testing.expectEqual(@as(f32, 1), fastFade(125));
 }
 
 // SUITE covers Latin and Hangul; Noto Sans CJK is built in for kana and hanzi.
@@ -360,6 +366,7 @@ pub const Gfx = struct {
     offset_y: f32 = 0,
     down: bool = false,
     clicked: bool = false,
+    hits_blocked: bool = false,
     right_clicked: bool = false,
     wheel: f32 = 0,
 
@@ -1076,7 +1083,7 @@ pub const Gfx = struct {
     }
 
     pub fn hit(g: *const Gfx, x: f32, y: f32, w: f32, h: f32) bool {
-        return g.mx >= x and g.mx < x + w and g.my >= y and g.my < y + h;
+        return !g.hits_blocked and g.mx >= x and g.mx < x + w and g.my >= y and g.my < y + h;
     }
 
     const Slide = struct {

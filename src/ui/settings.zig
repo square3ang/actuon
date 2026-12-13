@@ -660,9 +660,10 @@ fn drawDropValue(a: *App, it: Item, x: f32, right: f32, y: f32, h: f32, value: [
     const u = g.unit();
     const ty = y + (h - 22 * u) / 2;
     const w = @min(g.measure(value, g.scaled(16)), right - x - 330 * u);
-    g.chevron(right - 6 * u, y + h / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
+    const active = a.set.drop_for == it;
+    a.set.drop.chevron(g, active, right - 6 * u, y + h / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
     g.textClip(value, right - 30 * u - w, ty, w, g.scaled(16), gfx.white);
-    if (a.set.drop.open and a.set.drop_for == it) a.set.drop.anchor(y, h, right);
+    if (active and a.set.drop.open) a.set.drop.anchor(y, h, right);
     if (g.clickIn(right - 38 * u - w, y, w + 46 * u, h)) openDrop(a, it);
 }
 
@@ -1013,7 +1014,7 @@ fn drawNav(a: *App, current: Section, nav_w: f32) void {
         if (g.clickIn(14 * u, sy, nav_w, 38 * u)) {
             a.sfx(.confirm);
             if (sec != .skin) skinconf.close(a);
-            a.skinslots.drop.open = false;
+            a.skinslots.drop = .{};
             s.cursor = firstOf(a, sec);
             s.inside = true;
             s.dragging = null;
@@ -1104,8 +1105,7 @@ pub fn draw(a: *App) void {
     if (select.tickTables(a)) say(a, "{s}", .{a.sel.status});
     if (!g.down or s.drop.open or s.editing != null or s.capture_slot != null) s.dragging = null;
     const current = items[s.cursor].section();
-    const drop_click = (s.drop.open or a.skinslots.drop.open) and g.clicked;
-    if (drop_click) g.clicked = false;
+    const drop_click = s.drop.capture(g) or a.skinslots.drop.capture(g);
     const nav_w = 196 * u;
     drawNav(a, current, nav_w);
     const px = 14 * u + nav_w + 14 * u;
@@ -1129,12 +1129,9 @@ pub fn draw(a: *App) void {
     slide.end(g);
     if (s.section_direction != 0) g.fadeIn(px, 0, g.w - px, help_y, age, 155);
     drawHelp(a, help_y);
-    if (s.drop.open) {
-        if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
-    }
-    if (a.skinslots.drop.open) {
-        if (a.skinslots.drop.draw(a, drop_click)) |i| skinslots.choose(a, i);
-    }
+    g.hits_blocked = false;
+    if (s.drop.draw(a, drop_click)) |i| chooseDrop(a, i);
+    if (a.skinslots.drop.draw(a, drop_click)) |i| skinslots.choose(a, i);
 }
 
 fn flagOf(cfg: *config.Config, it: Item) ?*bool {

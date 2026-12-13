@@ -241,9 +241,10 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         const right = rx + rw - 14 * u;
         const val = defaultName(a);
         const w = @min(g.measure(val, g.scaled(16)), @max(rw - 240 * u, 60 * u));
-        g.chevron(right - 6 * u, y + rh / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
+        const active = a.set.drop_for == .skin;
+        a.set.drop.chevron(g, active, right - 6 * u, y + rh / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
         g.textClip(val, right - 26 * u - w, ty, w, g.scaled(16), gfx.white);
-        if (a.set.drop.open and a.set.drop_for == .skin) a.set.drop.anchor(y, rh, right);
+        if (active and a.set.drop.open) a.set.drop.anchor(y, rh, right);
         if (g.clickIn(right - 34 * u - w, y, w + 42 * u, rh)) {
             s.row = 0;
             a.set.inside = true;
@@ -309,8 +310,9 @@ pub fn drawInline(a: *App, px: f32, pw: f32, help_y: f32) void {
         else if (std.mem.eql(u8, v, config.builtin_skin)) tr("Built-in") else shown(&buf, v);
         const vw = @min(g.measure(value, g.scaled(16)), @max(right - (rx + 180 * u), 60 * u));
         g.textClip(value, right - 22 * u - vw, ty, vw, g.scaled(16), if (on) gfx.white else gfx.dim);
-        g.chevron(right - 6 * u, y + rh / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
-        if (s.drop.open and s.drop_slot == i) s.drop.anchor(y, rh, right);
+        const active = s.drop_slot == i;
+        s.drop.chevron(g, active, right - 6 * u, y + rh / 2, 11 * u, 2 * u, if (on) gfx.accent else gfx.dim);
+        if (active and s.drop.open) s.drop.anchor(y, rh, right);
 
         if (g.clickIn(right - 30 * u - vw, y, vw + 36 * u, rh)) {
             s.row = i + 1;
