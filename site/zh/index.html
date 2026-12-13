@@ -7,7 +7,7 @@
 <meta name="description" content="actuon 是一款面向 Windows、macOS 和 Linux 的开源 BMS 播放器，提供经过验证的在线排名。">
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/base.css?v=be9424ef">
-<link rel="stylesheet" href="/style.css?v=9a4aa9d5">
+<link rel="stylesheet" href="/style.css?v=93f29328">
 <link rel="alternate" hreflang="en" href="https://actuon.app/">
 <link rel="alternate" hreflang="ko" href="https://actuon.app/ko/">
 <link rel="alternate" hreflang="ja" href="https://actuon.app/ja/">
@@ -19,12 +19,11 @@
 <a class="skip" href="#content">跳至正文</a>
 <header>
   <a class="logo" href="/zh/"><img src="/logo.svg" alt="actuon" width="948" height="364"></a>
-  <nav class="tabs" aria-label="主菜单">
-    <a aria-current="page" href="#content"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#library"/></svg>游戏</a>
-    <a href="https://ir.actuon.app"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#trophy"/></svg>排名</a>
-    <a class="source" href="https://github.com/square3ang/actuon"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#source"/></svg><span>GitHub</span></a>
+  <nav aria-label="主菜单">
+    <a href="https://ir.actuon.app"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#trophy"/></svg>排名</a>
+    <a href="https://github.com/square3ang/actuon"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#source"/></svg>GitHub</a>
   </nav>
-  <button popovertarget="langs" aria-controls="langs" aria-label="语言: 简体中文"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#language"/></svg><span>简体中文</span></button>
+  <button popovertarget="langs" aria-label="语言: 简体中文"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#language"/></svg><span>简体中文</span></button>
   <nav class="langs" id="langs" popover aria-label="语言">
     <a href="/?lang=en" hreflang="en" lang="en">English</a>
     <a href="/ko/" hreflang="ko" lang="ko">한국어</a>
@@ -32,71 +31,24 @@
     <a href="/zh/" hreflang="zh" lang="zh-Hans" aria-current="page">简体中文</a>
   </nav>
 </header>
-<main id="content" tabindex="-1">
-  <section class="library">
-    <div class="details">
-      <div class="cover">
-        <img class="song0" src="/screens/tick_clock.webp" alt="" fetchpriority="high">
-        <img class="song1" src="/screens/green_number.webp" alt="">
-        <img class="song2" src="/screens/kernel_time.webp" alt="">
-        <h1>你与音符之间，别无他物。</h1>
-        <p>开源 BMS 播放器</p>
-      </div>
-      <div class="track song0">
-        <div class="stats">
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#keys"/></svg>7K</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#pulse"/></svg>180 BPM</span>
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#notes"/></svg>796 音符</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#clock"/></svg>0:54</span>
-        </div>
-        <div class="density"><strong lang="en">Tick Clock</strong><img src="/screens/select-density.webp" width="218" height="44" alt=""></div>
-      </div>
-      <div class="track song1">
-        <div class="stats">
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#keys"/></svg>7K</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#pulse"/></svg>150 BPM</span>
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#notes"/></svg>755 音符</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#clock"/></svg>1:05</span>
-        </div>
-        <div class="density"><strong lang="en">Green Number</strong><img src="/screens/select2-density.webp" width="218" height="44" alt=""></div>
-      </div>
-      <div class="track song2">
-        <div class="stats">
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#keys"/></svg>7K</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#pulse"/></svg>200 BPM</span>
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#notes"/></svg>1,224 音符</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#clock"/></svg>0:49</span>
-        </div>
-        <div class="density"><strong lang="en">Kernel Time</strong><img src="/screens/select3-density.webp" width="218" height="44" alt=""></div>
-      </div>
-    </div>
-    <div class="wheel">
-      <h2 id="demos">演示谱面</h2>
-      <div class="tracks" role="radiogroup" aria-labelledby="demos">
-        <input type="radio" name="song" id="song0" checked>
-        <label for="song0" lang="en">
-          <img src="/screens/tick_clock.webp" alt=""><b>6</b>
-          <span>Tick Clock<small>7K · Hyper</small></span><small>180 BPM</small>
-        </label>
-        <input type="radio" name="song" id="song1">
-        <label for="song1" lang="en">
-          <img src="/screens/green_number.webp" alt=""><b>5</b>
-          <span>Green Number<small>7K · Normal</small></span><small>150 BPM</small>
-        </label>
-        <input type="radio" name="song" id="song2">
-        <label for="song2" lang="en">
-          <img src="/screens/kernel_time.webp" alt=""><b>14</b>
-          <span>Kernel Time<small>7K · Insane</small></span><small>200 BPM</small>
-        </label>
-      </div>
-      <h2>游戏画面</h2>
-      <div class="shots">
-          <a class="song0" href="/screens/select.webp"><img src="/screens/select.webp" width="1280" height="720" alt="Tick Clock">选曲</a>
-          <a class="song1" href="/screens/select2.webp"><img src="/screens/select2.webp" width="1280" height="720" alt="Green Number">选曲</a>
-          <a class="song2" href="/screens/select3.webp"><img src="/screens/select3.webp" width="1280" height="720" alt="Kernel Time">选曲</a>
-          <a href="/screens/play.webp"><img src="/screens/play.webp" width="1280" height="720" alt="">游玩</a>
-          <a href="/screens/result.webp"><img src="/screens/result.webp" width="1280" height="720" alt="">结算</a>
-      </div>
-    </div>
+<main>
+  <section class="hero">
+    <h1 id="content" tabindex="-1">你与音符之间，<span>别无他物。</span></h1>
+    <p>支持 Windows、macOS 和 Linux 的开源 BMS 播放器。</p>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#download"/></svg>下载 actuon</a>
+    <fieldset class="preview">
+      <legend>预览演示谱面</legend>
+      <input type="radio" name="song" id="song0" checked>
+      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="选曲界面显示 Tick Clock 的雪山封面和音符密度图" fetchpriority="high">
+      <label for="song0" lang="en">Tick Clock</label>
+      <input type="radio" name="song" id="song1">
+      <img class="screen" src="/screens/select2.webp" width="1280" height="720" loading="lazy" alt="选曲界面，谱面插画是雾中的湖">
+      <label for="song1" lang="en">Green Number</label>
+      <input type="radio" name="song" id="song2">
+      <img class="screen" src="/screens/select3.webp" width="1280" height="720" loading="lazy" alt="选曲界面，谱面插画是山间的湖">
+      <label for="song2" lang="en">Kernel Time</label>
+    </fieldset>
   </section>
-  <div class="actions">
-    <div><small>支持平台</small>Windows · macOS · Linux</div>
-    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#download"/></svg>下载 actuon</a>
-  </div>
 
   <section class="moment">
     <div>
@@ -130,7 +82,7 @@
   <section id="start" class="start">
     <h2>开始游玩。</h2>
     <p>基于 GPLv3 免费开源，支持 Windows、macOS 和 Linux。</p>
-    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#download"/></svg>下载 actuon</a>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#download"/></svg>下载 actuon</a>
   </section>
 </main>
 <footer>

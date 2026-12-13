@@ -7,7 +7,7 @@
 <meta name="description" content="Windows, macOS, Linux에서 돌아가는 오픈소스 BMS 플레이어예요. 검증된 온라인 랭킹도 있어요.">
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/base.css?v=be9424ef">
-<link rel="stylesheet" href="/style.css?v=9a4aa9d5">
+<link rel="stylesheet" href="/style.css?v=93f29328">
 <link rel="alternate" hreflang="en" href="https://actuon.app/">
 <link rel="alternate" hreflang="ko" href="https://actuon.app/ko/">
 <link rel="alternate" hreflang="ja" href="https://actuon.app/ja/">
@@ -19,12 +19,11 @@
 <a class="skip" href="#content">본문으로 건너뛰기</a>
 <header>
   <a class="logo" href="/ko/"><img src="/logo.svg" alt="actuon" width="948" height="364"></a>
-  <nav class="tabs" aria-label="주 메뉴">
-    <a aria-current="page" href="#content"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#library"/></svg>게임 소개</a>
-    <a href="https://ir.actuon.app"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#trophy"/></svg>랭킹</a>
-    <a class="source" href="https://github.com/square3ang/actuon"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#source"/></svg><span>GitHub</span></a>
+  <nav aria-label="주 메뉴">
+    <a href="https://ir.actuon.app"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#trophy"/></svg>랭킹</a>
+    <a href="https://github.com/square3ang/actuon"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#source"/></svg>GitHub</a>
   </nav>
-  <button popovertarget="langs" aria-controls="langs" aria-label="언어: 한국어"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#language"/></svg><span>한국어</span></button>
+  <button popovertarget="langs" aria-label="언어: 한국어"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#language"/></svg><span>한국어</span></button>
   <nav class="langs" id="langs" popover aria-label="언어">
     <a href="/?lang=en" hreflang="en" lang="en">English</a>
     <a href="/ko/" hreflang="ko" lang="ko" aria-current="page">한국어</a>
@@ -32,71 +31,24 @@
     <a href="/zh/" hreflang="zh" lang="zh-Hans">简体中文</a>
   </nav>
 </header>
-<main id="content" tabindex="-1">
-  <section class="library">
-    <div class="details">
-      <div class="cover">
-        <img class="song0" src="/screens/tick_clock.webp" alt="" fetchpriority="high">
-        <img class="song1" src="/screens/green_number.webp" alt="">
-        <img class="song2" src="/screens/kernel_time.webp" alt="">
-        <h1>간극 없는 노트와 나</h1>
-        <p>오픈소스 BMS 플레이어</p>
-      </div>
-      <div class="track song0">
-        <div class="stats">
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#keys"/></svg>7K</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#pulse"/></svg>180 BPM</span>
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#notes"/></svg>796 노트</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#clock"/></svg>0:54</span>
-        </div>
-        <div class="density"><strong lang="en">Tick Clock</strong><img src="/screens/select-density.webp" width="218" height="44" alt=""></div>
-      </div>
-      <div class="track song1">
-        <div class="stats">
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#keys"/></svg>7K</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#pulse"/></svg>150 BPM</span>
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#notes"/></svg>755 노트</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#clock"/></svg>1:05</span>
-        </div>
-        <div class="density"><strong lang="en">Green Number</strong><img src="/screens/select2-density.webp" width="218" height="44" alt=""></div>
-      </div>
-      <div class="track song2">
-        <div class="stats">
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#keys"/></svg>7K</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#pulse"/></svg>200 BPM</span>
-          <span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#notes"/></svg>1,224 노트</span><span><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#clock"/></svg>0:49</span>
-        </div>
-        <div class="density"><strong lang="en">Kernel Time</strong><img src="/screens/select3-density.webp" width="218" height="44" alt=""></div>
-      </div>
-    </div>
-    <div class="wheel">
-      <h2 id="demos">데모 채보</h2>
-      <div class="tracks" role="radiogroup" aria-labelledby="demos">
-        <input type="radio" name="song" id="song0" checked>
-        <label for="song0" lang="en">
-          <img src="/screens/tick_clock.webp" alt=""><b>6</b>
-          <span>Tick Clock<small>7K · Hyper</small></span><small>180 BPM</small>
-        </label>
-        <input type="radio" name="song" id="song1">
-        <label for="song1" lang="en">
-          <img src="/screens/green_number.webp" alt=""><b>5</b>
-          <span>Green Number<small>7K · Normal</small></span><small>150 BPM</small>
-        </label>
-        <input type="radio" name="song" id="song2">
-        <label for="song2" lang="en">
-          <img src="/screens/kernel_time.webp" alt=""><b>14</b>
-          <span>Kernel Time<small>7K · Insane</small></span><small>200 BPM</small>
-        </label>
-      </div>
-      <h2>게임 화면</h2>
-      <div class="shots">
-          <a class="song0" href="/screens/select.webp"><img src="/screens/select.webp" width="1280" height="720" alt="Tick Clock">선곡</a>
-          <a class="song1" href="/screens/select2.webp"><img src="/screens/select2.webp" width="1280" height="720" alt="Green Number">선곡</a>
-          <a class="song2" href="/screens/select3.webp"><img src="/screens/select3.webp" width="1280" height="720" alt="Kernel Time">선곡</a>
-          <a href="/screens/play.webp"><img src="/screens/play.webp" width="1280" height="720" alt="">플레이</a>
-          <a href="/screens/result.webp"><img src="/screens/result.webp" width="1280" height="720" alt="">결과</a>
-      </div>
-    </div>
+<main>
+  <section class="hero">
+    <h1 id="content" tabindex="-1">간극 없는 <span>노트와 나</span></h1>
+    <p>Windows, macOS, Linux에서 즐기는 오픈소스 BMS 플레이어</p>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#download"/></svg>actuon 다운로드</a>
+    <fieldset class="preview">
+      <legend>데모 채보 미리보기</legend>
+      <input type="radio" name="song" id="song0" checked>
+      <img class="screen" src="/screens/select.webp" width="1280" height="720" alt="선곡 화면에 표시된 Tick Clock의 산 사진과 노트 밀도 그래프" fetchpriority="high">
+      <label for="song0" lang="en">Tick Clock</label>
+      <input type="radio" name="song" id="song1">
+      <img class="screen" src="/screens/select2.webp" width="1280" height="720" loading="lazy" alt="안개 낀 호수 아트워크 채보의 곡 선택 화면">
+      <label for="song1" lang="en">Green Number</label>
+      <input type="radio" name="song" id="song2">
+      <img class="screen" src="/screens/select3.webp" width="1280" height="720" loading="lazy" alt="산속 호수 아트워크 채보의 곡 선택 화면">
+      <label for="song2" lang="en">Kernel Time</label>
+    </fieldset>
   </section>
-  <div class="actions">
-    <div><small>지원 OS</small>Windows · macOS · Linux</div>
-    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#download"/></svg>actuon 다운로드</a>
-  </div>
 
   <section class="moment">
     <div>
@@ -130,7 +82,7 @@
   <section id="start" class="start">
     <h2>지금 해 보세요.</h2>
     <p>GPLv3 기반 무료 오픈소스예요. Windows, macOS, Linux에서 쓸 수 있어요.</p>
-    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7b2bcd80#download"/></svg>actuon 다운로드</a>
+    <a class="button" href="https://github.com/square3ang/actuon/releases/latest"><svg aria-hidden="true"><use href="/icons.svg?v=7c723d62#download"/></svg>actuon 다운로드</a>
   </section>
 </main>
 <footer>
