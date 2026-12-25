@@ -106,7 +106,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: release-windows/, if-no-files-found: error }
   release:
-    needs: [linux, macos, windows]
+    needs: [linux, macos]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions: { contents: write }
