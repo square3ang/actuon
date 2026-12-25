@@ -1,0 +1,370 @@
+namespace actuon_web;
+
+const CLEAR_NAMES: [str; 11] = [
+    "NO PLAY",
+    "FAILED",
+    "ASSIST EASY",
+    "LIGHT ASSIST",
+    "EASY",
+    "NORMAL",
+    "HARD",
+    "EX HARD",
+    "FULL COMBO",
+    "PERFECT",
+    "MAX",
+]
+// EASY in beatoraja's clear numbering, which the server uses.
+const FIRST_CLEAR: u64 = 4
+const WORKERS: u64 = 16
+const MAX_WAITING: u64 = 1024
+const PAGE_SIZE: u64 = 100
+const IR_TIMEOUT_MS: u64 = 5000
+
+@derive(std.Json)
+pub struct Recent {
+    scores: Vec<RecentScore>,
+}
+
+@derive(std.Json)
+pub struct RecentScore {
+    sha256: str,
+    name: str,
+    ex: u32,
+    clear: u64,
+    miss: u32,
+    date: i64,
+    title: str = "",
+}
+
+@derive(std.Json)
+pub struct Ranking {
+    title: str = "",
+    artist: str = "",
+    scores: Vec<RankedScore>,
+    total: u32,
+    // Players per lamp, indexed like `CLEAR_NAMES`.
+    clears: Vec<u32>,
+}
+
+@derive(std.Json)
+pub struct RankedScore {
+    name: str,
+    ex: u32,
+    clear: u64,
+    miss: u32,
+    max_combo: u32,
+    date: i64,
+    verified: bool,
+}
+
+pub struct Config {
+    addr: std.sys.SocketAddr,
+    ir_url: str,
+}
+
+pub enum ConfigError {
+    Usage,
+    BadAddr { addr: str },
+}
+
+pub fn parse_config(args: Vec<str>) -> Config fails { ConfigError } {
+    if args.len() < 2 { fail ConfigError.Usage }
+    let addr = try { std.sys.SocketAddr.parse(args[0])? } catch {
+        std.Malformed { .. } => fail ConfigError.BadAddr { addr: args[0].clone() },
+    }
+    Config { addr, ir_url: args[1].clone() }
+}
+
+fn fetch<T: std.Json>(what: str, url: str) -> Option<T> needs { http.Client, std.sys.Stdio } {
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: IR_TIMEOUT_MS })
+    try {
+        .Some(http.Client.execute(req)?.filter_status_ok()?.json<T>()?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("$what: ${e.describe()}")
+            .None
+        },
+    }
+}
+
+pub fn is_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn utc_date(unix: i64) -> str {
+    let day = std.num.clamp(std.i64.div_floor(unix, 86400), std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY)
+    std.time.format_date(std.time.civil_from_days(day))
+}
+
+fn lamp(mut b: http.HtmlBuf, clear: u64) {
+    let known = std.num.min(clear, CLEAR_NAMES.len() - 1)
+    b.raw("<span class=\"lamp lamp-$known\">${CLEAR_NAMES[known]}</span>")
+}
+
+fn notice(mut b: http.HtmlBuf, text: str) {
+    b.raw("<p class=\"notice\">$text</p>")
+}
+
+fn lookup(mut b: http.HtmlBuf, refused: bool) {
+    b.raw(r#"<form action="/" method="get" class="lookup">
+<label><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+<input name="chart" aria-label="Chart SHA-256" placeholder="Chart SHA-256" required maxlength="128" autocomplete="off" spellcheck="false"></label>
+<button class="button">Open</button>"#)
+    if refused { b.raw(r#"<p class="refused" role="alert">Not a SHA-256 hash</p>"#) }
+    b.raw("</form>")
+}
+
+fn chart_name(mut b: http.HtmlBuf, title: str, sha: str) {
+    // The IR's `sha256` is unchecked, and slicing past its end or inside a character would stop the server.
+    b.text(if title.is_empty() { sha[0..sha.floor_char_boundary(std.num.min(16, sha.len()))] } else { title })
+}
+
+pub fn recent_rows(mut b: http.HtmlBuf, scores: Vec<RecentScore>) {
+    b.raw(r#"<table aria-labelledby="recent"><thead><tr><th>Chart</th><th>Player</th><th>Clear lamp</th><th class="ex">EX score</th><th class="bp">BP</th><th class="date">Date</th></tr></thead><tbody>"#)
+    for s in scores {
+        b.raw(r#"<tr><th scope="row"><a href="/charts/"#)
+        b.text(s.sha256)
+        b.raw("\">")
+        chart_name(mut b, s.title, s.sha256)
+        b.raw(r#"</a></th><td class="player">"#)
+        b.text(s.name)
+        b.raw("</td><td>")
+        lamp(mut b, s.clear)
+        b.raw("</td><td class=\"ex\">${s.ex}</td><td class=\"bp\">${s.miss}</td><td class=\"date\">${utc_date(s.date)}</td></tr>")
+    }
+    b.raw("</tbody></table>")
+}
+
+pub fn home(mut b: http.HtmlBuf, recent: Option<Recent>, refused: bool) {
+    b.raw(r#"<div class="heading"><h1 id="recent">Recent verified scores</h1>"#)
+    lookup(mut b, refused)
+    b.raw("</div>")
+    match recent {
+        .None => notice(mut b, "Could not reach the IR server"),
+        .Some(r) if r.scores.is_empty() => notice(mut b, "No verified scores yet."),
+        .Some(r) => recent_rows(mut b, r.scores),
+    }
+}
+
+pub fn ranking_rows(mut b: http.HtmlBuf, scores: Vec<RankedScore>, offset: u64) {
+    b.raw(r#"<table aria-labelledby="ranking"><thead><tr><th class="rank">Rank</th><th>Player</th><th>Clear lamp</th><th class="ex">EX score</th><th class="bp">BP</th><th class="combo">Max combo</th><th class="date">Date</th></tr></thead><tbody>"#)
+    for i in 0..scores.len() {
+        let s = scores[i]
+        b.raw("<tr><td class=\"rank\">${offset + i + 1}</td><th scope=\"row\">")
+        b.text(s.name)
+        if !s.verified { b.raw(r#"<span class="claim">UNVERIFIED</span>"#) }
+        b.raw("</th><td>")
+        lamp(mut b, s.clear)
+        b.raw("</td><td class=\"ex\">${s.ex}</td><td class=\"bp\">${s.miss}</td><td class=\"combo\">${s.max_combo}</td><td class=\"date\">${utc_date(s.date)}</td></tr>")
+    }
+    b.raw("</tbody></table>")
+}
+
+pub fn clears(r: Ranking) -> u64 {
+    let sum: u64 = 0
+    for i in FIRST_CLEAR..CLEAR_NAMES.len() { sum += r.clears[i].to_u64() }
+    sum
+}
+
+fn pager(mut b: http.HtmlBuf, sha: str, offset: u64, shown: u64, total: u64) {
+    let more = shown > 0 && offset + shown < total
+    if offset == 0 && !more { return }
+    b.raw(r#"<nav class="pager">"#)
+    if offset > PAGE_SIZE {
+        b.raw("<a href=\"/charts/$sha?offset=${offset - PAGE_SIZE}\">Prev</a>")
+    } else if offset > 0 {
+        b.raw("<a href=\"/charts/$sha\">Prev</a>")
+    }
+    if more { b.raw("<a href=\"/charts/$sha?offset=${offset + PAGE_SIZE}\">Next</a>") }
+    b.raw("</nav>")
+}
+
+// `sha` must have passed `is_sha256`: it is written into links unescaped.
+pub fn chart(mut b: http.HtmlBuf, sha: str, offset: u64, ranking: Option<Ranking>) {
+    b.raw(r#"<div class="chart-head"><h1>"#)
+    match ranking {
+        .None => b.raw(sha),
+        .Some(r) => chart_name(mut b, r.title, sha),
+    }
+    b.raw(r#"</h1><p class="artist">"#)
+    if ranking is .Some(r) { b.text(r.artist) }
+    b.raw("</p><p class=\"sha\">$sha</p></div>")
+    match ranking {
+        .None => notice(mut b, "Could not reach the IR server"),
+        .Some(r) => {
+            b.raw("<div class=\"heading\"><h2 id=\"ranking\">Ranking</h2><dl>\n<div><dt>Players</dt><dd>${r.total}</dd></div><div><dt>Clears</dt><dd>${clears(r)}</dd></div></dl></div>")
+            if r.scores.is_empty() {
+                notice(mut b, "No scores on this chart.")
+            } else {
+                ranking_rows(mut b, r.scores, offset)
+            }
+            pager(mut b, sha, offset, r.scores.len(), r.total.to_u64())
+        },
+    }
+}
+
+pub fn document(title: str, move main: http.HtmlBuf) -> http.SafeHtml {
+    let b = http.HtmlBuf.new()
+    b.raw(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>"#)
+    b.raw(title)
+    b.raw(r#" - actuon IR</title><link rel="stylesheet" href="/style.css?v=3"><link rel="icon" href="/icon.svg"></head>
+<body><header><a class="logo" href="https://actuon.app"><img src="/logo.svg" width="948" height="364" alt="actuon"></a>
+<nav class="tabs"><a href="https://actuon.app/"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18m6-18v18m5-18 7 18"/></svg>Game</a>
+<a href="/" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h12v6a6 6 0 0 1-12 0zM6 5H2v1a6 6 0 0 0 5 6m11-7h4v1a6 6 0 0 1-5 6M12 15v5m-4 1h8"/></svg>Rankings</a></nav>
+<a href="https://actuon.app/#start">Download</a></header><main>"#)
+    b.safe(main.finish())
+    b.raw("</main></body></html>")
+    b.finish()
+}
+
+fn html(status: u16, move body: http.SafeHtml) -> http.Response {
+    // No script runs here: anything that gets past escaping still does nothing.
+    http.Response.html(status, move body)
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'")
+}
+
+fn not_found(status: u16) -> http.Response {
+    let main = http.HtmlBuf.new()
+    notice(mut main, "Nothing here.")
+    html(status, document("Not found", move main))
+}
+
+fn asset(bytes: [u8], content_type: str, cache: str) -> http.Response {
+    http.Response.bytes(200, bytes.to_vec()).with_content_type(content_type).with_header("Cache-Control", cache)
+}
+
+fn home_page(query: str, ir_url: str) -> http.Response needs { http.Client, std.sys.Stdio } {
+    let asked = http.Form.get_cloned(http.Form.parse(query), "chart")
+    if asked is .Some(value) {
+        let sha = std.text.ascii_lower_str(value.trim())
+        if is_sha256(sha) {
+            return html(303, http.HtmlBuf.new().finish()).with_header("Location", "/charts/$sha")
+        }
+    }
+    let recent = fetch<Recent>("recent", "$ir_url/recent")
+    let main = http.HtmlBuf.new()
+    home(mut main, recent, asked.is_some())
+    html(if recent.is_some() { 200 } else { 502 }, document("Recent scores", move main))
+}
+
+pub fn parse_offset(query: str) -> u64 {
+    let asked = http.Form.get_cloned(http.Form.parse(query), "offset") ?? ""
+    let offset = std.num.parse_u64(asked) ?? 0
+    if offset > std.u32.MAX.to_u64() { 0 } else { offset }
+}
+
+fn chart_page(sha: str, query: str, ir_url: str) -> http.Response needs { http.Client, std.sys.Stdio } {
+    let offset = parse_offset(query)
+    let page = if offset == 0 { "" } else { "&offset=$offset" }
+    let ranking = fetch<Ranking>("ranking", "$ir_url/scores/$sha?limit=$PAGE_SIZE$page")
+    if ranking is .Some(r) && r.clears.len() != CLEAR_NAMES.len() {
+        std.sys.Stdio.eprintln("ranking: ${r.clears.len()} lamps, not ${CLEAR_NAMES.len()}")
+        ranking = .None
+    }
+    let main = http.HtmlBuf.new()
+    chart(mut main, sha, offset, ranking)
+    html(if ranking.is_some() { 200 } else { 502 }, document("Chart ranking", move main))
+}
+
+pub fn respond(method: http.Method, path: str, query: str, ir_url: str) -> http.Response needs { http.Client, std.sys.Stdio } {
+    if !(method is .Get | .Head) { return not_found(405).with_header("Allow", "GET, HEAD") }
+    let brief = "public, max-age=300"
+    match path {
+        "/style.css" => asset(CSS, "text/css; charset=utf-8", "no-cache"),
+        "/logo.svg" => asset(LOGO, "image/svg+xml", brief),
+        "/icon.svg" => asset(ICON, "image/svg+xml", brief),
+        "/fonts/SUITE-Medium.ttf" => asset(FONT_MEDIUM, "font/ttf", brief),
+        "/fonts/SUITE-ExtraBold.ttf" => asset(FONT_BOLD, "font/ttf", brief),
+        "/" => home_page(query, ir_url),
+        _ => {
+            let sha = std.text.strip_prefix(path, "/charts/") ?? ""
+            if is_sha256(sha) { chart_page(sha, query, ir_url) } else { not_found(404) }
+        },
+    }
+}
+
+fn answer(req: http.Request, ir_url: str) -> http.Outcome needs { http.Client, std.sys.Stdio } {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let query = std.bytes.to_str(req.query()) ?? ""
+    .Reply(respond(req.method(), path, query, ir_url))
+}
+
+pub layer IrPages(ir_url: str): http.WorkerHandler needs { http.Client, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        answer(req, ir_url)
+    }
+}
+
+pub layer Site(ir_url: str): http.Exchange needs { http.Client, std.sys.Stdio } {
+    // Only these two wait for the IR, so only they leave the thread that serves everyone.
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", 0, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/charts/{sha}", 1, http.BodyPlan.Worker {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        answer(req, ir_url)
+    }
+}
+
+fn serve(config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, http.Client, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        workers: WORKERS,
+        offload: http.OffloadOptions { max_in_flight: MAX_WAITING },
+    })?
+    defer pool.release()
+    let listener = std.sys.Net.listen(config.addr, std.sys.ListenOptions {})?
+    {
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+    }
+    let bound = http.BoundAddr.Tcp { addr: 0, port: config.addr.port() }
+    let (server, handle) = http.BoundServer.from_listener(move listener, bound, http.ServerConfig {})
+    defer handle.release()
+    provide { IrPages(config.ir_url), Site(config.ir_url), http.SseHub.None, http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(pool) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer std.tasks.Task.join_ok(move workers)
+            defer pool.close()
+            server.run()?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        try {
+            serve(parse_config(std.os.args())?)?
+            0
+        } catch {
+            ConfigError.Usage => {
+                std.sys.Stdio.eprintln("usage: actuon-web ADDR IR_URL")
+                2
+            },
+            ConfigError.BadAddr { addr } => {
+                std.sys.Stdio.eprintln("bind $addr: not an IP:PORT address")
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("serve: $kind $path")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("serve: cannot start")
+                1
+            },
+        }
+    }
+}

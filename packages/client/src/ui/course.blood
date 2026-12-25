@@ -1,0 +1,130 @@
+// Courses: several charts in a row on one gauge.
+namespace actuon_client.ui
+
+struct CourseRun {
+    id: i64
+    name: str
+    paths: Vec<str>
+    stage: u64 = 0
+    passed: bool = false
+    limits: actuon_client.table.CourseLimits
+    gauge_value: Option<f32> = .None
+    total: actuon_core.Score = actuon_core.Score {}
+    notes: u32 = 0
+    random: actuon_core.Random
+    paused: bool = false
+}
+
+fn add_score(mut total: actuon_core.Score, s: actuon_core.Score) {
+    for i in 0..s.counts.len() {
+        total.counts[i][0] += s.counts[i][0]
+        total.counts[i][1] += s.counts[i][1]
+    }
+    total.max_combo = std.num.max(total.max_combo, s.max_combo)
+    total.passed += s.passed
+}
+
+fn App.start_course(mut a: App, id: i64) needs { Ui } {
+    match try a.course_of(id) {
+        .Ok(.Some(run)) => {
+            a.course = .Some(run)
+            a.launch_stage()
+        },
+        .Ok(.None) => a.sel.status = a.g.tr("Course has charts missing from the library"),
+        .Err(err) => {
+            std.Log.warn("course: $err")
+            a.sel.status = a.g.tr("Could not start course")
+        },
+    }
+}
+
+/// `.None` when the library lacks one of its charts.
+fn App.course_of(a: App, id: i64) -> Option<CourseRun> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let st = a.db.prepare("SELECT name,hashes,constraints FROM course WHERE id=?1", [.Int(id)])?
+    defer st.finalize()
+    if !st.next()? { fail actuon_client.db.DbError { code: 0, why: "no such course" } }
+    let paths: Vec<str> = []
+    for h in st.text(1).split(",") {
+        if h.len() < 3 { continue }
+        let column = if h.starts_with("m") { "md5" } else { "sha256" }
+        paths.push(a.db.find_text("SELECT path FROM song WHERE $column=?1 LIMIT 1", [.Text(h[2..].clone())])? ?? return .None)
+    }
+    if paths.is_empty() { fail actuon_client.db.DbError { code: 0, why: "the course has no charts" } }
+    let limits = actuon_client.table.parse_constraints(st.text(2))
+    let chosen = actuon_core.Random.of(a.cfg.random.to_u64())
+    let random: actuon_core.Random = match limits.random {
+        .Off => .Off,
+        .Mirror => if chosen is .Mirror { .Mirror } else { .Off },
+        .Any => chosen,
+    }
+    .Some(CourseRun { id, name: st.text(0), paths, limits, random })
+}
+
+fn App.launch_stage(mut a: App) needs { Ui } {
+    let params = if a.course is .Some(r) {
+        actuon_client.session.Params {
+            path: r.paths[r.stage].clone(),
+            // Dan gauges follow the class gauge rule regardless of the selected one.
+            rec: actuon_core.Replay { gauge: .Class, random: r.random, seed: Ticks.ns() },
+            initial_gauge: r.gauge_value,
+            judge_offset_us: a.cfg.judge_offset_ms.to_i64() * 1000,
+        }
+    } else { return }
+    a.start_play(Start { params, record: false })
+}
+
+/// True when the course goes on to another stage.
+fn CourseRun.take_stage(mut r: CourseRun, s: actuon_client.session.Session, natural: bool) -> bool {
+    add_score(mut r.total, s.snap.score)
+    r.paused = r.paused || s.was_paused
+    r.notes += s.chart.total_notes
+    r.gauge_value = .Some(s.snap.gauge)
+    let counts = s.snap.score.counts
+    let violated = (r.limits.no_good && counts[2][0] + counts[2][1] > 0) || (r.limits.no_great && counts[1][0] + counts[1][1] > 0)
+    let alive = natural && !s.snap.failed && !violated
+    r.stage += 1
+    r.passed = alive && r.stage == r.paths.len()
+    alive && !r.passed
+}
+
+fn App.stage_done(mut a: App, s: actuon_client.session.Session, natural: bool) -> bool {
+    let .Some(r) = std.mem.take(mut a.course) else { return false }
+    let more = r.take_stage(s, natural)
+    a.course = .Some(move r)
+    more
+}
+
+/// Must run after `capture`, whose single-stage result it overwrites.
+fn App.finish_course(mut a: App) needs { actuon_client.db.Access, std.Log } {
+    let .Some(r) = std.mem.take(mut a.course) else { return }
+    a.res.course = .Some((r.stage, r.paths.len()))
+    a.res.clear = if r.passed { .Normal } else { .Failed }
+    a.res.snap.score = r.total
+    a.res.notes = r.notes
+    a.res.recorded = false
+    a.res.save_failed = false
+    a.res.prev_ex = 0
+    a.res.prev_clear = 0
+    a.res.title = r.name.clone()
+    a.res.paused = r.paused
+    if r.paused { return }
+    if (try a.save_course(r.id, r.total.ex_score())) is .Err(err) {
+        std.Log.error("course save failed: $err")
+        a.res.save_failed = true
+        return
+    }
+    a.res.recorded = true
+}
+
+fn App.save_course(mut a: App, id: i64, ex: u32) needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let look = a.db.prepare("SELECT ex, clear FROM course_score WHERE course_id=?1", [.Int(id)])?
+    defer look.finalize()
+    if look.next()? {
+        a.res.prev_ex = look.int(0).to_u32()
+        a.res.prev_clear = look.int(1).to_u8()
+    }
+    a.db.run(r#"
+INSERT INTO course_score(course_id,clear,ex) VALUES(?1,?2,?3)
+ON CONFLICT(course_id) DO UPDATE SET clear=MAX(clear,excluded.clear), ex=MAX(ex,excluded.ex)
+"#, [.Int(id), .Int(a.res.clear.index().to_i64()), .Int(ex.to_i64())])?
+}

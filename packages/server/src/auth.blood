@@ -1,0 +1,145 @@
+namespace actuon_server
+
+struct ApiError { code: u16, msg: str }
+
+const LOGIN_WINDOW_SECS: i64 = 60
+const LOGIN_ATTEMPTS: i64 = 10
+/// A day, not an hour: every per-account limit multiplies by the accounts one address can make.
+const REGISTER_WINDOW_SECS: i64 = 86400
+const REGISTER_ATTEMPTS: i64 = 10
+
+/// The Rust server's argon2 defaults, so accounts made by it still sign in.
+const HASH_MEMORY_KIB: u32 = 19456
+const HASH_PASSES: u32 = 2
+const HASH_LANES: u32 = 1
+const HASH_LEN: u64 = 32
+
+fn api_error(code: u16, msg: str) -> ApiError {
+    ApiError { code, msg: msg.clone() }
+}
+
+fn internal_error() -> ApiError {
+    api_error(500, "internal error")
+}
+
+fn valid_sha(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+fn token_hash(token: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(token))
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ApiError } {
+    std.sys.Random.bytes(n) ?? fail internal_error()
+}
+
+fn new_token() -> str needs { std.sys.Random } fails { ApiError } {
+    std.enc.hex_str(random_bytes(32)?)
+}
+
+fn unix_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+fn is_name_letter(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        || (c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FA) || c == 0x30FC
+        || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x4E00 && c <= 0x9FFF)
+}
+
+/// Invisible, direction-changing or lookalike characters (Cyrillic a, Hangul jamo) and edge spaces would let one
+/// name pass for another in rankings, so letters are ASCII or whole kana, Hangul syllables and CJK ideographs.
+fn valid_name(name: str) -> bool {
+    let count: u64 = 0
+    for c in name.chars() {
+        if !is_name_letter(c) && c != '_' && c != '-' && c != '.' && c != '/' && c != ' ' { return false }
+        count += 1
+    }
+    count >= 1 && count <= 32 && !name.starts_with(" ") && !name.ends_with(" ")
+}
+
+fn hash_password(password: str, salt: [u8]) -> str fails { std.crypto.Argon2Error } {
+    let hash = std.crypto.argon2id(password, salt, HASH_MEMORY_KIB, HASH_PASSES, HASH_LANES, HASH_LEN)?
+    let salt_text = std.enc.base64_str(salt, .StandardNoPad)
+    let hash_text = std.enc.base64_str(hash, .StandardNoPad)
+    "$$argon2id$$v=19$$m=$HASH_MEMORY_KIB,t=$HASH_PASSES,p=$HASH_LANES$$$salt_text$$$hash_text"
+}
+
+fn hash_param(text: str, key: str) -> u32 fails { std.Malformed } {
+    if !text.starts_with(key) { fail std.Malformed { at: 0 } }
+    let n = std.num.parse_u64(text[key.len()..text.len()]) ?? fail std.Malformed { at: 0 }
+    if n > 0xffff_ffff { fail std.Malformed { at: 0 } }
+    n.to_u32()
+}
+
+/// Fails when the stored hash is not one `hash_password` writes.
+fn password_matches(password: str, stored: str) -> bool fails { std.Malformed } {
+    let parts = stored.split("$$")
+    if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" { fail std.Malformed { at: 0 } }
+    let costs = parts[3].split(",")
+    if costs.len() != 3 { fail std.Malformed { at: 0 } }
+    let salt = std.enc.base64_decode_vec(parts[4], .StandardNoPad)?
+    let want = std.enc.base64_decode_vec(parts[5], .StandardNoPad)?
+    let got = std.crypto.argon2id(password, salt, hash_param(costs[0], "m=")?, hash_param(costs[1], "t=")?, hash_param(costs[2], "p=")?, want.len())
+        ?? fail std.Malformed { at: 0 }
+    std.crypto.ct_eq(got, want)
+}
+
+/// Only nginx reaches this port and it sets X-Real-IP (docs/ir.md). An IPv6 client owns a whole /64,
+/// and a free tunnel hands out a /48, so `v6_segments` 3 groups those.
+fn client_key(real_ip: Option<str>, peer: Option<std.sys.IpAddr>, v6_segments: u64) -> str {
+    let named: Option<std.sys.IpAddr> = if real_ip is .Some(text) { (try std.sys.IpAddr.parse(text.trim())).ok() } else { .None }
+    let ip = if named.is_some() { named } else { peer }
+    match ip {
+        .None => "unknown",
+        .Some(.V4(v4)) => v4.text(),
+        .Some(.V6(v6)) => {
+            let o = v6.octets()
+            let mapped = o[10] == 0xff && o[11] == 0xff
+            for i in 0..10 { if o[i] != 0 { mapped = false } }
+            // Mapped IPv4 clients must not collapse into one bucket.
+            if mapped { return std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]).text() }
+            std.enc.hex_str(o[0..v6_segments * 2])
+        },
+    }
+}
+
+/// In the database, so a restart or a second instance does not reset the counts. An unsalted hash only fixes the key's
+/// size: an IPv4 address is easy to recover from it, so every try deletes the rows whose window has ended.
+fn throttle(db: Db, key: str, window_secs: i64, limit: i64) needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    let now = unix_now()
+    let count = count_attempt(db, key, now, now + window_secs)?
+    if count > limit { fail api_error(429, "too many attempts") }
+}
+
+// One write transaction, not two: a login flood would otherwise hold the write lock twice per try.
+fn count_attempt(db: Db, key: str, now: i64, expires: i64) -> i64 needs { Sqlite } fails { DbError } {
+    db.exec("BEGIN")?
+    errdefer db.rollback()
+    db.run("DELETE FROM attempt WHERE expires<=?1", [.Int(now)])?
+    let count = db.count("INSERT INTO attempt(key,expires,count) VALUES(?1,?2,1)
+        ON CONFLICT(key) DO UPDATE SET count=count+1 RETURNING count", [.Text(token_hash(key)), .Int(expires)])?
+    db.exec("COMMIT")?
+    count
+}
+
+fn register_throttle(db: Db, ip64: str, ip48: str) needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    if ip48 != ip64 { throttle(db, "register48:$ip48", REGISTER_WINDOW_SECS, REGISTER_ATTEMPTS * 4)? }
+    throttle(db, "register:$ip64", REGISTER_WINDOW_SECS, REGISTER_ATTEMPTS)?
+}
+
+fn login_throttle(db: Db, ip64: str, ip48: str, name: str) needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    if ip48 != ip64 { throttle(db, "login48:$ip48", LOGIN_WINDOW_SECS, LOGIN_ATTEMPTS * 6)? }
+    // Per-IP first: a banned address is stopped before inserting fresh per-name keys.
+    throttle(db, "login:$ip64", LOGIN_WINDOW_SECS, LOGIN_ATTEMPTS * 3)?
+    // Hashed because the name is still unchecked and can be 1 MiB long.
+    throttle(db, "login:$ip64:${token_hash(name)}", LOGIN_WINDOW_SECS, LOGIN_ATTEMPTS)?
+}
+
+fn auth_header(header: Option<str>, db: Db) -> i64 needs { Sqlite } fails { ApiError, DbError } {
+    let .Some(value) = header else { fail api_error(401, "missing token") }
+    if !value.starts_with("Bearer ") { fail api_error(401, "missing token") }
+    let token = value[7..value.len()]
+    db.find_int("SELECT id FROM user WHERE token=?1", [.Text(token_hash(token))])? ?? fail api_error(401, "bad token")
+}

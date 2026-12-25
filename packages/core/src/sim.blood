@@ -1,0 +1,655 @@
+// Clock-free judge sim on a 1 ms grid, a port of lr2oraja-endlessdream's JudgeManager (GPLv3) under the LR2 rule.
+namespace actuon_core
+
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub time_us: i64
+    pub lane: u8
+    /// 0 or 1: the two directions of a scratch lane; plain keys always use 0.
+    pub key: u8 = 0
+    pub down: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutKind { Judge, Sound, StopSound }
+
+@derive(Copy, Eq, Show)
+pub struct Out {
+    pub kind: OutKind
+    pub lane: u8 = 0
+    pub judge: u8 = 0
+    pub wav: i32 = -1
+    pub note: i32 = -1
+    pub fast_us: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Score {
+    /// [judge][0 = early, 1 = late]
+    pub counts: [[u32; 2]; 6] = [[0; 2]; 6]
+    pub max_combo: u32 = 0
+    pub combo: u32 = 0
+    pub passed: u32 = 0
+}
+
+pub fn Score.count(s: Score, j: Judge) -> u32 { s.counts[j.index()][0] + s.counts[j.index()][1] }
+pub fn Score.ex_score(s: Score) -> u32 { s.count(.Pg) * 2 + s.count(.Gr) }
+pub fn Score.miss_count(s: Score) -> u32 { s.count(.Bd) + s.count(.Pr) + s.count(.Ms) }
+
+/// A failed play stops judging, so the notes it never reached count as BP too, as beatoraja does.
+pub fn Score.bp(s: Score, total_notes: u32) -> u32 { s.miss_count() + total_notes.saturating_sub(s.passed) }
+
+const NO_TIME: i64 = -9223372036854775808
+
+@derive(Copy)
+pub struct LaneState {
+    pub processing: i32 = -1
+    pub passing: i32 = -1
+    increase: bool = false
+    passing_count: i64 = 0
+    release_time: i64 = NO_TIME
+    ln_end_judge: u8 = 0
+    ln_start_judge: u8 = 0
+    ln_start_dur: i64 = 0
+    pub down: [bool; 2] = [false; 2]
+    pass_cursor: u64 = 0
+    miss_cursor: u64 = 0
+    mark: u64 = 0
+    scratch: Option<u8> = .None
+    needs_pass: bool = false
+}
+
+const HCN_DURATION: i64 = 200000
+const MAX_OUTS: u64 = 1024
+
+@derive(Copy)
+pub struct SimConfig {
+    pub gauge: GaugeType = .Normal
+    pub autoplay: bool = false
+    /// Under select to under, `gauge` is the top gauge.
+    pub gas: Gas = .None
+    pub gas_floor: GaugeType = .AssistEasy
+    pub algorithm: Algorithm = .Combo
+    /// beatoraja's EXPAND JUDGE assist: GREAT reaches as far as GOOD did, PGREAT as far as GREAT.
+    pub expand_judge: bool = false
+    pub auto_scratch: bool = false
+}
+
+fn gas_top(cfg: SimConfig) -> GaugeType {
+    if cfg.gas == .BestClear && cfg.gauge < .ExHard { .ExHard } else { cfg.gauge }
+}
+
+pub struct Sim {
+    /// The chart's notes, then the ends jbms-parser keeps off the lane for heads with `dropped_end_us`.
+    pub notes: Vec<Note>
+    /// 0 = unjudged, else judge + 1.
+    pub state: Vec<u8>
+    lane_notes: Vec<Vec<u32>>
+    pub lanes: [LaneState; 18]
+    pub lane_count: u8
+    active_hcn: u8 = 0
+    sckey: [u8; 2] = [0; 2]
+    pub judge_w: Vec<[i64; 2]>
+    end_w: Vec<[i64; 2]>
+    judge_start: i64 = 0
+    judge_end: i64 = 0
+    prev_t: i64 = -1
+    grid_t: i64 = 0
+    next_grid: i64 = 0
+    pub gauges: [Gauge; 9]
+    pub gauge_type: GaugeType
+    gas: Gas
+    gas_top: GaugeType
+    gas_floor: GaugeType
+    algorithm: Algorithm
+    pub score: Score = Score {}
+    pub autoplay: bool
+    auto_scratch: bool
+    pub failed: bool = false
+    pub total_notes: u32
+    outs: Vec<Out> = []
+}
+
+fn needs_pass(n: Note) -> bool { n.kind == .Mine || (n.kind is .LnStart | .LnEnd && n.ln_type == .Hcn) }
+
+/// The end of a plain LN is judged through its head.
+fn never_missed(n: Note) -> bool { n.kind == .Mine || (n.kind == .LnEnd && n.ln_type == .Ln) }
+
+pub fn Sim.new(chart: Chart, cfg: SimConfig) -> Sim {
+    let count = chart.notes.len()
+    let notes = chart.notes.clone()
+    for i in 0..count {
+        let n = notes[i]
+        if n.kind == .LnStart && n.pair < 0 && n.dropped_end_us is .Some(end_us) {
+            notes[i].pair = notes.len().to_i32()
+            notes.push(Note { time_us: end_us, y: n.y, wav: -1, lane: n.lane, kind: .LnEnd, ln_type: n.ln_type, pair: i.to_i32() })
+        }
+    }
+    let state: Vec<u8> = Vec.filled(notes.len(), 0)
+    let top = gas_top(cfg)
+    let s = Sim {
+        notes,
+        state,
+        lane_notes: Vec.from_fn(MAX_LANES) { _ => [] },
+        lanes: [LaneState {}; 18],
+        lane_count: chart.mode.keys(),
+        judge_w: scale_windows(NOTE_WINDOWS, chart.judgerank),
+        end_w: scale_windows(LN_END_WINDOWS, chart.judgerank),
+        gauges: [Gauge.new(.AssistEasy, chart.total, chart.total_notes); 9],
+        gauge_type: if cfg.gas == .BestClear { top } else { cfg.gauge },
+        gas: cfg.gas,
+        gas_top: top,
+        gas_floor: cfg.gas_floor,
+        algorithm: cfg.algorithm,
+        autoplay: cfg.autoplay,
+        auto_scratch: cfg.auto_scratch,
+        total_notes: chart.total_notes,
+    }
+    if cfg.expand_judge {
+        s.judge_w[0] = s.judge_w[1]
+        s.judge_w[1] = s.judge_w[2]
+    }
+    for w in s.judge_w {
+        s.judge_start = std.num.min(s.judge_start, w[0])
+        s.judge_end = std.num.max(s.judge_end, w[1])
+    }
+    for i in 1..GAUGE_COUNT { s.gauges[i] = Gauge.new(GaugeType.of(i), chart.total, chart.total_notes) }
+    // Dropped ends stay off the lanes, so only `processing` and the CN miss pass reach them.
+    for i in 0..count {
+        let n = chart.notes[i]
+        s.lane_notes[n.lane].push(i.to_u32())
+        if needs_pass(n) { s.lanes[n.lane].needs_pass = true }
+    }
+    for l in 0..s.lane_count {
+        s.lanes[l].scratch = chart.mode.scratch_of(l)
+        if s.auto_lane(l) { s.lanes[l].needs_pass = true }
+    }
+    s
+}
+
+pub fn Sim.gauge(s: Sim) -> Gauge { s.gauges[s.gauge_type.index()] }
+
+/// What happened since the last call, up to a bound: replay verify never drains.
+pub fn Sim.drain(mut s: Sim) -> Vec<Out> { std.mem.take(mut s.outs) }
+
+fn Sim.emit(mut s: Sim, o: Out) { if s.outs.len() < MAX_OUTS { s.outs.push(o) } }
+
+fn Sim.note(s: Sim, idx: i32) -> Note { s.notes[idx.to_u64()] }
+
+fn Sim.sound(mut s: Sim, idx: i32) {
+    let n = s.note(idx)
+    if n.wav >= 0 { s.emit(Out { kind: .Sound, lane: n.lane, wav: n.wav, note: idx }) }
+}
+
+fn LaneState.pressed(ls: LaneState) -> bool { ls.down[0] || ls.down[1] }
+
+fn Sim.shift_gauge(mut s: Sim) {
+    let alive: Option<GaugeType> = .None
+    let floor = std.num.min(s.gas_floor.index(), s.gas_top.index())
+    let i = s.gas_top.index() + 1
+    while i > floor {
+        i -= 1
+        if s.gauges[i].qualified() {
+            s.gauge_type = GaugeType.of(i)
+            return
+        }
+        if alive.is_none() && s.gauges[i].value > 0.0 { alive = .Some(GaugeType.of(i)) }
+    }
+    if alive is .Some(a) { s.gauge_type = a }
+}
+
+fn Sim.check_failed(mut s: Sim) {
+    match s.gas {
+        .None | .ContinuePlay => {}
+        .SelectToUnder | .BestClear => s.shift_gauge(),
+        // A survival gauge that empties hands over to the groove gauge, which has run alongside it.
+        .SurvivalToGroove => {
+            if s.gauge().value == 0.0 && s.gauge_type >= .Hard { s.gauge_type = .Normal }
+        }
+    }
+    // Under continue the chart plays on; the empty gauge still fails the clear.
+    if s.gauge().value == 0.0 && s.gas != .ContinuePlay { s.failed = true }
+}
+
+fn grid_ceil(ts: i64, floor_tick: i64) -> i64 {
+    if ts <= floor_tick { return floor_tick }
+    if ts > std.i64.MAX - 999 { return std.i64.MAX }
+    (ts + 999) / 1000 * 1000
+}
+
+fn Sim.skip_done_miss(mut s: Sim, l: u8) {
+    while s.lanes[l].miss_cursor < s.lane_notes[l].len() {
+        let idx = s.lane_notes[l][s.lanes[l].miss_cursor]
+        if s.state[idx] == 0 && !never_missed(s.notes[idx]) { return }
+        s.lanes[l].miss_cursor += 1
+    }
+}
+
+fn Sim.next_event_grid(mut s: Sim) -> i64 {
+    let min_tick = s.grid_t + 1000
+    // First tick has prev_t = -1 != grid_t and runs initial check_failed.
+    if s.prev_t != s.grid_t { return min_tick }
+    let bad_late = s.judge_w[3][0]
+    let next = std.i64.MAX
+    for l in 0..s.lane_count {
+        if s.lanes[l].needs_pass {
+            if !s.auto_lane(l) {
+                while s.lanes[l].pass_cursor < s.lane_notes[l].len() && !needs_pass(s.notes[s.lane_notes[l][s.lanes[l].pass_cursor]]) {
+                    s.lanes[l].pass_cursor += 1
+                }
+            }
+            if s.lanes[l].pass_cursor < s.lane_notes[l].len() {
+                next = std.num.min(next, grid_ceil(s.notes[s.lane_notes[l][s.lanes[l].pass_cursor]].time_us, min_tick))
+            }
+        }
+        let ls = s.lanes[l]
+        if ls.passing >= 0 {
+            if s.filling(l) != ls.increase { return min_tick }
+            if s.state[ls.passing.to_u64()] != 0 {
+                let left = if ls.increase { HCN_DURATION - ls.passing_count } else { HCN_DURATION + ls.passing_count }
+                next = std.num.min(next, s.grid_t + std.num.max<i64>(left / 1000 + 1, 1) * 1000)
+            }
+        }
+        if ls.processing >= 0 {
+            let proc = s.note(ls.processing)
+            if ls.release_time != NO_TIME {
+                next = std.num.min(next, grid_ceil(ls.release_time, min_tick))
+            } else if proc.ln_type == .Ln {
+                next = std.num.min(next, grid_ceil(proc.time_us + 1, min_tick))
+            }
+        }
+        s.skip_done_miss(l)
+        for mi in s.lanes[l].miss_cursor..s.lane_notes[l].len() {
+            let idx = s.lane_notes[l][mi]
+            let n = s.notes[idx]
+            if s.state[idx] != 0 || never_missed(n) { continue }
+            if n.kind == .LnStart && n.ln_type == .Ln && ls.processing == n.pair { continue }
+            next = std.num.min(next, grid_ceil(n.time_us - bad_late + 1, min_tick))
+            break
+        }
+        if next == min_tick { return min_tick }
+    }
+    next
+}
+
+fn Sim.fast_forward_hcn(mut s: Sim, dt: i64) {
+    if s.active_hcn == 0 || dt == 0 { return }
+    for l in 0..s.lane_count {
+        let ls = s.lanes[l]
+        if ls.passing < 0 || s.state[ls.passing.to_u64()] == 0 { continue }
+        s.lanes[l].passing_count += if ls.increase { dt } else { -dt }
+    }
+}
+
+/// Steps the absolute 1 ms grid, so call cadence cannot change the outcome.
+pub fn Sim.advance(mut s: Sim, t: i64) {
+    if s.failed || s.grid_t + 1000 > t { return }
+    let target = s.grid_t + (t - s.grid_t) / 1000 * 1000
+    if s.next_grid > target && s.active_hcn == 0 && s.prev_t == s.grid_t {
+        s.grid_t = target
+        s.prev_t = target
+        return
+    }
+    while s.grid_t < target && !s.failed {
+        let next_ev = if s.next_grid > s.grid_t { s.next_grid } else { s.next_event_grid() }
+        if next_ev > target {
+            s.fast_forward_hcn(target - s.grid_t)
+            s.grid_t = target
+            s.prev_t = target
+            s.next_grid = next_ev
+            break
+        }
+        let silent = next_ev - 1000
+        if silent > s.grid_t {
+            s.fast_forward_hcn(silent - s.grid_t)
+            s.grid_t = silent
+            s.prev_t = silent
+        }
+        s.grid_t = next_ev
+        s.step(next_ev)
+        s.next_grid = 0
+    }
+}
+
+/// Events must come in time order; late ones are clamped forward so a replay sees the same sequence.
+pub fn Sim.input(mut s: Sim, ev: Event) {
+    s.advance(ev.time_us)
+    if s.failed || ev.lane >= s.lane_count { return }
+    let key = ev.key & 1
+    let ls = s.lanes[ev.lane]
+    if ls.down[key] == ev.down || (s.auto_scratch && ls.scratch.is_some()) { return }
+    s.lanes[ev.lane].down[key] = ev.down
+    // The lead-in is beatoraja's READY, which judges nothing: a key there only lights its lane.
+    if ev.time_us < 0 { return }
+    if ev.down { s.on_press(ev.lane, key, ev.time_us) } else { s.on_release(ev.lane, key, ev.time_us) }
+    s.end_phase(ev.time_us)
+    s.check_failed()
+    s.next_grid = 0
+}
+
+fn Sim.step(mut s: Sim, t: i64) {
+    for l in 0..s.lane_count { if s.lanes[l].needs_pass { s.pass_phase(l, t) } }
+    if s.active_hcn > 0 { s.hcn_phase(t) }
+    s.prev_t = t
+    s.end_phase(t)
+    s.check_failed()
+}
+
+fn Sim.pass_phase(mut s: Sim, l: u8, t: i64) {
+    let down = s.lanes[l].pressed()
+    while s.lanes[l].pass_cursor < s.lane_notes[l].len() {
+        let idx = s.lane_notes[l][s.lanes[l].pass_cursor].to_i32()
+        let n = s.note(idx)
+        if n.time_us > t { break }
+        match n.kind {
+            .LnEnd if n.ln_type == .Hcn => {
+                if s.lanes[l].passing >= 0 { s.active_hcn -= 1 }
+                s.lanes[l].passing = -1
+                s.lanes[l].passing_count = 0
+            }
+            .LnStart if n.ln_type == .Hcn && n.pair >= 0 && s.note(n.pair).time_us >= n.time_us => {
+                if s.lanes[l].passing < 0 { s.active_hcn += 1 }
+                s.lanes[l].passing = idx
+            }
+            .Mine if down => {
+                for g in mut s.gauges { g.set(g.value - n.damage) }
+                s.sound(idx)
+            }
+            _ => {}
+        }
+        if s.auto_lane(l) { s.auto_note(l, idx) }
+        s.lanes[l].pass_cursor += 1
+    }
+    s.lanes[l].increase = s.lanes[l].passing >= 0 && s.filling(l)
+}
+
+fn Sim.auto_lane(s: Sim, l: u8) -> bool { s.autoplay || (s.auto_scratch && s.lanes[l].scratch.is_some()) }
+
+/// Whether the HCN passing on the lane counts as held.
+fn Sim.filling(s: Sim, l: u8) -> bool {
+    if s.lanes[l].pressed() || s.auto_lane(l) { return true }
+    let pair = s.note(s.lanes[l].passing).pair
+    pair >= 0 && s.state[pair.to_u64()] > 0 && s.state[pair.to_u64()] <= 3
+}
+
+fn Sim.auto_note(mut s: Sim, l: u8, idx: i32) {
+    if s.state[idx.to_u64()] != 0 { return }
+    let n = s.note(idx)
+    match n.kind {
+        .Normal => {
+            s.sound(idx)
+            s.judge_note(l, idx, 0, 0, true)
+        }
+        .LnStart if s.lanes[l].processing < 0 => {
+            s.sound(idx)
+            if n.ln_type == .Ln {
+                s.lanes[l].ln_start_judge = 0
+                s.lanes[l].ln_start_dur = 0
+            } else {
+                s.judge_note(l, idx, 0, 0, true)
+            }
+            s.lanes[l].processing = n.pair
+        }
+        .LnEnd if n.ln_type != .Ln => {
+            s.judge_note(l, idx, 0, 0, true)
+            s.lanes[l].processing = -1
+        }
+        _ => {}
+    }
+}
+
+fn Sim.hcn_phase(mut s: Sim, t: i64) {
+    let dt = t - s.prev_t
+    for l in 0..s.lane_count {
+        let ls = s.lanes[l]
+        if ls.passing < 0 || s.state[ls.passing.to_u64()] == 0 { continue }
+        let count = ls.passing_count + (if ls.increase { dt } else { -dt })
+        if ls.increase && count > HCN_DURATION {
+            for g in mut s.gauges { g.update(1, 0.5) }
+            count -= HCN_DURATION
+        } else if !ls.increase && count < -HCN_DURATION {
+            for g in mut s.gauges { g.update(3, 0.5) }
+            count += HCN_DURATION
+        }
+        s.lanes[l].passing_count = count
+    }
+}
+
+fn within(w: [i64; 2], dm: i64) -> bool { dm >= w[0] && dm <= w[1] }
+
+fn window_judge(w: [[i64; 2]], dm: i64) -> u8 {
+    let j: u64 = 0
+    while j < w.len() && !within(w[j], dm) { j += 1 }
+    j.to_u8()
+}
+
+fn Sim.start_hold(mut s: Sim, l: u8, key: u8, end: i32) {
+    s.lanes[l].processing = end
+    s.lanes[l].release_time = NO_TIME
+    if s.lanes[l].scratch is .Some(sc) { s.sckey[sc] = key + 1 }
+}
+
+@derive(Copy)
+struct Near { idx: i32, dm: i64 }
+
+fn Sim.on_press(mut s: Sim, l: u8, key: u8, pt: i64) {
+    if s.lanes[l].processing >= 0 {
+        let held = s.lanes[l].processing
+        let proc = s.note(held)
+        s.lanes[l].release_time = NO_TIME
+        if proc.ln_type != .Ln && s.lanes[l].scratch is .Some(sc) && s.sckey[sc] != key + 1 {
+            // BSS: the other direction ends a charge note
+            let dm = proc.time_us - pt
+            s.sound(held)
+            s.judge_note(l, held, window_judge(s.end_w, dm), dm, true)
+            s.lanes[l].processing = -1
+            s.sckey[sc] = 0
+        }
+        return
+    }
+
+    let target: i32 = -1
+    let judge: u8 = 0
+    let near: Vec<Near> = []
+    s.move_mark(l)
+    for i in s.lanes[l].mark..s.lane_notes[l].len() {
+        let idx = s.lane_notes[l][i].to_i32()
+        let n = s.note(idx)
+        let dm = n.time_us - pt
+        if dm >= s.judge_end { break }
+        if dm < s.judge_start || n.kind is .Mine | .LnEnd { continue }
+        let judged = s.state[idx.to_u64()] != 0
+        if !judged && near.len() < 64 { near.push(Near { idx, dm }) }
+        if !s.better(target, n, judged, pt) { continue }
+        if judged {
+            judge = if within(s.judge_w[4], dm) { 5 } else { 6 }
+        } else if n.kind == .LnStart && dm < s.judge_w[2][0] {
+            // lr2oraja-endlessdream: no late BAD on LN heads
+            judge = 6
+        } else {
+            let j = window_judge(s.judge_w, dm)
+            judge = if j >= 4 { j + 1 } else { j }
+        }
+        if judge >= 6 {
+            target = -1
+        } else if judge < 4 || target < 0 || (s.note(target).time_us - pt).abs() > dm.abs() {
+            target = idx
+        }
+    }
+    if target < 0 {
+        s.empty_press_sound(l, pt)
+        return
+    }
+
+    let tn = s.note(target)
+    let dm = tn.time_us - pt
+    s.multi_bad(l, target, dm, move near)
+    s.sound(target)
+    let vanish = judge != 5
+    if tn.kind == .LnStart && vanish {
+        s.start_hold(l, key, tn.pair)
+        if tn.ln_type == .Ln {
+            s.lanes[l].ln_start_judge = judge
+            s.lanes[l].ln_start_dur = dm
+            return
+        }
+    }
+    s.judge_note(l, target, judge, dm, vanish)
+}
+
+/// Whether note `n` takes the press from `target`, the best so far.
+fn Sim.better(s: Sim, target: i32, n: Note, judged: bool, pt: i64) -> bool {
+    if target < 0 || s.state[target.to_u64()] != 0 { return true }
+    if judged { return false }
+    let held = s.note(target).time_us
+    match s.algorithm {
+        .Combo => held < pt + s.judge_w[2][0] && n.time_us <= pt + s.judge_w[2][1],
+        .Duration => (held - pt).abs() > (n.time_us - pt).abs(),
+        .Lowest => false,
+    }
+}
+
+/// A press that hits nothing sounds the lane's latest note before it.
+fn Sim.empty_press_sound(mut s: Sim, l: u8, pt: i64) {
+    if s.lane_notes[l].is_empty() { return }
+    let idx = s.lane_notes[l][0].to_i32()
+    let lo: u64 = 0
+    let hi = s.lane_notes[l].len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.notes[s.lane_notes[l][mid]].time_us < pt { lo = mid + 1 } else { hi = mid }
+    }
+    while lo > 0 {
+        lo -= 1
+        let li = s.lane_notes[l][lo]
+        let kind = s.notes[li].kind
+        if !(kind == .LnStart && s.state[li] != 0) && kind != .LnEnd {
+            idx = li.to_i32()
+            break
+        }
+    }
+    if s.lanes[l].passing < 0 && s.note(idx).kind != .Mine { s.sound(idx) }
+}
+
+/// Port of JudgeManager.MultiBadCollector.filter.
+fn Sim.multi_bad(mut s: Sim, l: u8, target: i32, tdm: i64, move near: Vec<Near>) {
+    let good = s.judge_w[2]
+    let bad = s.judge_w[3]
+    near.retain { n => within(bad, n.dm) && !within(good, n.dm) && n.idx != target }
+    // Stable, so notes at one time keep their order.
+    near.sort_by_key { n => n.dm }
+    let size = near.len()
+    if !(within(bad, tdm) && !within(good, tdm)) || s.note(target).kind == .LnStart {
+        size = near.find_index({ n => n.dm >= tdm }) ?? size
+    }
+    let start: u64 = 0
+    while start < size && near[start].dm < tdm && s.note(near[start].idx).kind == .LnStart { start += 1 }
+    for k in start..size { s.judge_note(l, near[k].idx, 3, near[k].dm, true) }
+}
+
+fn Sim.on_release(mut s: Sim, l: u8, key: u8, pt: i64) {
+    let ls = s.lanes[l]
+    if ls.processing < 0 { return }
+    let proc = s.note(ls.processing)
+    let dm = proc.time_us - pt
+    let j = window_judge(s.end_w, dm)
+    let charge = proc.ln_type != .Ln
+    if ls.scratch is .Some(sc) {
+        if s.sckey[sc] != key + 1 || (charge && j != 4) { return }
+        s.sckey[sc] = 0
+    }
+    if !charge {
+        j = std.num.max(j, ls.ln_start_judge)
+        if ls.ln_start_dur.abs() > dm.abs() { dm = ls.ln_start_dur }
+    }
+    if j >= 3 && dm > 0 {
+        s.lanes[l].release_time = pt
+        s.lanes[l].ln_end_judge = if charge { j } else { 3 }
+        return
+    }
+    if charge { s.judge_note(l, ls.processing, j, dm, true) } else { s.judge_note(l, proc.pair, std.num.min<u8>(j, 3), dm, true) }
+    s.end_hold(l)
+}
+
+fn Sim.end_hold(mut s: Sim, l: u8) {
+    s.sound(s.lanes[l].processing)
+    s.lanes[l].processing = -1
+    s.lanes[l].release_time = NO_TIME
+}
+
+fn Sim.move_mark(mut s: Sim, l: u8) {
+    let from = std.num.max<i64>(s.prev_t, 0) + s.judge_start - 100000
+    while s.lanes[l].mark < s.lane_notes[l].len() && s.notes[s.lane_notes[l][s.lanes[l].mark]].time_us < from { s.lanes[l].mark += 1 }
+}
+
+fn Sim.end_phase(mut s: Sim, t: i64) {
+    for l in 0..s.lane_count {
+        if s.lanes[l].processing >= 0 { s.finish_hold(l, t) }
+        s.skip_done_miss(l)
+        let late = t + s.judge_w[3][0]
+        let i = s.lanes[l].miss_cursor
+        while i < s.lane_notes[l].len() {
+            let idx = s.lane_notes[l][i].to_i32()
+            if s.note(idx).time_us >= late { break }
+            let done = s.miss(l, idx, t)
+            if i == s.lanes[l].miss_cursor && done { s.lanes[l].miss_cursor += 1 }
+            i += 1
+        }
+    }
+}
+
+fn Sim.finish_hold(mut s: Sim, l: u8, t: i64) {
+    let ls = s.lanes[l]
+    let proc = s.note(ls.processing)
+    let released = ls.release_time != NO_TIME && ls.release_time <= t
+    if released {
+        if proc.ln_type == .Ln || ls.ln_end_judge >= 3 { s.emit(Out { kind: .StopSound, lane: l, wav: s.note(proc.pair).wav }) }
+        s.judge_note(l, if proc.ln_type == .Ln { proc.pair } else { ls.processing }, ls.ln_end_judge, proc.time_us - ls.release_time, true)
+        s.end_hold(l)
+    } else if proc.ln_type == .Ln && proc.time_us < t {
+        s.judge_note(l, proc.pair, ls.ln_start_judge, ls.ln_start_dur, true)
+        s.end_hold(l)
+    }
+}
+
+/// Judges a note whose BAD window has passed; false for the head of the plain LN being held.
+fn Sim.miss(mut s: Sim, l: u8, idx: i32, t: i64) -> bool {
+    let n = s.note(idx)
+    if s.state[idx.to_u64()] != 0 || never_missed(n) { return true }
+    if n.kind == .LnStart && n.ln_type == .Ln && s.lanes[l].processing == n.pair { return false }
+    let dm = n.time_us - t
+    s.judge_note(l, idx, 4, dm, true)
+    if n.kind == .LnStart && n.ln_type != .Ln { s.judge_note(l, n.pair, 4, dm, true) }
+    if n.kind == .LnEnd {
+        s.lanes[l].processing = -1
+        s.lanes[l].release_time = NO_TIME
+        if s.lanes[l].scratch is .Some(sc) { s.sckey[sc] = 0 }
+    }
+    true
+}
+
+/// JudgeManager.updateMicro with the LR2 rule's combo table {PG,GR,GD,MS keep; BD,PR break}.
+fn Sim.judge_note(mut s: Sim, l: u8, idx: i32, judge: u8, fast: i64, vanish: bool) {
+    if vanish {
+        s.state[idx.to_u64()] = judge + 1
+        s.score.passed += 1
+    }
+    s.score.counts[judge][if fast >= 0 { 0u64 } else { 1u64 }] += 1
+    if judge < 3 {
+        s.score.combo += 1
+        s.score.max_combo = std.num.max(s.score.max_combo, s.score.combo)
+    } else if judge < 5 {
+        s.score.combo = 0
+    }
+    for g in mut s.gauges { g.update(judge, 1.0) }
+    s.emit(Out { kind: .Judge, lane: l, judge, note: idx, fast_us: std.num.max<i64>(std.num.min<i64>(fast, 2000000000), -2000000000).to_i32() })
+}
+
+/// BMSPlayer.saveConfig clear logic.
+pub fn Sim.clear(s: Sim, finished: bool) -> Clear {
+    if s.total_notes == 0 || (s.score.passed == 0 && !finished) { return .NoPlay }
+    if s.failed || !finished || !s.gauge().qualified() { return .Failed }
+    if s.score.passed != s.score.combo { return s.gauge_type.clear() }
+    if s.score.count(.Gd) > 0 { return .FullCombo }
+    if s.score.count(.Gr) > 0 { .Perfect } else { .Max }
+}

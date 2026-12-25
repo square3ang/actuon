@@ -1,0 +1,590 @@
+// LR2's CSV skins, read as beatoraja reads them.
+namespace actuon_client.skin_lr2
+
+const MAX_DEPTH: u32 = 8
+/// beatoraja's SkinBar.BAR_COUNT.
+const MAX_BAR_PLACES: u64 = 60
+const RESOLUTIONS: [(i32, i32); 4] = [(640, 480), (1280, 720), (1920, 1080), (3840, 2160)]
+/// LR2 bar body per BarKind; beatoraja's own 4 would be LR2's rival folder.
+const BAR_BODIES: [u64; 7] = [0, 1, 2, 6, 5, 1, 2]
+
+/// The Clear values each LR2 lamp shows, its own first, as LR2SelectSkinLoader's lampg.
+fn lamp_clears() -> Vec<Vec<u64>> { [[0], [1], [4, 2, 3], [5], [6, 7], [7], [8, 9, 10], [9], [10], [2], [3]] }
+
+/// An object with DST fields 21 to 23 of its first line; 0 names no offset.
+struct Part { o: actuon_client.skin.Object = actuon_client.skin.Object {}, offset_ids: [i32; 3] = [0; 3] }
+
+fn blanks(n: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for _ in 0..n { out.push(Part {}) }
+    out
+}
+
+/// Indexed by the LR2 numbers; `finish` turns them into the SongList.
+struct Bars {
+    center: u64 = 0
+    listed: bool = false
+    bodies: Vec<actuon_client.skin.Src> = no_bodies()
+    on: Vec<Part> = blanks(MAX_BAR_PLACES)
+    off: Vec<Part> = blanks(MAX_BAR_PLACES)
+    title: Vec<Part> = blanks(11)
+    level: Vec<Part> = blanks(7)
+    lamp: Vec<Part> = blanks(11)
+}
+
+fn no_bodies() -> Vec<actuon_client.skin.Src> {
+    let out: Vec<actuon_client.skin.Src> = []
+    for _ in 0..10u64 { out.push(actuon_client.skin.Src {}) }
+    out
+}
+
+@derive(Copy)
+struct IfFrame { parent_skip: bool, taken: bool }
+
+struct Loader {
+    skin: actuon_client.skin.Skin
+    options: Set<i32>
+    conf: actuon_client.skin_files.Conf
+    mode: actuon_core.Mode
+    cache: str
+    walk: actuon_client.skin_files.Walk
+    parts: Vec<Part> = []
+    /// Where the next DST line lands.
+    current: Option<u64> = .None
+    /// `.None` where a font failed to load, as SRC_TEXT counts #LR2FONT lines in file order.
+    font_at: Vec<Option<u64>> = []
+    fonts: Vec<actuon_client.bitfont.BitmapFont> = []
+    fonts_loaded: u32 = 0
+    ifs: Vec<IfFrame> = []
+    skip: bool = false
+    depth: u32 = 0
+    includes: u32 = 0
+    room: u64 = actuon_client.skin_files.MAX_SKIN_BYTES
+    rules: Vec<actuon_client.skin_files.FileRule> = []
+    offsets: Map<i32, actuon_client.skin_files.Offset> = Map.new()
+    judge_images: Vec<Part> = blanks(6)
+    judge_numbers: Vec<Part> = blanks(6)
+    has_judge: bool = false
+    judge_shift: bool = true
+    has_notes: bool = false
+    /// An index into `RESOLUTIONS`; without one, the size most DSTs at the origin fill.
+    resolution: Option<u64> = .None
+    fills: [u32; 4] = [0; 4]
+    has_bars: bool = false
+    bars: Bars = Bars {}
+}
+
+fn int(s: str) -> i32 {
+    let acc: i64 = 0
+    let neg = false
+    let digits: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        // LR2 reads "781.5" as 781.
+        if c == '.' { break }
+        if c == '-' && digits == 0 && !neg {
+            neg = true
+        } else if c >= '0' && c <= '9' {
+            if acc < 10_000_001 { acc = acc * 10 + (c - '0').to_i64() }
+            digits += 1
+        }
+    }
+    actuon_client.skin.skin_value(if neg { 0 - acc } else { acc })
+}
+
+fn fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in std.text.trim_end(line).split(",") { out.push(f.clone()) }
+    out
+}
+
+fn values(f: [str]) -> [i32; 24] {
+    let v = [0i32; 24]
+    for i in 0..std.num.min(f.len(), 24) { v[i] = int(f[i]) }
+    v
+}
+
+/// `.None` when the path leaves the skin folder.
+fn skin_rel(raw: str) -> Option<str> {
+    let rel = actuon_client.skin_files.slashes(raw)
+    if actuon_client.skin_files.find_ci(rel, "theme/") is .Some(i) {
+        rel = rel[i + 6..].clone()
+        // The theme's own folder name goes too: the root already is that folder.
+        if (try rel.find("/")).ok() is .Some(at) { rel = rel[at + 1..].clone() }
+    }
+    if actuon_client.skin_files.outside(rel) { .None } else { .Some(rel) }
+}
+
+/// A wildcard no #CUSTOMFILE names takes the first match.
+fn resolve(mut w: actuon_client.skin_files.Walk, rules: [actuon_client.skin_files.FileRule], raw: str) -> Option<str> needs { std.sys.Fs } {
+    let rel = actuon_client.skin_files.resolve_wild(w.root, rules, skin_rel(raw)?)
+    w.find(rel)
+}
+
+fn lane_of(mode: actuon_core.Mode, code: i32) -> Option<u64> {
+    if code < 0 { return .None }
+    let side = (code / 10).to_u64()
+    let n = (code % 10).to_u64()
+    let players = mode.players().to_u64()
+    let per = mode.keys().to_u64() / players
+    if side >= players { return .None }
+    let popn = mode is .Popn9
+    if n == 0 { return if popn { .None } else { .Some(side * per + per - 1) } }
+    if n > (if popn { 9 } else { per - 1 }) { .None } else { .Some(side * per + n - 1) }
+}
+
+fn src_of(v: [i32; 24]) -> actuon_client.skin.Src {
+    actuon_client.skin.Src {
+        tex: v[2],
+        x: v[3],
+        y: v[4],
+        w: v[5],
+        h: v[6],
+        divx: std.num.clamp(v[7], 1, actuon_client.skin.MAX_DIV),
+        divy: std.num.clamp(v[8], 1, actuon_client.skin.MAX_DIV),
+        cycle: v[9],
+        timer: v[10],
+    }
+}
+
+/// LR2 numbers the chart's own images and plain colors from 100.
+fn image_of(v: [i32; 24]) -> actuon_client.skin.Object {
+    match v[2] {
+        100 => actuon_client.skin.Object { kind: .Stagefile },
+        101 => actuon_client.skin.Object { kind: .Backbmp },
+        102 => actuon_client.skin.Object { kind: .Banner },
+        110 => actuon_client.skin.Object { src: actuon_client.skin.Src { solid: .Some(actuon_client.skin.Color { r: 0, g: 0, b: 0 }) } },
+        111 => actuon_client.skin.Object { src: actuon_client.skin.Src { solid: .Some(actuon_client.skin.WHITE) } },
+        _ => actuon_client.skin.Object { src: if v[2] >= 100 { actuon_client.skin.Src {} } else { src_of(v) } },
+    }
+}
+
+fn number_of(v: [i32; 24]) -> Option<actuon_client.skin.Object> {
+    let src = src_of(v)
+    let n = src.divx * src.divy
+    if n < 10 { return .None }
+    let signed = n % 24 == 0
+    .Some(actuon_client.skin.Object {
+        kind: .Number,
+        src,
+        ref: v[11],
+        align: v[12],
+        digits: actuon_client.skin.clamp_digits(v[13]) + if signed { 1 } else { 0 },
+        signed,
+        zero_pad: !signed && n % 10 != 0,
+    })
+}
+
+fn gauge_of(v: [i32; 24]) -> actuon_client.skin.Object {
+    let src = src_of(v)
+    let (w, h) = (src.w / src.divx, src.h / src.divy)
+    let nodes: Vec<actuon_client.skin.Src> = []
+    for i in 0..4i32 { nodes.push(actuon_client.skin.Src { tex: src.tex, x: src.x + w * (i % src.divx), y: src.y + h * (i / src.divx), w, h }) }
+    actuon_client.skin.Object { kind: .Gauge, nodes, parts: if v[13] <= 0 { 50 } else { std.num.min(v[13], actuon_client.skin.MAX_PARTS) }, dir: v[11] }
+}
+
+/// Top-down until `load` knows the height.
+// shortcut: field 12 (line follows lift) is ignored and Frame.cover links it for hidden only, read it if a skin sets it otherwise.
+fn cover_of(kind: actuon_client.skin.Kind, v: [i32; 24]) -> actuon_client.skin.Object {
+    actuon_client.skin.Object { kind, src: src_of(v), lifted: true, disappear_line: if v[11] > 0 { v[11].to_f32() } else { -1.0 } }
+}
+
+fn key_of(v: [i32; 24]) -> actuon_client.skin.Key {
+    actuon_client.skin.Key {
+        time: v[2],
+        x: (if v[5] < 0 { v[3] + v[5] } else { v[3] }).to_f32(),
+        y: (if v[6] < 0 { v[4] + v[6] } else { v[4] }).to_f32(),
+        w: v[5].abs().to_f32(),
+        h: v[6].abs().to_f32(),
+        acc: std.num.clamp(v[7], 0, 3),
+        a: v[8].to_f32(),
+        r: v[9].to_f32(),
+        g: v[10].to_f32(),
+        b: v[11].to_f32(),
+        angle: v[14].to_f32(),
+    }
+}
+
+/// Adds one DST line. The first also says when and how the object shows, and names the offsets every line takes.
+fn Part.place(mut p: Part, offsets: Map<i32, actuon_client.skin_files.Offset>, v: [i32; 24]) {
+    if p.o.keys.is_empty() {
+        p.o.blend = std.num.clamp(v[12], 0, 255)
+        p.o.center = std.num.clamp(v[15], 0, 9).to_u64()
+        p.o.loop_ms = v[16]
+        p.o.timer = v[17]
+        p.o.ops = []
+        for i in 18..21u64 { if v[i] != 0 { p.o.ops.push(v[i]) } }
+        p.offset_ids = [v[21], v[22], v[23]]
+        for id in p.offset_ids { if id == actuon_client.skin.OFFSET_LIFT { p.o.lifted = true } }
+    }
+    let k = key_of(v)
+    for id in p.offset_ids {
+        let .Some(off) = offsets.lookup(id) else { continue }
+        // Offsets move the rect bottom-up: flip y around 0 and back.
+        k.y = 0.0 - (k.y + k.h)
+        k.shift(off)
+        k.y = 0.0 - (k.y + k.h)
+    }
+    p.o.keys.push(k)
+}
+
+fn Loader.begin(mut l: Loader, move o: actuon_client.skin.Object) {
+    l.parts.push(Part { o })
+    l.current = .Some(l.parts.len() - 1)
+}
+
+/// Skins for LR2's HD builds carry no #RESOLUTION; their full-screen backdrops tell the size.
+fn Loader.count_fill(mut l: Loader, v: [i32; 24]) {
+    for i in 0..RESOLUTIONS.len() { if v[3] == 0 && v[4] == 0 && v[5] == RESOLUTIONS[i].0 && v[6] == RESOLUTIONS[i].1 { l.fills[i] += 1 } }
+}
+
+fn Loader.font(l: Loader, i: i32) -> Option<u64> { if i >= 0 && i.to_u64() < l.font_at.len() { l.font_at[i.to_u64()] } else { .None } }
+
+fn Loader.holds(l: Loader, f: [str]) -> bool {
+    for i in 1..f.len() {
+        if f[i].is_empty() { continue }
+        let op = int(f[i])
+        let on = l.skin.enabled.contains(op.abs()) || l.options.contains(op.abs())
+        if on == (op < 0 || f[i].starts_with("!")) { return false }
+    }
+    true
+}
+
+/// True when the line was one of the conditionals.
+fn Loader.conditional(mut l: Loader, cmd: str, f: [str]) -> bool {
+    if cmd == "IF" {
+        let parent_skip = l.skip
+        let taken = !parent_skip && l.holds(f)
+        l.ifs.push(IfFrame { parent_skip, taken })
+        l.skip = !taken
+        return true
+    }
+    if cmd == "ENDIF" {
+        l.skip = if (try l.ifs.pop()).ok() is .Some(top) { top.parent_skip } else { false }
+        return true
+    }
+    if cmd != "ELSE" && cmd != "ELSEIF" { return false }
+    if l.ifs.is_empty() { return true }
+    let at = l.ifs.len() - 1
+    let top = l.ifs[at]
+    let taken = !top.parent_skip && !top.taken && (cmd == "ELSE" || l.holds(f))
+    l.skip = !taken
+    if taken { l.ifs[at].taken = true }
+    true
+}
+
+/// #CUSTOMOPTION,title,first op,item...: an item's op is first op + position; no valid saved pick means the first.
+fn picked_item(conf: actuon_client.skin_files.Conf, f: [str]) -> i32 {
+    let .Some(pick) = conf.property.lookup(f[1]) else { return 0 }
+    for i in 3..f.len() { if std.text.trim(f[i]) == pick { return i.to_i32() - 3 } }
+    0
+}
+
+/// Lines about files and settings. True when it was one.
+fn Loader.setting(mut l: Loader, cmd: str, f: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    match cmd {
+        "CUSTOMOPTION" => if f.len() > 2 { let _ = l.skin.enabled.insert(int(f[2]) + picked_item(l.conf, f)) },
+        "CUSTOMFILE" => {
+            if f.len() < 3 { return true }
+            let .Some(path) = skin_rel(f[2]) else { return true }
+            let def = if f.len() > 3 { f[3].clone() } else { "" }
+            l.rules.push(actuon_client.skin_files.FileRule { path, def: l.conf.file.lookup(f[1]) ?? def })
+        },
+        // 0 fills the DST fields a line leaves empty, so it can never name an offset.
+        "CUSTOMOFFSET" => if f.len() > 2 && int(f[2]) != 0 && l.conf.offset.lookup(f[1]) is .Some(o) { l.offsets.insert(int(f[2]), o) },
+        "SETOPTION" => if f.len() > 2 && int(f[2]) != 0 { let _ = l.skin.enabled.insert(int(f[1])) },
+        "RESOLUTION" => {
+            let i = if f.len() > 1 { int(f[1]) } else { -1 }
+            if i >= 0 && i.to_u64() < RESOLUTIONS.len() { l.resolution = .Some(i.to_u64()) }
+        },
+        "INCLUDE" => {
+            if f.len() < 2 || l.depth > MAX_DEPTH { return true }
+            let .Some(path) = resolve(mut l.walk, l.rules, f[1]) else { return true }
+            l.includes += 1
+            if l.includes > actuon_client.skin_files.MAX_INCLUDES { fail .BadInclude }
+            l.depth += 1
+            l.run(path)?
+            l.depth -= 1
+        },
+        "IMAGE" => {
+            let path: Option<str> = if f.len() > 1 { resolve(mut l.walk, l.rules, f[1]) } else { .None }
+            let _ = l.skin.add_image(path)
+        },
+        "LR2FONT" => {
+            let at: Option<u64> = .None
+            if f.len() > 1 && resolve(mut l.walk, l.rules, f[1]) is .Some(path) && actuon_client.bitfont.load_capped(path, l.cache, mut l.fonts_loaded) is .Some(font) {
+                l.fonts.push(font)
+                at = .Some(l.fonts.len() - 1)
+            }
+            l.font_at.push(at)
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn Loader.source(mut l: Loader, cmd: str, v: [i32; 24]) {
+    let judge = std.num.clamp(5 - v[1], 0, 5).to_u64()
+    if cmd.starts_with("SRC_NOWJUDGE_1P") {
+        // As LR2PlaySkinLoader, the judge always rides the lift.
+        l.judge_images[judge].o = actuon_client.skin.Object { src: src_of(v), lifted: true }
+        l.has_judge = true
+        l.judge_shift = v[11] != 1
+        return
+    }
+    if cmd.starts_with("SRC_NOWCOMBO_1P") {
+        let src = src_of(v)
+        let signed = src.divx * src.divy % 24 == 0
+        // LR2PlaySkinLoader.setSrcNowCombo: align 1 means centred here.
+        l.judge_numbers[judge].o = actuon_client.skin.Object { kind: .Number, src, ref: 104, digits: actuon_client.skin.clamp_digits(v[13]), align: if v[12] == 1 { 2 } else { v[12] }, signed }
+        return
+    }
+    if cmd is "SRC_NOTE" | "SRC_MINE" | "SRC_LN_START" | "SRC_LN_END" | "SRC_LN_BODY" | "SRC_LN_BODY_ACTIVE" | "SRC_LN_BODY_INACTIVE" {
+        if lane_of(l.mode, v[1]) is .Some(lane) { set_lane(mut l.skin.notes.lanes[lane], cmd, src_of(v)) }
+        return
+    }
+    // An unknown part ends the last object too, so its DST lines do not land there.
+    l.current = .None
+    match cmd {
+        "SRC_IMAGE" => l.begin(image_of(v)),
+        "SRC_NUMBER" => if number_of(v) is .Some(o) { l.begin(o) },
+        "SRC_TEXT" => {
+            let bitmap = l.font(v[2])
+            l.begin(actuon_client.skin.Object { kind: .Text, ref: v[3], align: v[4], bitmap })
+        },
+        "SRC_BARGRAPH" => l.begin(actuon_client.skin.Object { kind: .Graph, src: src_of(v), ref: v[11] + 100, dir: v[12] }),
+        "SRC_SLIDER" => l.begin(actuon_client.skin.Object { kind: .Slider, src: src_of(v), dir: v[11], range: v[12].to_f32(), ref: v[13] }),
+        "SRC_GROOVEGAUGE" | "SRC_GROOVEGAUGE_EX" => l.begin(gauge_of(v)),
+        "SRC_BGA" => l.begin(actuon_client.skin.Object { kind: .Bga }),
+        "SRC_JUDGELINE" => l.begin(actuon_client.skin.Object { src: src_of(v), lifted: true }),
+        "SRC_LIFT" => l.begin(cover_of(.LiftCover, v)),
+        "SRC_HIDDEN" => l.begin(cover_of(.HiddenCover, v)),
+        _ => {},
+    }
+}
+
+fn set_lane(mut art: actuon_client.skin.LaneArt, cmd: str, move src: actuon_client.skin.Src) {
+    match cmd {
+        "SRC_NOTE" => art.note = src,
+        "SRC_MINE" => art.mine = src,
+        "SRC_LN_START" => art.ln_start = src,
+        "SRC_LN_END" => art.ln_end = src,
+        "SRC_LN_BODY_ACTIVE" => art.ln_active = src,
+        _ => art.ln_body = src,
+    }
+}
+
+fn Loader.destination(mut l: Loader, cmd: str, line: [i32; 24]) {
+    let v = line
+    let judge = std.num.clamp(5 - v[1], 0, 5).to_u64()
+    if cmd.starts_with("DST_NOWJUDGE_1P") {
+        l.count_fill(v)
+        return l.judge_images[judge].place(l.offsets, v)
+    }
+    if cmd.starts_with("DST_NOWCOMBO_1P") {
+        v[4] = 0 - v[4] // LR2 measures combo y from the judge image upward
+        if l.judge_numbers[judge].o.align == 2 { v[3] -= l.judge_numbers[judge].o.digits * v[5] / 2 }
+        l.count_fill(v)
+        return l.judge_numbers[judge].place(l.offsets, v)
+    }
+    if cmd == "DST_NOTE" { return l.note_place(v) }
+    let .Some(at) = l.current else { return }
+    if !(cmd is "DST_IMAGE" | "DST_NUMBER" | "DST_TEXT" | "DST_BARGRAPH" | "DST_SLIDER" | "DST_GROOVEGAUGE" | "DST_BGA" | "DST_JUDGELINE" | "DST_LIFT" | "DST_HIDDEN") { return }
+    // With add_x set, the DST rect is one part wide; beatoraja widens it to all 50.
+    if cmd == "DST_GROOVEGAUGE" && l.parts[at].o.dir != 0 { v[5] = l.parts[at].o.dir * 50 }
+    l.count_fill(v)
+    l.parts[at].place(l.offsets, v)
+}
+
+fn Loader.note_place(mut l: Loader, v: [i32; 24]) {
+    let .Some(lane) = lane_of(l.mode, v[1]) else { return }
+    if !l.has_notes {
+        l.has_notes = true
+        l.parts.push(Part { o: actuon_client.skin.Object { kind: .Notes } })
+    }
+    if l.skin.notes.lanes[lane].place.is_none() {
+        l.skin.notes.lanes[lane].place = .Some(actuon_client.skin.Rect { x: v[3].to_f32(), y: (v[4] + v[6]).to_f32(), w: v[5].to_f32(), h: v[6].to_f32() })
+    }
+}
+
+fn Loader.bar_source(mut l: Loader, cmd: str, v: [i32; 24]) {
+    l.current = .None
+    let bitmap = l.font(v[2])
+    if v[1] < 0 { return }
+    let at = v[1].to_u64()
+    match cmd {
+        "SRC_BAR_BODY" => if at < l.bars.bodies.len() { l.bars.bodies[at] = src_of(v) },
+        "SRC_BAR_TITLE" => if at < l.bars.title.len() { l.bars.title[at].o = actuon_client.skin.Object { kind: .Text, align: v[4], bitmap } },
+        "SRC_BAR_LEVEL" => if at < l.bars.level.len() && number_of(v) is .Some(o) { l.bars.level[at].o = o },
+        "SRC_BAR_LAMP" => if at < l.bars.lamp.len() { l.bars.lamp[at].o = actuon_client.skin.Object { src: src_of(v) } },
+        _ => {},
+    }
+}
+
+fn Loader.bar_place(mut l: Loader, cmd: str, v: [i32; 24]) {
+    if v[1] < 0 { return }
+    let at = v[1].to_u64()
+    let body = cmd is "DST_BAR_BODY_ON" | "DST_BAR_BODY_OFF"
+    if body && at < MAX_BAR_PLACES && !l.bars.listed {
+        // As beatoraja, the list draws where the first bar is placed.
+        l.bars.listed = true
+        l.parts.push(Part { o: actuon_client.skin.Object { kind: .Songlist } })
+    }
+    l.count_fill(v)
+    match cmd {
+        "DST_BAR_BODY_ON" => if at < l.bars.on.len() { l.bars.on[at].place(l.offsets, v) },
+        "DST_BAR_BODY_OFF" => if at < l.bars.off.len() { l.bars.off[at].place(l.offsets, v) },
+        "DST_BAR_TITLE" => if at < l.bars.title.len() {
+            l.bars.title[at].place(l.offsets, v)
+            // LR2 reserves these columns on a title; WMIX fills them with 1, which reads as "a folder is picked".
+            l.bars.title[at].o.ops = []
+        },
+        "DST_BAR_LEVEL" => if at < l.bars.level.len() { l.bars.level[at].place(l.offsets, v) },
+        "DST_BAR_LAMP" => if at < l.bars.lamp.len() { l.bars.lamp[at].place(l.offsets, v) },
+        _ => {},
+    }
+}
+
+fn Loader.line(mut l: Loader, raw: str) needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    if !raw.starts_with("#") { return }
+    let f = fields(raw)
+    let cmd = std.text.ascii_upper_str(f[0][1..].clone())
+    if l.conditional(cmd, f) || l.skip || l.setting(cmd, f)? { return }
+    let v = values(f)
+    if cmd.starts_with("SRC_BAR_") { return l.bar_source(cmd, v) }
+    if cmd.starts_with("DST_BAR_") { return l.bar_place(cmd, v) }
+    if cmd.starts_with("SRC_") { return l.source(cmd, v) }
+    if cmd.starts_with("DST_") { return l.destination(cmd, v) }
+    match cmd {
+        "STARTINPUT" => l.skin.input_ms = v[1],
+        "SCENETIME" => l.skin.scene_ms = v[1],
+        "FADEOUT" => l.skin.fadeout_ms = v[1],
+        "LOADEND" => l.skin.loadend_ms = v[1],
+        "BAR_CENTER" => l.bars.center = std.num.clamp(v[1], 0, MAX_BAR_PLACES.to_i32() - 1).to_u64(),
+        _ => {},
+    }
+}
+
+fn Loader.run(mut l: Loader, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let text = actuon_client.skin_files.read_text(path, mut l.room)?
+    for raw in text.split("\n") { l.line(raw)? }
+}
+
+fn objects_of(move parts: Vec<Part>) -> Vec<actuon_client.skin.Object> {
+    let out: Vec<actuon_client.skin.Object> = []
+    for p in move parts {
+        let Part { o, .. } = move p
+        out.push(o)
+    }
+    out
+}
+
+fn finish_bars(move b: Bars) -> actuon_client.skin.SongList {
+    let set: Vec<actuon_client.skin.Src> = []
+    for i in BAR_BODIES { set.push(b.bodies[i].clone()) }
+    for i in 0..MAX_BAR_PLACES {
+        b.on[i].o.src = actuon_client.skin.Src { set: set.clone() }
+        b.off[i].o.src = actuon_client.skin.Src { set: set.clone() }
+    }
+    let Bars { center, on, off, title, level, lamp, .. } = move b
+    let by_id = objects_of(lamp)
+    let clears = lamp_clears()
+    let lamps = objects_of(blanks(clears.len()))
+    for id in 0..by_id.len() {
+        if by_id[id].keys.is_empty() { continue }
+        for i in 0..clears[id].len() {
+            let clear = clears[id][i]
+            if i == 0 || lamps[clear].keys.is_empty() { lamps[clear] = by_id[id].clone() }
+        }
+    }
+    actuon_client.skin.SongList { center, from_top: true, on: objects_of(on), off: objects_of(off), text: objects_of(title), level: objects_of(level), lamp: lamps }
+}
+
+/// What "LR2files\Theme\<name>\" stands for: <name>/Play/7key.lr2skin gives <name>, while <name>/7key.lr2skin stays in <name>.
+pub fn skin_root(path: str) -> str {
+    let d = std.path.parent(path) ?? "."
+    let .Some(up) = (try std.path.parent(d)).ok() else { return d }
+    let base = std.path.file_name(up) ?? ""
+    if base.is_empty() { return d }
+    let above = std.path.file_name(std.path.parent(up) ?? "") ?? ""
+    if std.text.eq_ignore_ascii_case(base, "skins") && !std.text.eq_ignore_ascii_case(above, "skins") { d } else { up }
+}
+
+pub fn load(from: actuon_client.skin.Load) -> actuon_client.skin.Skin needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let l = Loader {
+        // As beatoraja's Skin: without #SCENETIME the screen waits for a key.
+        skin: actuon_client.skin.Skin { scene_ms: actuon_client.skin.NO_SCENE_LIMIT },
+        options: from.options.clone(),
+        conf: from.conf.clone(),
+        mode: from.mode,
+        cache: from.cache.clone(),
+        walk: actuon_client.skin_files.Walk.new(skin_root(from.path)),
+    }
+    l.run(from.path)?
+    let most: u64 = 0
+    for i in 1..RESOLUTIONS.len() { if l.fills[i] > l.fills[most] { most = i } }
+    let size = RESOLUTIONS[l.resolution ?? most]
+    let Loader { skin, parts, fonts, judge_images, judge_numbers, has_judge, judge_shift, bars, .. } = move l
+    skin.w = size.0.to_f32()
+    skin.h = size.1.to_f32()
+    skin.objects = objects_of(parts)
+    let list = finish_bars(bars)
+    for i in 0..skin.objects.len() {
+        if skin.objects[i].disappear_line >= 0.0 { skin.objects[i].disappear_line = skin.h - skin.objects[i].disappear_line }
+        if skin.objects[i].kind is .Songlist { skin.objects[i].songlist = .Some(Box.new(list.clone())) }
+    }
+    if has_judge { skin.objects.push(actuon_client.skin.Object { kind: .Judge, judge_images: objects_of(judge_images), judge_numbers: objects_of(judge_numbers), shift: judge_shift }) }
+    // Last, as #IMAGE lines count their own position.
+    for font in move fonts { let _ = skin.add_font(font) }
+    skin
+}
+
+struct Scan { out: Vec<actuon_client.skin_files.Choice> = [], walk: actuon_client.skin_files.Walk, includes: u32 = 0, room: u64 = actuon_client.skin_files.MAX_SKIN_BYTES }
+
+/// #IF is ignored: a chooser shows every #CUSTOMOPTION, #CUSTOMFILE and #CUSTOMOFFSET.
+pub fn choices(path: str) -> Vec<actuon_client.skin_files.Choice> needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let s = Scan { walk: actuon_client.skin_files.Walk.new(skin_root(path)) }
+    s.file(path, 0)?
+    let Scan { out, .. } = move s
+    out
+}
+
+fn Scan.file(mut s: Scan, path: str, depth: u32) needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let text = actuon_client.skin_files.read_text(path, mut s.room)?
+    for raw in text.split("\n") {
+        let f = fields(raw)
+        let cmd = std.text.ascii_upper_str(f[0])
+        if cmd == "#INCLUDE" {
+            if depth > MAX_DEPTH || f.len() < 2 { continue }
+            let .Some(inc) = resolve(mut s.walk, [], f[1]) else { continue }
+            s.includes += 1
+            if s.includes > actuon_client.skin_files.MAX_INCLUDES { fail .BadInclude }
+            s.file(inc, depth + 1)?
+        } else if f.len() >= 3 {
+            s.custom(cmd, f)
+        }
+    }
+}
+
+fn Scan.custom(mut s: Scan, cmd: str, f: [str]) needs { std.sys.Fs } {
+    let name = f[1].clone()
+    let def = if f.len() > 3 { std.text.trim(f[3]).clone() } else { "" }
+    if cmd == "#CUSTOMOPTION" {
+        let items: Vec<str> = []
+        for i in 3..f.len() { if !std.text.trim(f[i]).is_empty() { items.push(std.text.trim(f[i]).clone()) } }
+        let first = if items.is_empty() { "" } else { items[0].clone() }
+        s.out.push(actuon_client.skin_files.Choice { kind: .Property, name, choices: items, def: first })
+    } else if cmd == "#CUSTOMFILE" {
+        let .Some(rel) = skin_rel(f[2]) else { return }
+        let names = actuon_client.skin_files.wild_choices(s.walk.root, rel)
+        // A folder that cannot be listed has nothing to choose from.
+        let picked = actuon_client.skin_files.closest(names, def) ?? ""
+        s.out.push(actuon_client.skin_files.Choice { kind: .File, name, choices: names, def: picked })
+    } else if cmd == "#CUSTOMOFFSET" {
+        // #CUSTOMOFFSET,name,id,x,y,w,h,r,a: an axis left out is on.
+        for i in 0..actuon_client.skin_files.AXES.len() {
+            if f.len() > i + 3 && int(f[i + 3]) <= 0 { continue }
+            s.out.push(actuon_client.skin_files.Choice { kind: .Offset, name: name.clone(), field: i })
+        }
+    }
+}

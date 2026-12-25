@@ -1,0 +1,102 @@
+namespace actuon_client.download
+
+bundle Host = { std.sys.Host, Archive, Locale, actuon_client.fs.Libc }
+
+/// `s/a.bms`, `s/差分.bme` and `s/z.bms`, each holding `x`.
+const NAMES_7Z: str = "377abcaf271c0003fd374c4e0300000000000000ca00000000000000bc73bd8678787801040600030901010100070b03000101000101000101000c01010100080a018316dc8c8316dc8c8316dc8c0000050311330073002f0061002e0062006d007300000073002f00ee5d06522e0062006d006500000073002f007a002e0062006d0073000000141a010000803ed5deb19d0100803ed5deb19d0100803ed5deb19d01121a01006b892fe62f94dd016b892fe62f94dd016b892fe62f94dd01131a010000803ed5deb19d0100803ed5deb19d0100803ed5deb19d01150e01002080a4812080a4812080a4810000"
+
+test "extraction keeps non-ASCII names and everything after them" {
+    provide { Host } {
+        init_locale()
+        let tmp = std.test.TempDir.with_prefix("extract")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let archive = tmp.join("t.7z")?
+        std.sys.Fs.write(archive, std.enc.hex_decode_vec(NAMES_7Z)?)?
+        let dest = tmp.join("out")?
+        assert extract(archive, dest)? == 3
+        for name in ["a.bms", "差分.bme", "z.bms"] { assert std.sys.Fs.read_text("$dest/s/$name")? == "x" }
+    }
+}
+
+test "an archive needing an outside decompressor is refused" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("extract")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let archive = tmp.join("t.lrz")?
+        std.sys.Fs.write(archive, std.enc.hex_decode_vec("4c525a4900060000000000000000")?)?
+        assert (try extract(archive, tmp.join("out")?)) is .Err(.BadArchive)
+    }
+}
+
+test "extract keeps files and drops escapes and links" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("extract")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let archive = tmp.join("t.tar")?
+        let entries: Vec<actuon_client.loopback.TarEntry> = [
+            actuon_client.loopback.TarEntry { name: "song/good.bms", body: "#TITLE ok\n" },
+            actuon_client.loopback.TarEntry { name: "../evil.bms", body: "bad" },
+            actuon_client.loopback.TarEntry { name: "link", kind: "2" },
+            actuon_client.loopback.TarEntry { name: "song/empty/", kind: "5" },
+        ]
+        std.sys.Fs.write(archive, actuon_client.loopback.tar_of(entries))?
+        let limited = tmp.join("limited")?
+        assert (try unpack(archive, limited, Limits { bytes: 4 })) is .Err(.TooLarge)
+        assert !actuon_client.fs.exists(limited)
+        assert (try unpack(archive, limited, Limits { entries: 2 })) is .Err(.TooManyEntries)
+        assert !actuon_client.fs.exists(limited)
+        // A folder that was there before keeps what it held.
+        std.sys.Fs.make_dir_all("$limited/kept")?
+        assert (try unpack(archive, limited, Limits { bytes: 4 })) is .Err(.TooLarge)
+        assert actuon_client.fs.exists("$limited/kept")
+        let dest = tmp.join("out")?
+        assert extract(archive, dest)? == 1
+        assert std.sys.Fs.read_text("$dest/song/good.bms")? == "#TITLE ok\n"
+        assert !actuon_client.fs.exists(tmp.join("evil.bms")?)
+        assert !actuon_client.fs.exists("$dest/link")
+        assert actuon_client.fs.exists("$dest/song/empty")
+    }
+}
+
+test "entry names cannot escape" {
+    for name in ["song/a.bms", "..hidden/a.bms"] { assert safe_entry(name) }
+    for name in ["../a.bms", "x/../../a.bms", "x\\..\\a.bms", "/etc/passwd", "C:\\a.bms", ""] { assert !safe_entry(name) }
+}
+
+test "lookup answers name the archive" {
+    assert package_url("{\"result\":\"success\",\"data\":{\"song_url\":\"https://x/a.7z\"}}") == .Some("https://x/a.7z")
+    assert package_url("{\"id\":1,\"downloadURL\":\"https://y/b.7z\"}") == .Some("https://y/b.7z")
+    assert package_url("{\"result\":\"fail\",\"data\":null}") == .None
+    assert package_url("{\"downloadURL\":\"file:///etc/passwd\"}") == .None
+    assert expand("https://x/{md5}", "abc") == "https://x/abc"
+}
+
+test "progress text" {
+    assert progress_text(1572864, 3145728) == "Downloading 1.5 / 3.0 MB"
+    assert progress_text(1572864, 0) == "Downloading 1.5 MB"
+}
+
+test "a job follows a lookup answer to its archive and unpacks it under the chart's hash" {
+    assert Job.new("http://x", "", "/r", "../a").is_none()
+    provide { Host, actuon_client.web.Curl, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("job")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let listener = actuon_client.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/a"
+        let entries: Vec<actuon_client.loopback.TarEntry> = [actuon_client.loopback.TarEntry { name: "a.bms", body: "x" }]
+        let replies: Vec<Vec<u8>> = [
+            actuon_client.loopback.ok(std.bytes.of_str("{\"downloadURL\":\"$url\"}")),
+            actuon_client.loopback.ok(actuon_client.loopback.tar_of(entries)),
+        ]
+        let job = Job.new(url, url, tmp.path(), "abc123") ?? return
+        scope {
+            let server = fork { actuon_client.loopback.serve(listener, replies) }
+            job.run()
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        assert job.state.load(.Acquire) == DONE
+        assert std.sys.Fs.read_text("${tmp.path()}/downloads/abc123/a.bms")? == "x"
+        assert actuon_client.fs.list("${tmp.path()}/downloads")?.len() == 1
+    }
+}

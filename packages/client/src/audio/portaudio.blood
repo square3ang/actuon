@@ -1,0 +1,88 @@
+namespace actuon_client.portaudio
+
+shareable extern service Pa {
+    fn initialize() -> i32 = "Pa_Initialize";
+    fn terminate() -> i32 = "Pa_Terminate";
+    fn device_count() -> i32 = "Pa_GetDeviceCount";
+    fn default_output() -> i32 = "Pa_GetDefaultOutputDevice";
+    fn device(dev: i32, mut api: i32) -> u64 = "actuon_pa_device";
+    fn default_of(api: i32) -> i32 = "actuon_pa_default_of";
+    fn open(dev: i32, api: i32, rate: u32, frames: u32, exclusive: i32, mut latency: f64) -> u64 = "actuon_pa_open";
+    fn write(stream: u64, @ptr buf: [f32], frames: std.ffi.CULong) -> i32 = "Pa_WriteStream";
+    fn stop(stream: u64) -> i32 = "Pa_StopStream";
+    fn close(stream: u64) -> i32 = "Pa_CloseStream";
+    fn loopback(@ptr mut ms: [f64], @ptr mut reported: [f64]) -> i32 = "actuon_pa_loopback";
+}
+
+const CORE_AUDIO: i32 = 5
+const ASIO: i32 = 3
+const WASAPI: i32 = 13
+pub const JACK: i32 = 12
+
+/// Best first.
+fn wanted_apis(os: std.os.Os) -> Vec<i32> { if os is .Windows { [ASIO, WASAPI] } else { [CORE_AUDIO] } }
+
+/// Windows lists one card under each API, so there the API is part of the name.
+fn device_key(os: std.os.Os, api: i32, name: str) -> str {
+    if !(os is .Windows) { return name.clone() }
+    let label = if api == ASIO { "ASIO" } else if api == WASAPI { "WASAPI" } else { "other" }
+    "$label: $name"
+}
+
+// shortcut: blocking writes, where the Zig build mixed in PortAudio's callback; go back to one if a 32-64 frame buffer crackles on Windows or macOS.
+@derive(Copy)
+pub struct Out { stream: u64, pub lead_us: i64 }
+
+fn open_on(dev: i32, api: i32, rate: u32, frames: u32) -> Option<Out> needs { Pa } {
+    if dev < 0 { return .None }
+    for exclusive in [1i32, 0] {
+        let latency: f64 = 0.0
+        let stream = Pa.open(dev, api, rate, frames, exclusive, mut latency)
+        if stream != 0 { return .Some(Out { stream, lead_us: (latency * 1000000.0).to_i64() }) }
+    }
+    .None
+}
+
+pub fn open_default_of(api: i32, rate: u32, frames: u32) -> Option<Out> needs { Pa } { open_on(Pa.default_of(api), api, rate, frames) }
+
+pub fn open_named(name: str, rate: u32, frames: u32) -> Option<Out> needs { Pa, actuon_client.fs.Libc } {
+    for d in devices() { if d.name == name { return open_on(d.dev, d.api, rate, frames) } }
+    .None
+}
+
+pub fn open_default(rate: u32, frames: u32) -> Option<Out> needs { Pa } {
+    for api in wanted_apis(std.os.target()) {
+        if open_default_of(api, rate, frames) is .Some(out) { return .Some(out) }
+    }
+    open_on(Pa.default_output(), 0, rate, frames)
+}
+
+struct Device { dev: i32, api: i32, name: str }
+
+fn devices() -> Vec<Device> needs { Pa, actuon_client.fs.Libc } {
+    let os = std.os.target()
+    let wanted = wanted_apis(os)
+    let out: Vec<Device> = []
+    for dev in 0i32..Pa.device_count() {
+        let api: i32 = 0
+        let addr = Pa.device(dev, mut api)
+        if addr == 0 || !wanted.contains(api) { continue }
+        out.push(Device { dev, api, name: device_key(os, api, actuon_client.fs.copy_c_str(addr)) })
+    }
+    out
+}
+
+pub fn output_names() -> Vec<str> needs { Pa, actuon_client.fs.Libc } { devices().map({ d => d.name.clone() }) }
+
+/// Waits until the device has room.
+pub fn Out.write(o: Out, buf: [f32]) needs { Pa } { let _ = Pa.write(o.stream, buf, std.ffi.CULong.from_u64(buf.len() / 2)) }
+
+pub fn Out.close(o: Out) needs { Pa } {
+    let _ = Pa.stop(o.stream)
+    let _ = Pa.close(o.stream)
+}
+
+test "a device's name tells one API from another only on Windows" {
+    assert device_key(.Windows, WASAPI, "Speakers") == "WASAPI: Speakers"
+    assert device_key(.MacOs, CORE_AUDIO, "Speakers") == "Speakers"
+}

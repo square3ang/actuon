@@ -1,0 +1,101 @@
+namespace actuon_server
+
+fn masked(first: u8, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    if text.len() < 126 { out.push_byte(0x80 | text.len().to_u8()) } else {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(text.len().to_u16())
+    }
+    let key: [u8; 4] = [1, 2, 3, 4]
+    for b in key { out.push_byte(b) }
+    for i in 0..text.len() { out.push_byte(text.byte(i) ^ key[i % 4]) }
+    out
+}
+
+fn new_play() -> Play {
+    Play { fd: -1, session: Session { user: 1, name: "a" }, inbox: std.bytes.Bytes.new(), last_message: 0, watched: std.sys.Interest.of(.Readable) }
+}
+
+test "frames are cut out and bad ones refused" {
+    let hello = masked(0x81, "hello")
+    assert next_frame(hello) == .Whole { fin: true, op: OP_TEXT, from: 6, to: 11 }
+    assert unmask(hello, 6, 11).to_str()? == "hello"
+    for n in 0..hello.len() { assert next_frame(hello.view_range(0, n)) == .More }
+    let long = masked(0x81, "x".repeat(4096))
+    assert next_frame(long) == .Whole { fin: true, op: OP_TEXT, from: 8, to: 4104 }
+    assert next_frame(masked(0x81, "x".repeat(4097))) == .Bad
+    // Unmasked, a reserved bit, a reserved opcode, a control frame in pieces, an 8-byte length.
+    assert next_frame([0x81, 0x01, 'x']) == .Bad
+    assert next_frame(masked(0xC1, "x")) == .Bad
+    assert next_frame(masked(0x83, "x")) == .Bad
+    assert next_frame(masked(0x09, "x")) == .Bad
+    assert next_frame([0x81, 0xFF, 0, 0]) == .Bad
+}
+
+test "a connection answers one message per gap" {
+    provide { std.sys.Host } {
+        let ctx = Ctx.new()
+        defer Ctx.close(move ctx)
+        let p = new_play()
+        p.inbox.push_bytes(masked(0x81, r#"{"type":"create","sha256":"","title":""}"#))
+        p.inbox.push_bytes(masked(0x89, "hi"))
+        assert p.work(ctx, MIN_GAP_NS - 1)
+        assert p.outbox.is_empty()
+        assert !p.work(ctx, MIN_GAP_NS)
+        assert p.outbox.view_range(0, 1)[0] == 0x81
+        assert p.session.code.len() == CODE_LEN
+        p.outbox.clear()
+        assert p.work(ctx, MIN_GAP_NS + 1)
+        assert !p.work(ctx, MIN_GAP_NS * 2)
+        assert std.enc.hex_str(p.outbox) == "8a026869"
+    }
+}
+
+test "pieces join into one message and a stray piece closes" {
+    provide { std.sys.Host } {
+        let ctx = Ctx.new()
+        defer Ctx.close(move ctx)
+        let p = new_play()
+        p.inbox.push_bytes(masked(0x01, r#"{"type":"#))
+        p.inbox.push_bytes(masked(0x80, r#""start"}"#))
+        let _ = p.work(ctx, MIN_GAP_NS)
+        assert p.outbox.is_empty()
+        let _ = p.work(ctx, MIN_GAP_NS * 2)
+        assert p.open && !p.outbox.is_empty()
+        p.outbox.clear()
+        p.inbox.push_bytes(masked(0x80, "x"))
+        let _ = p.work(ctx, MIN_GAP_NS * 3)
+        assert !p.open
+    }
+}
+
+test "commands reject bad input without leaving the room" {
+    provide { std.sys.Host } {
+        let rooms = Rooms.new()
+        let s = Session { user: 1, name: "a" }
+        assert s.answer(mut rooms, "nonsense", 1).contains(r#""type":"error","status":400"#)
+        assert s.answer(mut rooms, r#"{"type":"join","code":"nope"}"#, 1).contains(r#""status":404"#)
+        let sha = "a".repeat(64)
+        let _ = s.answer(mut rooms, "{\"type\":\"create\",\"sha256\":\"$sha\",\"title\":\"song\"}", 1)
+        assert !s.code.is_empty()
+        let long = "x".repeat(257)
+        assert s.answer(mut rooms, "{\"type\":\"chart\",\"sha256\":\"$sha\",\"title\":\"$long\"}", 1).contains(r#""status":400"#)
+        assert s.answer(mut rooms, r#"{"type":"start"}"#, 1).contains(r#""type":"room""#)
+    }
+}
+
+test "a connection can be paused and watched again" {
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        let reading = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: raw.to_u64() }, reading)?
+        watch(mut poll, raw, reading, std.sys.Interest.empty())?
+        watch(mut poll, raw, std.sys.Interest.empty(), std.sys.Interest.of(.Writable))?
+        watch(mut poll, raw, std.sys.Interest.of(.Writable), reading)?
+    }
+}

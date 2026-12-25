@@ -1,0 +1,253 @@
+namespace actuon_client.skin
+
+fn sized(w: f32, h: f32) -> Skin { Skin { w, h, images: [Image { path: .None, size: .Some((100.0, 50.0)) }] } }
+
+fn at(x: f32, y: f32, w: f32, h: f32) -> Vec<Key> { [Key { x, y, w, h }] }
+
+fn cell(x: i32) -> Src { Src { tex: 0, x, w: 10, h: 10 } }
+
+fn bar_at(y: f32) -> Object { Object { src: cell(0), keys: at(0.0, y, 100.0, 10.0) } }
+
+fn places(d: [Draw]) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for c in d { if c is .Sprite { at: r, .. } { out.push(r) } }
+    out
+}
+
+fn sources(d: [Draw]) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for c in d { if c is .Sprite { from: r, .. } { out.push(r) } }
+    out
+}
+
+fn shown(s: Skin, st: State, mouse: Mouse = Mouse {}) -> Vec<Draw> needs { actuon_client.lua.Access } {
+    let own = State { select: .None, autoplay: st.autoplay, total_notes: st.total_notes, snap: st.snap, load_frac: st.load_frac, lift: st.lift }
+    draw_static(s, mut own, 0, s.w * 2.0, s.h * 2.0, mouse).out
+}
+
+test "a bar's row wraps around the list, the center showing the cursor" {
+    assert bar_row(3.0, 8, 8, 5) == 3
+    assert bar_row(0.0, 7, 8, 5) == 4
+    assert bar_row(4.0, 9, 8, 5) == 0
+}
+
+test "a short or gapped text list falls back on its first entry" {
+    let texts: Vec<Object> = []
+    for _ in 0..11u64 { texts.push(Object { keys: [Key {}] }) }
+    assert bar_text_index(.Folder, texts) == 4
+    assert bar_text_index(.Folder, texts.view_of()[0..2]) == 0
+    texts[4] = Object {}
+    assert bar_text_index(.Folder, texts) == 0
+}
+
+test "hits fold into the bin of their note, once each" {
+    let st = State { notes: [actuon_core.Note { time_us: 1_000_000, wav: -1, lane: 0, kind: .Normal, pair: -1 }, actuon_core.Note { time_us: 9_000_000, wav: -1, lane: 0, kind: .Mine, pair: -1 }] }
+    st.set_graph(10_000_000)
+    let bins = st.graph_totals.len()
+    st.snap.hits[0] = actuon_client.session.Hit { note: 0, judge: 2 }
+    st.snap.hits[1] = actuon_client.session.Hit { note: 1, judge: 4 }
+    st.snap.hits[2] = actuon_client.session.Hit { note: 99, judge: 1 }
+    st.snap.hit_seq = 3
+    st.fold_hits()
+    st.fold_hits()
+    assert st.graph_judged[bin_of(1_000_000, 10_000_000, bins)][2] == 1
+    assert st.graph_judged[bin_of(9_000_000, 10_000_000, bins)][4] == 0
+    assert st.graph_totals[bin_of(1_000_000, 10_000_000, bins)] == 1 && st.note_counts == [1, 0, 0, 0]
+}
+
+test "song select tells the skin about the IR, its panel and options" {
+    let st = State { select: .Some(SelectInfo {}) }
+    assert st.opt(50) && !st.opt(51)
+    st.board = .Some(actuon_client.ir.Board { ok: true, total: 7 })
+    assert st.opt(51) && !st.opt(50) && st.opt(602)
+    assert st.num(200) == .Some(7) && st.text(1020) == "Actuon IR"
+    let assist = actuon_client.config.Config {}.assist
+    assist.no_mine = true
+    let cfg = actuon_client.config.Config { random: 3, gauge_auto_shift: 4, bga: false, hs_fix: 3, assist, gas_floor: 2 }
+    st.select = .Some(SelectInfo { panel: 2, cfg, replays: 2, replay_slot: 1, sort_index: 5, mode_index: 2 })
+    assert st.opt(22) && st.opt(1197) && st.opt(1199) && st.opt(1206) && !st.opt(20) && !st.opt(21)
+    for (button, want) in [(42i32, 3i64), (78, 4), (72, 2), (55, 0), (307, 1), (341, 2), (12, 5), (11, 2)] { assert st.num(BUTTON_INDEX + button) == .Some(want) }
+}
+
+test "scores, ranks and pace" {
+    let st = State { total_notes: 20_000 }
+    // An EX past what u32 times 200000 fits.
+    st.snap.score.counts[0] = [10_000, 0]
+    st.snap.score.counts[1] = [1_475, 0]
+    assert st.num(100) == .Some(107_375)
+    assert rank_index(0.9) == 0 && rank_index(0.8) == 1 && rank_index(0.0) == 7
+    let pace = State { total_notes: 100, target_ex: 200 }
+    // The skin's pace counts notes passed, not empty presses.
+    pace.snap.score.passed = 10
+    pace.snap.score.counts[5] = [50, 0]
+    assert pace.num(153) == .Some(-20)
+}
+
+test "timers follow keys, bombs and holds" {
+    let st = State {}
+    let snap = actuon_client.session.Snapshot { time_us: 1_000_000, last_judge: 0, judge_at_us: 1_000_000 }
+    snap.held[0] = true
+    snap.flash_at_us[0] = 1_000_000
+    snap.bomb_at_us[0] = 1_000_000
+    snap.holding[0] = 5
+    snap.score.combo = 1
+    st.update(snap)
+    assert st.timer(101) == 1000 && st.timer(121) == -1 && st.timer(51) == 1000 && st.timer(71) == 1000 && st.timer(46) == 1000 && st.timer(446) == 1000
+    snap.time_us = 1_500_000
+    snap.held[0] = false
+    snap.holding[0] = -1
+    st.update(snap)
+    assert st.timer(101) == -1 && st.timer(121) == 1500 && st.timer(71) == -1 && st.timer(51) == 1000
+    assert st.timer(99999) == -1 && st.timer(-1) == -1
+}
+
+test "images scale to the window, take their animation frame, flip and hide by option" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let s = sized(100.0, 100.0)
+        s.objects.push(Object { src: Src { tex: 0, w: -1, h: -1, divx: 2 }, keys: at(10.0, 20.0, 30.0, -40.0) })
+        s.objects.push(Object { src: Src { tex: 0, w: 10, h: 10 }, keys: at(0.0, 0.0, 1.0, 1.0), ops: [33] })
+        s.objects.push(Object { src: Src { tex: 7 }, keys: at(0.0, 0.0, 1.0, 1.0) })
+        let d = shown(s, State {})
+        assert d.len() == 1
+        assert places(d) == [Rect { x: 20.0, y: -40.0, w: 60.0, h: 80.0 }]
+        assert sources(d) == [Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }]
+        assert d[0] is .Sprite { look, .. } && look.flip_y && !look.flip_x
+        assert shown(s, State { autoplay: true }).len() == 2
+    }
+}
+
+test "numbers align, pad and sign their digits" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let glyphs = Src { tex: 0, w: 100, h: 10, divx: 10 }
+        let s = sized(100.0, 100.0)
+        s.objects.push(Object { kind: .Number, src: glyphs, ref: 74, digits: 4, keys: at(0.0, 0.0, 5.0, 5.0) })
+        let st = State { total_notes: 42 }
+        let d = shown(s, st)
+        // Right aligned in four places.
+        assert places(d).map({ r => r.x }) == [20.0, 30.0]
+        assert sources(d).map({ r => r.x }) == [40.0, 20.0]
+        s.objects[0].zero_pad = true
+        assert sources(shown(s, st)).map({ r => r.x }) == [0.0, 0.0, 40.0, 20.0]
+        s.objects[0].align = 1
+        assert places(shown(s, st)).map({ r => r.x }) == [0.0, 10.0]
+        // EX - best: -1 of a signed font draws row two's sign and digit.
+        let signed = Object { kind: .Number, src: Src { tex: 0, w: 120, h: 20, divx: 12, divy: 2 }, ref: 153, signed: true, digits: 3, align: 1, keys: at(0.0, 0.0, 5.0, 5.0) }
+        s.objects = [signed]
+        let behind = State { total_notes: 1, select: .None }
+        behind.target_ex = 1
+        behind.target_live = true
+        let f = Frame.new(s, behind, 0, 100.0, 100.0, Mouse {})
+        f.object(s, behind, s.objects[0], s.objects[0].keys[0])
+        assert sources(f.out) == [Rect { x: 110.0, y: 10.0, w: 10.0, h: 10.0 }, Rect { x: 10.0, y: 10.0, w: 10.0, h: 10.0 }]
+    }
+}
+
+test "a gauge lights its parts and marks its tip" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let nodes: Vec<Src> = []
+        for i in 0..6i32 { nodes.push(Src { tex: 0, x: i * 10, w: 10, h: 10 }) }
+        let s = sized(100.0, 100.0)
+        s.objects.push(Object { kind: .Gauge, nodes, parts: 10, keys: at(0.0, 0.0, 100.0, 5.0) })
+        let st = State {}
+        st.snap.gauge = 85.0
+        // Normal clears at 80: eight parts are green, the ninth is the lit red tip, the last is unlit red.
+        assert sources(shown(s, st)).map({ r => r.x }) == [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 40.0, 20.0]
+    }
+}
+
+test "a slider moves the IR list only when the press lands on its track" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let s = sized(100.0, 100.0)
+        s.objects.push(Object { kind: .Slider, src: Src { tex: 0, w: 10, h: 10 }, ref: 8, dir: 2, range: 50.0, changeable: true, keys: at(0.0, 0.0, 10.0, 10.0) })
+        let st = State { board: .Some(actuon_client.ir.Board { ok: true, total: 100 }) }
+        let press = Mouse { x: 5.0, y: 25.0, down: true, clicked: true }
+        let d = draw_static(s, mut st, 0, 100.0, 100.0, press)
+        assert d.took_mouse && places(d.out)[0].y == 25.0 && st.float(8) == 0.5
+        assert !draw_static(s, mut st, 0, 100.0, 100.0, Mouse { x: 50.0, ..press }).took_mouse
+        let plain = State {}
+        assert !draw_static(s, mut plain, 0, 100.0, 100.0, press).took_mouse
+    }
+}
+
+test "text falls to a file font, or lays out a bitmap one squeezed to its box" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let s = sized(100.0, 100.0)
+        s.objects.push(Object { kind: .Text, constant: "AB", align: 2, font: .Some("a.ttf"), keys: at(50.0, 0.0, 10.0, 20.0) })
+        let d = shown(s, State {})
+        assert d[0] is .Text { text, x, size, align, font, .. } && text == "AB" && x == 100.0 && size == 40 && align is .Right && font == .Some("a.ttf")
+        let font = actuon_client.bitfont.BitmapFont { size: 10.0, lr2: true, margin: 0.0, first_tex: 0 }
+        font.glyphs.insert(65, actuon_client.bitfont.Glyph { page: 0, x: 0.0, y: 0.0, w: 10.0, h: 10.0, advance: 10.0 })
+        font.glyphs.insert(66, actuon_client.bitfont.Glyph { page: 0, x: 10.0, y: 0.0, w: 10.0, h: 10.0, advance: 10.0 })
+        s.fonts.push(font)
+        s.objects = [Object { kind: .Text, constant: "A?B", bitmap: .Some(0u64), keys: at(0.0, 0.0, 10.0, 10.0) }]
+        // 20 wide at full size, in a box of 10.
+        assert places(shown(s, State {})) == [Rect { x: 0.0, y: 0.0, w: 10.0, h: 20.0 }, Rect { x: 10.0, y: 0.0, w: 10.0, h: 20.0 }]
+    }
+}
+
+test "a cover shows only what is above its line, and the lift moves it" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let s = sized(100.0, 100.0)
+        s.notes.lanes[0].place = .Some(Rect { x: 0.0, y: 80.0, w: 10.0, h: 5.0 })
+        s.objects.push(Object { kind: .LiftCover, src: Src { tex: 0, w: 10, h: 100 }, lifted: true, disappear_line: 20.0, keys: at(0.0, 80.0, 10.0, 80.0) })
+        assert places(shown(s, State {})).is_empty()
+        let d = shown(s, State { lift: 0.5 })
+        assert places(d) == [Rect { x: 0.0, y: 80.0, w: 20.0, h: 80.0 }]
+        assert sources(d)[0].h == 50.0
+    }
+}
+
+test "a picture fits, crops or fills its box" {
+    let box_ = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+    assert fit(1, 200.0, 100.0, box_).1 == Rect { x: 0.0, y: 25.0, w: 100.0, h: 50.0 }
+    assert fit(3, 200.0, 100.0, box_).0 == Rect { x: 50.0, y: 0.0, w: 100.0, h: 100.0 }
+    assert fit(0, 200.0, 100.0, box_).1 == box_
+    assert fit(3, 0.0, 0.0, box_).1 == box_
+}
+
+test "song bars slide, answer clicks and place their parts" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let off: Vec<Object> = [bar_at(0.0), bar_at(10.0), bar_at(20.0)]
+        let title = Object { kind: .Text, keys: at(5.0, 1.0, 50.0, 8.0) }
+        let s = sized(100.0, 100.0)
+        s.objects.push(Object { kind: .Songlist, songlist: .Some(Box.new(SongList { center: 1, off, text: [title], from_top: true })) })
+        assert s.bar_places() == .Some((3u64, 1u64))
+        let bars: Vec<Bar> = []
+        for i in 0..3u64 { bars.push(Bar { label: "song $i", kind: .Song }) }
+        let list = BarList { len: 5, scroll: 0.0, bars }
+        let st = State { select: .Some(SelectInfo {}) }
+        let d = draw_select(s, mut st, list, 0, 100.0, 100.0, Mouse { x: 50.0, y: 25.0, down: true, clicked: true })
+        assert places(d.out).map({ r => r.y }) == [0.0, 10.0, 20.0]
+        assert d.clicked == .Some(1u64)
+        let titles: Vec<f32> = []
+        for c in d.out { if c is .Text { y, max_w, .. } { if max_w == 50.0 { titles.push(y) } } }
+        assert titles == [1.0, 11.0, 21.0]
+        list.scroll = 0.5
+        assert places(draw_select(s, mut st, list, 0, 100.0, 100.0, Mouse {}).out).map({ r => r.y }) == [0.0, 5.0, 15.0]
+    }
+}
+
+test "notes fall to the judge line, long notes stretch, and past ones are gone" {
+    provide { std.sys.Host, actuon_client.lua.Access } {
+        let text = "#BPM 120\n#LNOBJ ZZ\n#WAV01 a\n#00111:01\n#00211:01ZZ\n"
+        let chart = actuon_core.parse_chart(.Bms, std.bytes.of_str(text), actuon_core.ParseOptions {}) ?? actuon_core.Chart {}
+        let cfg = actuon_client.config.Config {}
+        let play = actuon_client.session.Session.new(actuon_client.session.Loaded { chart, params: actuon_client.session.Params { path: "" }, wavs: [] }, cfg, [])
+        let s = sized(100.0, 100.0)
+        s.notes.lanes[0] = LaneArt { note: cell(1), ln_start: cell(2), ln_end: cell(3), ln_body: cell(4), place: .Some(Rect { x: 10.0, y: 80.0, w: 10.0, h: 4.0 }) }
+        s.objects = [Object { kind: .Notes }]
+        let v = actuon_client.scroll.NoteView.new(play.chart)
+        let st = State {}
+        st.start(play, cfg)
+        play.snap.time_us = play.chart.notes[0].time_us
+        let d = draw_play(s, mut st, play, mut v, cfg, 100.0, 100.0, Mouse {})
+        // On the line at its own time.
+        assert places(d.out)[0] == Rect { x: 10.0, y: 76.0, w: 10.0, h: 4.0 } && sources(d.out)[0].x == 1.0
+        play.snap.time_us = play.chart.notes[1].time_us
+        let ln = draw_play(s, mut st, play, mut v, cfg, 100.0, 100.0, Mouse {}).out
+        assert sources(ln).map({ r => r.x }) == [4.0, 2.0]
+        assert places(ln)[1].y == 76.0 && places(ln)[0].y + places(ln)[0].h == 76.0
+        play.snap.time_us = 60_000_000
+        assert draw_play(s, mut st, play, mut v, cfg, 100.0, 100.0, Mouse {}).out.is_empty()
+    }
+}

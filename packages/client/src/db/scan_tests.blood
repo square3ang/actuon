@@ -1,0 +1,196 @@
+namespace actuon_client.db
+
+bundle ScanHost = { std.sys.Host, Sqlite, Mounts, actuon_client.fs.Libc, std.tasks.PoolTasks }
+
+const CHART: str = "#TITLE t\n#BPM 120\n#WAV01 a.wav\n#00111:01\n"
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+fn scan_all(db: Db, roots: Vec<str>) -> ScanStats needs { ScanAccess } fails { DbError, Canceled } {
+    let watch = Watch.new()
+    defer watch.close()
+    scan(db, roots, ScanControl.new(), mut watch)?
+}
+
+test "a scan stores every chart and skips them next time" {
+    provide { ScanHost } {
+        let tmp = std.test.TempDir.with_prefix("scan")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        for i in 0..40 { put("$root/p$i/a.bms", "$CHART#ARTIST $i\n")? }
+        put("$root/.hidden/x.bms", CHART)?
+        put("$root/p1/readme.txt", "x")?
+        // Links back to the root must not walk it again.
+        provide { std.os.Libc } {
+            std.os.symlink(".", "$root/loop")?
+            std.os.symlink(".", "$root/p2/loop")?
+        }
+        let db = memory()?
+        defer db.close()
+        let control = ScanControl.new()
+        let watch = Watch.new()
+        defer watch.close()
+        assert scan(db, [root.clone()], control, mut watch)? == ScanStats { parsed: 40 }
+        assert control.progress.load(.Acquire) == 40
+        assert db.find_int("SELECT COUNT(*) FROM song WHERE title='t' AND notes=1 AND length(sha256)=64")? == .Some(40)
+        assert scan_all(db, [root.clone()])? == ScanStats {}
+    }
+}
+
+test "a canceled scan stops and stores nothing" {
+    provide { ScanHost } {
+        let tmp = std.test.TempDir.with_prefix("scan-stop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put("$root/a.bms", CHART)?
+        let db = memory()?
+        defer db.close()
+        let control = ScanControl.new()
+        control.cancel.store(true, .Release)
+        let watch = Watch.new()
+        defer watch.close()
+        let stopped: Option<ScanStats> = try scan(db, [root.clone()], control, mut watch)
+        assert stopped is .None
+        assert db.find_int("SELECT (SELECT COUNT(*) FROM song) + (SELECT COUNT(*) FROM unparsed)")? == .Some(0)
+    }
+}
+
+test "a root inside another, or added twice, is scanned once" {
+    assert outer_roots(["/bms/pack", "/bms", "/bms2", "/bms"]) == ["/bms", "/bms2"]
+    assert is_directly_in("/a//b", "/a/")
+    assert !is_directly_in("/a/b/c", "/a")
+    assert like_prefix("a%b_\\") == "a\\%b\\_\\\\%"
+}
+
+test "a scan drops gone charts only in folders it could read" {
+    provide { ScanHost } {
+        let tmp = std.test.TempDir.with_prefix("scan-gone")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/bms")?
+        put("$root/file", "not a folder")?
+        let db = memory()?
+        defer db.close()
+        for (path, sha) in [("bms/gone.bms", "a"), ("bms2/kept.bms", "b"), ("file/kept.bms", "c")] {
+            db.run("INSERT INTO song(path,folder,sha256,md5,mtime,size) VALUES(?1,'',?2,'',0,0)", [.Text("$root/$path"), .Text(sha.clone())])?
+        }
+        assert scan_all(db, ["$root/bms", "$root/file"])? == ScanStats { removed: 1 }
+        assert db.find_text("SELECT group_concat(sha256) FROM (SELECT * FROM song ORDER BY sha256)")? == .Some("b,c")
+    }
+}
+
+test "a chart that fails to parse is read again only when it changes, and forgotten when gone" {
+    provide { ScanHost } {
+        let tmp = std.test.TempDir.with_prefix("scan-bad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let db = memory()?
+        defer db.close()
+        put("$root/broken.bmson", "{")?
+        assert scan_all(db, [root.clone()])? == ScanStats { failed: 1 }
+        assert scan_all(db, [root.clone()])? == ScanStats {}
+        put("$root/broken.bmson", "{\"")?
+        assert scan_all(db, [root.clone()])? == ScanStats { failed: 1 }
+        std.sys.Fs.remove("$root/broken.bmson")?
+        assert scan_all(db, [root.clone()])? == ScanStats {}
+        assert db.find_int("SELECT COUNT(*) FROM unparsed")? == .Some(0)
+    }
+}
+
+test "LN on any #RANDOM branch leaves the LN type open" {
+    provide { ScanHost } {
+        let tmp = std.test.TempDir.with_prefix("scan-ln")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let head = "#BPM 120\n#WAV01 a.wav\n#00111:01\n#RANDOM 2\n#IF 1\n#00112:01\n#ENDIF\n#IF 2\n"
+        put("$root/ln.bms", "$head#TITLE ln\n#00151:0101\n#ENDIF\n#ENDRANDOM\n")?
+        put("$root/plain.bms", "$head#TITLE plain\n#00113:01\n#ENDIF\n#ENDRANDOM\n")?
+        let db = memory()?
+        defer db.close()
+        let _ = scan_all(db, [root.clone()])?
+        assert db.find_int("SELECT has_open_ln FROM song WHERE path LIKE '%/ln.bms'")? == .Some(1)
+        assert db.find_int("SELECT has_open_ln FROM song WHERE path LIKE '%/plain.bms'")? == .Some(0)
+    }
+}
+
+test "a watched rescan reads only changed folders and falls back when events are lost" {
+    if !std.os.linux() { return }
+    provide { ScanHost } {
+        let tmp = std.test.TempDir.with_prefix("watch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put("$root/old/a.bms", CHART)?
+        put("$root/gone/deep/b.bms", CHART)?
+        let db = memory()?
+        defer db.close()
+        let watch = Watch.new()
+        defer watch.close()
+        let control = ScanControl.new()
+        // A root as typed may end in a separator.
+        let roots: Vec<str> = ["$root/"]
+        assert scan(db, roots, control, mut watch)? == ScanStats { parsed: 2 }
+        // A pass over every chart's time would read them all again now.
+        db.exec("UPDATE song SET mtime=1")?
+        assert scan(db, roots, control, mut watch)? == ScanStats {}
+        put("$root/new/c.bms", CHART)?
+        std.sys.Fs.remove_tree("$root/gone")?
+        assert scan(db, roots, control, mut watch)? == ScanStats { parsed: 1, removed: 1 }
+        put("$root/old/d.bms", CHART)?
+        assert scan(db, roots, control, mut watch)? == ScanStats { parsed: 2 }
+        db.exec("UPDATE song SET mtime=1")?
+        watch.lost = true
+        assert scan(db, roots, control, mut watch)? == ScanStats { parsed: 3 }
+    }
+}
+
+test "a watched folder made again under its name, or moved to another watched one, stays watched" {
+    if !std.os.linux() { return }
+    provide { ScanHost } {
+        let tmp = std.test.TempDir.with_prefix("watch-move")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let pack = "$root/a/pack"
+        put("$pack/sub/1.bms", CHART)?
+        std.sys.Fs.make_dir_all("$root/b")?
+        let db = memory()?
+        defer db.close()
+        let watch = Watch.new()
+        defer watch.close()
+        let control = ScanControl.new()
+        assert scan(db, [root.clone()], control, mut watch)? == ScanStats { parsed: 1 }
+        // As re-extracting an archive does.
+        std.sys.Fs.remove_tree(pack)?
+        put("$pack/2.bms", CHART)?
+        assert scan(db, [root.clone()], control, mut watch)? == ScanStats { parsed: 1, removed: 1 }
+        put("$pack/3.bms", CHART)?
+        assert scan(db, [root.clone()], control, mut watch)? == ScanStats { parsed: 1 }
+        std.sys.Fs.rename(pack, "$root/b/pack")?
+        assert scan(db, [root.clone()], control, mut watch)? == ScanStats { parsed: 2, removed: 2 }
+        put("$root/b/pack/4.bms", CHART)?
+        assert scan(db, [root.clone()], control, mut watch)? == ScanStats { parsed: 1 }
+    }
+}
+
+test "finding gone charts uses the path index and takes wildcards as plain text" {
+    provide { ScanHost } {
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO song(path,folder,sha256,md5) VALUES('/a%b/gone.bms','/a%b','1','1'),('/aXb/kept.bms','/aXb','2','2')")?
+        let gone: Vec<(str, bool)> = []
+        Scan {}.find_unseen(db, "/a%b", mut gone)?
+        assert gone == [("/a%b/gone.bms", false)]
+        let plan = db.prepare("EXPLAIN QUERY PLAN $UNDER", [.Text("/a"), .Text(prefix_end("/a"))])?
+        defer plan.finalize()
+        let steps = ""
+        while plan.next()? { steps.push(plan.text(3)) }
+        assert steps.contains("SEARCH song")
+    }
+}
+
+test "network and FUSE mounts go unwatched, local file systems do not" {
+    for magic in [0x6969u32, 0xff534d42, 0x65735546] { assert is_remote_fs(magic) }
+    for magic in [0xef53u32, 0x9123683e, 0x01021994] { assert !is_remote_fs(magic) }
+}

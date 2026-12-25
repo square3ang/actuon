@@ -1,0 +1,159 @@
+// shortcut: only Linux reports changes; elsewhere every scan reads each chart's time, port FSEvents and ReadDirectoryChangesW when those builds ship.
+namespace actuon_client.db
+
+shareable extern service Mounts {
+    fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 = "statfs";
+}
+
+const IN_ATTRIB: u32 = 0x4
+const IN_CLOSE_WRITE: u32 = 0x8
+const IN_MOVED: u32 = 0xc0
+const IN_CREATE: u32 = 0x100
+const IN_DELETE: u32 = 0x200
+const IN_SELF_GONE: u32 = 0xc00
+const IN_UNMOUNT: u32 = 0x2000
+const IN_Q_OVERFLOW: u32 = 0x4000
+const IN_IGNORED: u32 = 0x8000
+const IN_ONLYDIR: u32 = 0x1000000
+const WATCHED: u32 = IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED | IN_CREATE | IN_DELETE | IN_SELF_GONE | IN_ONLYDIR
+const EVENT_HEAD: u64 = 16
+/// Larger than glibc's and musl's struct statfs.
+const STATFS_ROOM: u64 = 256
+
+struct Folder { real: str, wd: i32 }
+
+pub struct Watch {
+    /// By walked path. `reals` stops a link from walking a watched folder again.
+    dirs: Map<str, Folder>
+    reals: Set<str>
+    paths: Map<i32, str>
+    roots: Vec<str>
+    lost: bool
+    /// Set once the system runs out of watches: retrying would cost a full pass every time.
+    off: bool
+    handles: Option<std.sys.LinuxWatchHandles>
+}
+
+pub fn Watch.new() -> Watch {
+    Watch { dirs: Map.new(), reals: Set.new(), paths: Map.new(), roots: [], lost: true, off: false, handles: .None }
+}
+
+pub fn Watch.close(mut w: Watch) needs { std.sys.Fs } {
+    w.clear()
+    if w.handles is .Some(h) { std.sys.pal_watch_linux_close(h.ifd, h.ep) }
+    w.handles = .None
+    w.lost = true
+}
+
+/// Changed folders, each true when the folder itself went, as its name may come back as another folder.
+/// `.None` when this scan must read every chart's time.
+fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs { std.sys.Fs } {
+    if !w.lost && w.roots == roots {
+        if w.drain() is .Some(dirty) { return .Some(dirty) }
+    }
+    w.clear()
+    w.roots = roots.clone()
+    w.lost = w.off || !w.start()
+    .None
+}
+
+fn Watch.start(mut w: Watch) -> bool needs { std.sys.Fs } {
+    if !std.os.linux() { return false }
+    if w.handles is .None { w.handles = (try std.sys.pal_watch_linux_open()).ok() }
+    w.handles.is_some()
+}
+
+fn Watch.fd(w: Watch) -> i32 { if w.handles is .Some(h) { h.ifd } else { -1 } }
+
+fn Watch.ep(w: Watch) -> i32 { if w.handles is .Some(h) { h.ep } else { -1 } }
+
+/// Before the folder is listed, so a change made during the listing still shows next time.
+fn Watch.add(mut w: Watch, path: str, real: str) needs { std.sys.Fs, std.sys.Stdio, Mounts } {
+    if w.lost { return }
+    // A folder nobody watches could change unnoticed, as on a network drive or an unplugged one.
+    if on_remote_fs(path) {
+        w.lost = true
+        return
+    }
+    let wd = std.sys.pal_watch_linux_add_watch(w.fd(), std.bytes.of_str(path), WATCHED)
+    if wd < 0 {
+        w.lost = true
+        // The call does not say why, but a folder that can be listed can be watched unless watches ran out.
+        if (try actuon_client.fs.list(path)) is .Ok(_) {
+            std.sys.Stdio.eprintln("out of folder watches; each rescan now reads every chart's time")
+            w.off = true
+            // Other programs need the watches this one can no longer use.
+            w.clear()
+        }
+        return
+    }
+    w.paths.insert(wd, path.clone())
+    w.dirs.insert(path.clone(), Folder { real: real.clone(), wd })
+    let _ = w.reals.insert(real.clone())
+}
+
+fn Watch.has(w: Watch, real: str) -> bool { w.reals.contains(real) }
+
+fn Watch.watched(w: Watch, path: str) -> bool { w.dirs.contains(path) }
+
+fn Watch.children(w: Watch, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in w.dirs.keys_view() { if is_directly_in(p, dir) { out.push(p.clone()) } }
+    out
+}
+
+fn Watch.drop_tree(mut w: Watch, path: str) needs { std.sys.Fs } {
+    for p in w.dirs.keys() {
+        if !holds(path, p) { continue }
+        let folder = w.dirs.lookup(p) ?? continue
+        std.sys.pal_watch_linux_rm_watch(w.fd(), folder.wd)
+        let _ = w.paths.remove(folder.wd)
+        let _ = w.reals.remove(folder.real)
+        let _ = w.dirs.remove(p)
+    }
+}
+
+fn Watch.clear(mut w: Watch) needs { std.sys.Fs } {
+    for folder in w.dirs.values_view() { std.sys.pal_watch_linux_rm_watch(w.fd(), folder.wd) }
+    w.dirs.clear()
+    w.paths.clear()
+    w.reals = Set.new()
+}
+
+/// `.None` when events were lost.
+fn Watch.drain(mut w: Watch) -> Option<Map<str, bool>> needs { std.sys.Fs } {
+    let dirty: Map<str, bool> = Map.new()
+    let buf = Vec.zeroed_u8(16384)
+    loop {
+        let waiting: Option<bool> = try std.sys.pal_watch_linux_wait(w.ep(), 0)
+        if waiting is .None { return .None }
+        if waiting == .Some(false) { return .Some(dirty) }
+        let n = std.sys.pal_watch_linux_read(w.fd(), mut buf)
+        if n <= 0 { return .None }
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let wd = std.bytes.load_i32_le(buf, at)
+            let mask = std.bytes.load_u32_le(buf, at + 4)
+            at += EVENT_HEAD + std.bytes.load_u32_le(buf, at + 12).to_u64()
+            if mask & (IN_Q_OVERFLOW | IN_UNMOUNT) != 0 { return .None }
+            let path = w.paths.lookup(wd) ?? continue
+            let gone = mask & (IN_SELF_GONE | IN_IGNORED) != 0
+            // The parent reports a folder that went, but a root has no watched parent.
+            if gone && w.roots.contains(path) { return .None }
+            if mask & IN_IGNORED != 0 { let _ = w.paths.remove(wd) }
+            let was_gone = dirty.lookup(path) ?? false
+            dirty.insert(path, gone || was_gone)
+        }
+    }
+}
+
+/// Network and FUSE mounts accept a watch but never report another machine's changes.
+fn on_remote_fs(path: str) -> bool needs { Mounts } {
+    let out = Vec.zeroed_u8(STATFS_ROOM)
+    Mounts.statfs(actuon_client.fs.c_bytes(path), mut out) == 0 && is_remote_fs(std.bytes.load_u32_le(out, 0))
+}
+
+fn is_remote_fs(magic: u32) -> bool {
+    // NFS, SMB, CIFS, SMB2, FUSE, 9P, Ceph
+    magic is 0x6969 | 0x517b | 0xff534d42 | 0xfe534d42 | 0x65735546 | 0x01021997 | 0x00c36400
+}

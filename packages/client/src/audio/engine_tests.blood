@@ -1,0 +1,70 @@
+namespace actuon_client.engine
+
+/// Gives a running engine up to 5 s.
+priv fn wait_until(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "a running engine keeps the song clock through start, seek and pause" {
+    provide { std.sys.Host, Live, std.Log.Null, std.tasks.PoolTasks } {
+        let e = Engine.new(48000, "", Device { silent: true })
+        let (started, sought, held) = scope {
+            let audio = fork { e.run() }
+            e.load(actuon_client.mixer.Song {}, 1000000)
+            e.start()
+            assert !e.clock_ready()
+            let started = wait_until({ => e.clock_ready() }) && e.song_us() > 900000
+            e.seek(60000000)
+            let sought = !e.clock_ready() && wait_until({ => e.clock_ready() }) && e.song_us() > 59900000
+            e.pause()
+            std.sys.Clock.sleep(std.time.millis(50))
+            let at = e.song_frame.load(.Acquire)
+            std.sys.Clock.sleep(std.time.millis(50))
+            let held = e.song_frame.load(.Acquire) == at
+            e.stop()
+            std.tasks.Task.join_ok(move audio)
+            (started, sought, held)
+        }
+        Engine.close(move e)
+        assert started
+        assert sought
+        assert held
+    }
+}
+
+test "a dropped sound's place is handed out again" {
+    provide { std.sys.Host, Live, std.Log.Null, std.tasks.PoolTasks } {
+        let e = Engine.new(48000, "", Device { silent: true })
+        let ids: Vec<u64> = []
+        for _ in 0..actuon_client.mixer.UI_SOUNDS { if e.add_sound([0.0f32, 0.0]) is .Some(id) { ids.push(id) } }
+        assert ids.len() == actuon_client.mixer.UI_SOUNDS
+        assert e.add_sound([]).is_none()
+        let back = scope {
+            let audio = fork { e.run() }
+            e.drop_sound(7)
+            // Every command collects what the mixer has let go of.
+            let back = wait_until({ =>
+                e.ui_gain(0, 0.0)
+                e.inbox.with({ mut b => b.free_ids.len() == 1 })
+            })
+            e.stop()
+            std.tasks.Task.join_ok(move audio)
+            back
+        }
+        assert back
+        assert e.add_sound([]) == .Some(7u64)
+        Engine.close(move e)
+    }
+}
+
+test "gains reach the mixer as set" {
+    let e = Engine.new(48000, "", Device {})
+    let g = actuon_client.mixer.Gains { master: 0.5, key: 0.25, bg: 0.75 }
+    e.set_gains(g)
+    assert e.gains() == g
+    Engine.close(move e)
+}

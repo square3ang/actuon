@@ -1,0 +1,95 @@
+namespace actuon_client.ui
+
+/// In window.c's order of `EV_` values.
+@repr(C) @derive(Copy)
+struct Event { kind: u32 = 0, code: u32 = 0, ns: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, value: i32 = 0, down: u32 = 0, repeat: u32 = 0, text_len: u32 = 0 }
+
+const EV_QUIT: u32 = 1
+const EV_FOCUS: u32 = 2
+const EV_KEY: u32 = 3
+const EV_TEXT: u32 = 4
+const EV_MOVE: u32 = 5
+const EV_BUTTON: u32 = 6
+const EV_WHEEL: u32 = 7
+const EV_PAD_BUTTON: u32 = 8
+const EV_PAD_AXIS: u32 = 9
+
+/// Only the window's thread may call these.
+extern service Window {
+    fn open(w: i32, h: i32, fullscreen: bool) -> u64 = "actuon_window_open";
+    fn quit_sdl() = "SDL_Quit";
+    fn event(mut ev: Event, mut text: [u8]) -> bool = "actuon_window_event";
+    fn start_text(win: u64) -> bool = "SDL_StartTextInput";
+    fn stop_text(win: u64) -> bool = "SDL_StopTextInput";
+    fn set_size(win: u64, w: i32, h: i32) -> bool = "SDL_SetWindowSize";
+    fn set_fullscreen(win: u64, on: bool) -> bool = "SDL_SetWindowFullscreen";
+    fn hide_cursor() -> bool = "SDL_HideCursor";
+    fn show_cursor() -> bool = "SDL_ShowCursor";
+    fn mods() -> u16 = "SDL_GetModState";
+    fn clipboard() -> u64 = "SDL_GetClipboardText";
+    fn set_clipboard(@ptr text: [u8]) -> bool = "SDL_SetClipboardText";
+    fn scancode_name(code: u32) -> u64 = "SDL_GetScancodeName";
+    fn scancode_of(@ptr name: [u8]) -> u32 = "SDL_GetScancodeFromName";
+    fn pick_path(win: u64, folder: bool) = "actuon_pick_path";
+    fn picked_path() -> u64 = "actuon_picked_path";
+    fn local_time(mut out: [i32]) -> bool = "actuon_local_time";
+    fn wall_seconds() -> i64 = "actuon_wall_seconds";
+    fn exit_now(code: i32) = "actuon_exit_now";
+}
+
+shareable extern service Ticks {
+    fn ms() -> u64 = "SDL_GetTicks";
+    fn ns() -> u64 = "SDL_GetTicksNS";
+    fn delay_precise(ns: u64) = "SDL_DelayPrecise";
+}
+
+const KMOD_CTRL: u16 = 0xc0
+const KMOD_SHIFT: u16 = 0x03
+
+// SDL's scancodes.
+const KEY_A: u32 = 4
+const KEY_F: u32 = 9
+const KEY_L: u32 = 15
+const KEY_O: u32 = 18
+const KEY_P: u32 = 19
+const KEY_R: u32 = 21
+const KEY_T: u32 = 23
+const KEY_V: u32 = 25
+const KEY_1: u32 = 30
+const KEY_2: u32 = 31
+const KEY_3: u32 = 32
+const KEY_4: u32 = 33
+const KEY_5: u32 = 34
+const KEY_6: u32 = 35
+const KEY_7: u32 = 36
+const KEY_8: u32 = 37
+const KEY_9: u32 = 38
+const KEY_0: u32 = 39
+const KEY_RETURN: u32 = 40
+const KEY_ESCAPE: u32 = 41
+const KEY_BACKSPACE: u32 = 42
+const KEY_TAB: u32 = 43
+const KEY_SPACE: u32 = 44
+const KEY_SLASH: u32 = 56
+const KEY_F1: u32 = 58
+const KEY_F2: u32 = 59
+const KEY_F3: u32 = 60
+const KEY_F4: u32 = 61
+const KEY_F5: u32 = 62
+const KEY_F6: u32 = 63
+const KEY_F7: u32 = 64
+const KEY_F8: u32 = 65
+const KEY_F9: u32 = 66
+const KEY_F10: u32 = 67
+const KEY_F11: u32 = 68
+const KEY_F12: u32 = 69
+const KEY_INSERT: u32 = 73
+const KEY_HOME: u32 = 74
+const KEY_PAGEUP: u32 = 75
+const KEY_DELETE: u32 = 76
+const KEY_END: u32 = 77
+const KEY_PAGEDOWN: u32 = 78
+const KEY_RIGHT: u32 = 79
+const KEY_LEFT: u32 = 80
+const KEY_DOWN: u32 = 81
+const KEY_UP: u32 = 82

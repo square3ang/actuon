@@ -1,0 +1,393 @@
+// What every skin format loads into. Ids are LR2's numeric ones, as in beatoraja's SkinProperty.
+namespace actuon_client.skin
+
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 = 255 }
+
+pub const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+pub const WHITE: Color = Color { r: 255, g: 255, b: 255 }
+pub const DANGER: Color = Color { r: 255, g: 113, b: 121 }
+pub const AMBER: Color = Color { r: 255, g: 201, b: 104 }
+const ACCENT: Color = Color { r: 72, g: 156, b: 255 }
+const PALE: Color = Color { r: 240, g: 244, b: 250 }
+const WELL: Color = Color { r: 5, g: 8, b: 16 }
+const SCRATCH_RED: Color = Color { r: 235, g: 48, b: 62 }
+
+pub fn Color.alpha(c: Color, a: u8) -> Color { Color { a, ..c } }
+
+fn half(x: u8, y: u8) -> u8 { ((x.to_u32() + y.to_u32()) / 2).to_u8() }
+
+/// Halfway to the lanes' background, so an LN's head and tail stand out from its body.
+pub fn Color.dimmed(c: Color) -> Color {
+    Color { r: half(c.r, WELL.r), g: half(c.g, WELL.g), b: half(c.b, WELL.b) }
+}
+
+/// The built-in play screen's colour for a lane.
+pub fn note_color(mode: actuon_core.Mode, lane: u8) -> Color {
+    if mode.scratch_of(lane).is_some() { return SCRATCH_RED }
+    if mode is .Popn9 {
+        return match std.num.min(lane, 8 - std.num.min(lane, 8)) {
+            0 => PALE,
+            1 => AMBER,
+            2 => Color { r: 110, g: 220, b: 170 },
+            3 => ACCENT,
+            _ => DANGER,
+        }
+    }
+    // Mirrored on 4 keys, so both hands read the same colors.
+    let at = if mode is .Beat4 { std.num.min(lane, 3 - lane) } else if lane >= 8 { lane - 8 } else if mode is .Beat10 && lane >= 6 { lane - 6 } else { lane }
+    if at % 2 == 0 { PALE } else { ACCENT }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub time: i32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// 0 linear, 1 accelerate, 2 decelerate, 3 hold.
+    pub acc: i32 = 0
+    pub a: f32 = 255.0
+    pub r: f32 = 255.0
+    pub g: f32 = 255.0
+    pub b: f32 = 255.0
+    pub angle: f32 = 0.0
+}
+
+pub fn Key.color(k: Key) -> Color { Color { r: byte(k.r), g: byte(k.g), b: byte(k.b), a: byte(k.a) } }
+
+/// `k` is bottom-up.
+pub fn Key.shift(mut k: Key, o: actuon_client.skin_files.Offset) {
+    k.x += o.x.to_f32()
+    k.y += o.y.to_f32()
+    k.w += o.w.to_f32()
+    k.h += o.h.to_f32()
+    k.angle += o.r.to_f32()
+    k.a += o.a.to_f32()
+}
+
+pub struct Src {
+    pub tex: i32 = -1
+    pub x: i32 = 0
+    pub y: i32 = 0
+    /// Negative takes the whole image.
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub divx: i32 = 1
+    pub divy: i32 = 1
+    pub cycle: i32 = 0
+    pub timer: i32 = 0
+    /// The frames split into this many runs, of which the number `ref` picks the one that plays.
+    pub len: i32 = 1
+    pub ref: i32 = 0
+    pub set: Vec<Src> = []
+    pub set_ref: i32 = 0
+    /// For beatoraja's negative system image ids, which have no texture.
+    pub solid: Option<Color> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Songlist, Image, Number, Text, Graph, Slider, Gauge, Notes, Judge, Bga, NotesGraph, BpmGraph, Timing, Stagefile, Backbmp, Banner, HiddenCover, LiftCover }
+
+/// beatoraja's song bars: `on`/`off` hold one bar per place; other lists sit relative to a bar, by row state.
+pub struct SongList {
+    pub center: u64 = 0
+    pub on: Vec<Object> = []
+    pub off: Vec<Object> = []
+    pub level: Vec<Object> = []
+    pub label: Vec<Object> = []
+    pub text: Vec<Object> = []
+    pub lamp: Vec<Object> = []
+    /// LR2 places bar parts top-down from the bar's top-left; beatoraja up from its bottom-left.
+    pub from_top: bool = false
+}
+
+pub struct Object {
+    pub kind: Kind = .Image
+    pub songlist: Option<Box<SongList>> = .None
+    pub src: Src = Src {}
+    pub ref: i32 = 0
+    pub digits: i32 = 0
+    pub align: i32 = 0
+    pub zero_pad: bool = false
+    /// 24-glyph layout, with separate glyphs for negative values.
+    pub signed: bool = false
+    /// Graph: 0 horizontal, 1 vertical. Slider: 0 up, 1 right, 2 down, 3 left.
+    pub dir: i32 = 0
+    pub range: f32 = 0.0
+    pub changeable: bool = false
+    pub font_size: u32 = 24
+    /// beatoraja's stretch type, -1 when the skin gives none.
+    pub stretch: i32 = -1
+    /// Half the width in ms; colors are PG, GR, GD, BD, PR.
+    pub timing_ms: i32 = 150
+    pub timing_colors: [Color; 5] = [WHITE; 5]
+    /// Timing: bare = no bands, window = lines kept, decay = fade; clear line/ema color = judge's / no average.
+    pub timing_bare: bool = false
+    pub line_color: Color = CLEAR
+    pub ema_color: Color = CLEAR
+    pub window: u32 = 64
+    pub decay: bool = false
+    pub digit_srcs: Vec<Src> = []
+    /// Each digit's width over the key's, as an osu! font draws each digit image at its own size.
+    pub digit_ws: Vec<f32> = []
+    /// Every digit advances the key's width, its image centred there, as osu!'s fixed width score font.
+    pub digit_cells: bool = false
+    /// Overlap of each digit on the last, in skin pixels.
+    pub digit_gap: f32 = 0.0
+    pub gauge_tint: bool = false
+    /// Named offset_lift: moves up with the judge line.
+    pub lifted: bool = false
+    /// Skin y; negative never cuts.
+    pub disappear_line: f32 = -1.0
+    /// A font file; `.None` for the built-in font.
+    pub font: Option<str> = .None
+    /// An index into `Skin.fonts`.
+    pub bitmap: Option<u64> = .None
+    pub constant: str = ""
+    /// Front red, front green, back red, back green.
+    pub nodes: Vec<Src> = []
+    pub parts: i32 = 50
+    /// By judge, PG to MS.
+    pub judge_images: Vec<Object> = []
+    pub judge_numbers: Vec<Object> = []
+    pub shift: bool = false
+    pub keys: Vec<Key> = []
+    pub timer: i32 = 0
+    pub loop_ms: i32 = 0
+    pub blend: i32 = 1
+    pub center: u64 = 0
+    pub ops: Vec<i32> = []
+    /// Lua registry refs, 0 for none.
+    pub lua_draw: i32 = 0
+    pub lua_value: i32 = 0
+    pub lua_timer: i32 = 0
+    /// From the object's bottom-left, bottom-up.
+    pub mouse_rect: Option<Rect> = .None
+}
+
+pub struct LaneArt {
+    pub note: Src = Src {}
+    pub ln_start: Src = Src {}
+    pub ln_end: Src = Src {}
+    pub ln_body: Src = Src {}
+    pub ln_active: Src = Src {}
+    pub mine: Src = Src {}
+    /// Top-left coordinates: x, judge line y, width, note height.
+    pub place: Option<Rect> = .None
+}
+
+pub struct NoteSet {
+    pub lanes: Vec<LaneArt> = no_lanes()
+    /// osu! draws the tail upside down.
+    pub ln_end_flip: bool = false
+    /// osu!: the body runs from the tail's middle to the head's, and every LN has a tail.
+    pub ln_osu: bool = false
+    /// osu!: skin pixels the whole body image spans from the tail down, cut by the LN's length; 0 stretches it.
+    pub ln_body_span: f32 = 0.0
+}
+
+fn no_lanes() -> Vec<LaneArt> {
+    let out: Vec<LaneArt> = []
+    for _ in 0..actuon_core.MAX_LANES { out.push(LaneArt {}) }
+    out
+}
+
+/// The UI loads the files and fills in `size`; an image without one is not drawn.
+pub struct Image { pub path: Option<str>, pub size: Option<(f32, f32)> = .None }
+
+pub const NO_SCENE_LIMIT: i32 = 2147483647
+
+pub struct Skin {
+    pub w: f32 = 640.0
+    pub h: f32 = 480.0
+    pub objects: Vec<Object> = []
+    pub images: Vec<Image> = []
+    pub fonts: Vec<actuon_client.bitfont.BitmapFont> = []
+    pub notes: NoteSet = NoteSet {}
+    pub enabled: Set<i32> = Set.new()
+    pub path: str = ""
+    pub mtime: i64 = 0
+    pub fadeout_ms: i32 = 0
+    pub loadend_ms: i32 = 0
+    /// The format has no loading screen, so the built-in one stands in.
+    pub plain_loading: bool = false
+    pub scene_ms: i32 = 0
+    pub input_ms: i32 = 0
+    /// Kept alive so dynamic values stay callable; 0 for none. `close` frees it.
+    lua: u64 = 0
+}
+
+pub fn Skin.add_image(mut s: Skin, move path: Option<str>) -> i32 {
+    s.images.push(Image { path })
+    (s.images.len() - 1).to_i32()
+}
+
+/// Adds the font's pages after the images so far.
+pub fn Skin.add_font(mut s: Skin, move font: actuon_client.bitfont.BitmapFont) -> u64 {
+    font.first_tex = s.images.len().to_i32()
+    for p in font.pages { let _ = s.add_image(p.clone()) }
+    s.fonts.push(font)
+    s.fonts.len() - 1
+}
+
+/// What to load a skin with.
+pub struct Load {
+    pub path: str
+    pub mode: actuon_core.Mode = .Beat7
+    /// The options the song itself switches on, which skins pick parts by as they load.
+    pub options: Set<i32> = Set.new()
+    pub conf: actuon_client.skin_files.Conf = actuon_client.skin_files.Conf {}
+    /// The window's width over its height.
+    pub aspect: f32 = 1.7777778
+    /// A folder for unpacked fonts.
+    pub cache: str
+}
+
+/// Skin numbers are untrusted; this range leaves room for the arithmetic drawing does on them.
+pub fn skin_value(v: i64) -> i32 { std.num.clamp(v, -10_000_000, 10_000_000).to_i32() }
+
+pub fn clamp_digits(d: i32) -> i32 { std.num.clamp(d, 0, 32) }
+
+/// NaN reads as 0.
+pub fn byte(v: f32) -> u8 { if v > 0.0 { std.f32.min(v, 255.0).to_u8() } else { 0 } }
+
+pub fn font_size(px: f32) -> u32 { if px > 8.0 { std.f32.min(px, 1024.0).to_u32() } else { 8 } }
+
+/// beatoraja's OFFSET_LIFT id.
+pub const OFFSET_LIFT: i32 = 3
+pub const MAX_DIV: i32 = 4096
+pub const MAX_PARTS: i32 = 4096
+/// Added to an option button's ref, as `image_ref` does.
+pub const BUTTON_INDEX: i32 = 91000
+/// Private float ids for the gauge object, outside LR2's id range.
+pub const GAUGE_VALUE: i32 = 90107
+pub const GAUGE_BORDER: i32 = 90108
+/// Private number id: the gauge type, as main_state.gauge_type returns it.
+pub const GAUGE_TYPE: i32 = 90109
+/// Private option ids: a combo is running; a key is down, by its timer code (scratch 0, keys from 1).
+pub const COMBO_ON: i32 = 90110
+pub const KEY_HELD: i32 = 90120
+/// Private number ids: accuracy over the notes judged so far, split at the point.
+pub const ACC_WHOLE: i32 = 90111
+pub const ACC_FRAC: i32 = 90112
+/// Private ids, one per versus player in room order: EX (the checked score once there is one), notes judged, name, seat taken.
+pub const VERSUS_EX: i32 = 90200
+pub const VERSUS_JUDGED: i32 = 90210
+pub const VERSUS_NAME: i32 = 90220
+pub const VERSUS_PRESENT: i32 = 90230
+pub const VERSUS_SEATS: i32 = 8
+
+/// beatoraja keeps image values apart from numbers: image 390 is a ranking row's clear, number 390 its place.
+fn image_ref(ref: i32) -> i32 {
+    if ref >= 390 && ref <= 399 { return ref + 10000 }
+    if ref is 11 | 12 | 40 | 42 | 55 | 72 | 78 | 308 { ref + BUTTON_INDEX } else { ref }
+}
+
+/// beatoraja numbering: scratch is 0, keys 1..9, 2P adds 10.
+pub fn lane_timer(mode: actuon_core.Mode, lane: u8) -> i32 {
+    let per = mode.keys() / mode.players()
+    (lane / per).to_i32() * 10 + (if mode.scratch_of(lane).is_some() { 0 } else { (lane % per).to_i32() + 1 })
+}
+
+fn wrap(t: i64, n: i64) -> i64 { t - std.i64.div_floor(t, n) * n }
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Keyframe interpolation following SkinObject.getRegion.
+pub fn sample(keys: [Key], at: i64, loop_ms: i32) -> Option<Key> {
+    if keys.is_empty() || at < keys[0].time.to_i64() { return .None }
+    let last = keys[keys.len() - 1]
+    let t = at
+    if t > last.time.to_i64() {
+        if loop_ms < 0 { return .None }
+        if keys.len() == 1 || loop_ms >= last.time { return .Some(last) }
+        let span = (last.time - loop_ms).to_i64()
+        t = loop_ms.to_i64() + wrap(t - loop_ms.to_i64(), span)
+        if t < keys[0].time.to_i64() { return .Some(keys[0]) }
+    }
+    let lo: u64 = 0
+    let hi = keys.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if keys[mid].time.to_i64() <= t { lo = mid } else { hi = mid - 1 }
+    }
+    let a = keys[lo]
+    if lo + 1 >= keys.len() { return .Some(a) }
+    let b = keys[lo + 1]
+    let f = (t - a.time.to_i64()).to_f32() / std.num.max((b.time - a.time).to_i64(), 1).to_f32()
+    if a.acc == 1 { f = f * f }
+    if a.acc == 2 { f = 1.0 - (1.0 - f) * (1.0 - f) }
+    if a.acc == 3 { f = 0.0 }
+    .Some(Key {
+        time: t.to_i32(),
+        x: lerp(a.x, b.x, f),
+        y: lerp(a.y, b.y, f),
+        w: lerp(a.w, b.w, f),
+        h: lerp(a.h, b.h, f),
+        acc: 0,
+        a: lerp(a.a, b.a, f),
+        r: lerp(a.r, b.r, f),
+        g: lerp(a.g, b.g, f),
+        b: lerp(a.b, b.b, f),
+        angle: lerp(a.angle, b.angle, f),
+    })
+}
+
+/// Slider position 0..1 from its resting place for a point, `.None` off the track, as beatoraja's SkinSlider.
+fn slider_value(dir: i32, range: f32, k: Key, x: f32, y: f32) -> Option<f32> {
+    if range <= 0.0 { return .None }
+    let across = if dir == 0 || dir == 2 { x >= k.x && x <= k.x + k.w } else { y >= k.y && y <= k.y + k.h }
+    let along = match dir {
+        0 => k.y - y,
+        1 => x - k.x,
+        2 => y - k.y,
+        _ => k.x - x,
+    }
+    if across && along >= 0.0 && along <= range { .Some(along / range) } else { .None }
+}
+
+fn mouse_in(m: Rect, k: Key, x: f32, y: f32) -> bool {
+    let left = k.x + m.x
+    let top = k.y + k.h - m.y - m.h
+    x >= left && x < left + m.w && y >= top && y < top + m.h
+}
+
+fn run_frame(n: i32, len: i32, row: i64, t: i64, cycle: i32) -> i32 {
+    let runs = std.num.clamp(len, 1, n)
+    let per = (n / runs).to_i64()
+    let first = std.num.clamp(row, 0, runs.to_i64() - 1) * per
+    if cycle <= 0 || per <= 1 { return first.to_i32() }
+    (first + wrap(t.saturating_mul(per) / cycle.to_i64(), per)).to_i32()
+}
+
+/// A number's frames are rows of 10, 11 (with a pad glyph) or 12 (signed) glyphs, one row per animation step.
+fn glyphs_per_row(signed: bool, frames: i32) -> i32 {
+    if signed { 12 } else if frames % 11 == 0 { 11 } else if frames % 10 == 0 { 10 } else { std.num.min(frames, 11) }
+}
+
+fn Object.glyph_width(o: Object, k: Key, glyph: u64) -> f32 { if o.digit_ws.len() == 10 && glyph < 10 { k.w * o.digit_ws[glyph] } else { k.w } }
+
+fn Object.glyph_advance(o: Object, k: Key, glyph: u64) -> f32 { (if o.digit_cells { k.w } else { o.glyph_width(k, glyph) }) - o.digit_gap }
+
+fn Object.glyph_key(o: Object, k: Key, x: f32, glyph: u64) -> Key {
+    let w = o.glyph_width(k, glyph)
+    Key { w, x: if o.digit_cells { x + (k.w - w) / 2.0 } else { x }, ..k }
+}
+
+/// The places hold `width` glyphs of the key's width; aligning shares out what the drawn glyphs leave.
+fn Object.number_start(o: Object, k: Key, glyphs: [u64], width: u64) -> f32 {
+    let used: f32 = if o.signed { k.w - o.digit_gap } else { 0.0 }
+    for g in glyphs { used += o.glyph_advance(k, g) }
+    // A signed one-place number overflows its places; it stays anchored at the key's x.
+    let slack = std.f32.max(width.to_f32() * (k.w - o.digit_gap) - used, 0.0)
+    k.x + match o.align {
+        1 => 0.0,
+        2 => slack / 2.0,
+        _ => slack,
+    }
+}

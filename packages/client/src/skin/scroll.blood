@@ -1,0 +1,159 @@
+// Where notes stand on a lane at a moment, for the skins and the built-in play screen alike.
+namespace actuon_client.scroll
+
+const LATE_US: i64 = 2_000_000
+const MAX_LONG: u64 = 64
+
+fn main_bpm(chart: actuon_core.Chart) -> f64 {
+    let totals: Map<u64, i64> = Map.new()
+    let tl = chart.timelines
+    for i in 0..tl.len() {
+        let end = if i + 1 < tl.len() { tl[i + 1].time_us } else { chart.last_time_us }
+        let key = tl[i].bpm.to_bits()
+        totals.insert(key, (totals.lookup(key) ?? 0) + std.num.max(end - tl[i].time_us - tl[i].stop_us, 0))
+    }
+    // The first tempo heard wins a tie.
+    let best: i64 = -1
+    let bpm = chart.bpm
+    for t in tl {
+        let held = totals.lookup(t.bpm.to_bits()) ?? 0
+        if held > best {
+            best = held
+            bpm = t.bpm
+        }
+    }
+    bpm
+}
+
+pub fn reference_bpm(chart: actuon_core.Chart, hs_fix: u8) -> f64 {
+    match hs_fix {
+        0 => chart.bpm,
+        1 => chart.max_bpm,
+        2 => main_bpm(chart),
+        4 => chart.min_bpm,
+        _ => 150.0,
+    }
+}
+
+pub fn visible_y(green_ms: u32, ref_bpm: f64) -> f64 { green_ms.to_f64() / 1000.0 * ref_bpm / 240.0 }
+
+@derive(Copy, Show)
+pub struct Scroll {
+    pub t: i64
+    pub now_y: f64
+    /// Lane shares per y unit.
+    pub per_y: f64
+    /// Under the CONSTANT assist, lane shares per microsecond instead: time alone moves the notes.
+    pub per_us: Option<f64> = .None
+    /// beatoraja's CONSTANT option: nothing shows earlier than this before its time.
+    pub appear_us: Option<i64> = .None
+}
+
+/// A share of the open lane above the judge line.
+pub fn Scroll.share(s: Scroll, at_us: i64, at_y: f64) -> f32 {
+    if s.per_us is .Some(k) { return ((at_us - s.t).to_f64() * k).to_f32() }
+    ((at_y - s.now_y) * s.per_y).to_f32()
+}
+
+pub fn Scroll.hidden(s: Scroll, at_us: i64) -> bool { if s.appear_us is .Some(ahead) { at_us - s.t > ahead } else { false } }
+
+/// beatoraja's JUDGE AREA assist: how far either side of the line a press still scores GOOD, as shares of the open lane.
+pub fn Scroll.judge_area(s: Scroll, chart: actuon_core.Chart) -> (f32, f32) {
+    let w = actuon_core.scale_windows(actuon_core.NOTE_WINDOWS, chart.judgerank)[2]
+    let lo = s.t + w[0]
+    let hi = s.t + w[1]
+    (s.share(lo, chart.y_at(lo)), s.share(hi, chart.y_at(hi)))
+}
+
+pub fn first_timeline_at(tl: [actuon_core.Timeline], t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = tl.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tl[mid].time_us < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn pace_diff(ex: u32, target_ex: u32, judged: u32, total_notes: u32) -> i64 {
+    if total_notes == 0 { return ex.to_i64() }
+    ex.to_i64() - target_ex.to_i64() * std.num.min(judged, total_notes).to_i64() / total_notes.to_i64()
+}
+
+pub fn lane_order(mode: actuon_core.Mode, scratch_right: bool) -> Vec<u8> {
+    let per = mode.keys() / mode.players()
+    let out: Vec<u8> = []
+    if mode.scratch_of(per - 1).is_some() && !scratch_right { out.push(per - 1) }
+    for lane in 0..per { if mode.scratch_of(lane).is_none() { out.push(lane) } }
+    if mode.scratch_of(per - 1).is_some() && scratch_right { out.push(per - 1) }
+    // Double play keeps each side's scratch on its outer edge.
+    if mode.players() == 2 {
+        if scratch_right { return lane_order(mode, false) }
+        for lane in per..mode.keys() { out.push(lane) }
+    }
+    out
+}
+
+/// Notes of one kind on one lane in the same pixel row overdraw each other, so only the first is drawn.
+pub struct RowSkip { last: Vec<i32> = Vec.filled(actuon_core.MAX_LANES, -2147483648i32) }
+
+pub fn RowSkip.seen(mut r: RowSkip, lane: u8, y_px: f32) -> bool {
+    let row = y_px.floor().to_i32_sat()
+    if r.last[lane.to_u64()] == row { return true }
+    r.last[lane.to_u64()] = row
+    false
+}
+
+/// What one play keeps between frames. Make a new one for each chart.
+pub struct NoteView {
+    first_note: u64 = 0
+    last_t: i64 = -9223372036854775808
+    has_neg_scroll: bool = false
+    /// Heads of LNs longer than the margin, which `first_note` may pass; `.None` when there are too many to keep.
+    long_lns: Option<Vec<u64>>
+    /// Reference BPM is too slow to work out per frame on a chart with many tempo changes.
+    ref_bpm: f64 = 0.0
+    ref_hs_fix: Option<u8> = .None
+}
+
+pub fn NoteView.new(chart: actuon_core.Chart) -> NoteView {
+    let long: Vec<u64> = []
+    for i in 0..chart.notes.len() {
+        let n = chart.notes[i]
+        if n.kind is .LnStart && n.pair >= 0 && chart.notes[n.pair.to_u64()].time_us - n.time_us > LATE_US { long.push(i) }
+    }
+    NoteView {
+        has_neg_scroll: chart.timelines.any({ t => t.scroll < 0.0 || t.speed < 0.0 }),
+        long_lns: if long.len() <= MAX_LONG { .Some(long) } else { .None },
+    }
+}
+
+fn NoteView.done(v: NoteView, chart: actuon_core.Chart, i: u64, t: i64) -> bool {
+    let n = chart.notes[i]
+    let end = if v.long_lns.is_none() && n.kind is .LnStart && n.pair >= 0 { chart.notes[n.pair.to_u64()].time_us } else { n.time_us }
+    end < t - LATE_US
+}
+
+/// Moves on to `t`, and answers the first note that can still show.
+pub fn NoteView.advance(mut v: NoteView, chart: actuon_core.Chart, t: i64) -> u64 {
+    if t < v.last_t { v.first_note = 0 }
+    v.last_t = t
+    while v.first_note < chart.notes.len() && v.done(chart, v.first_note, t) { v.first_note += 1 }
+    v.first_note
+}
+
+/// `aids` are the play's own: a versus round or a course plays without them whatever the settings say.
+pub fn NoteView.scroll_at(mut v: NoteView, chart: actuon_core.Chart, cfg: actuon_client.config.Config, aids: actuon_client.config.Assists, t: i64) -> Scroll {
+    if v.ref_hs_fix != .Some(cfg.hs_fix) {
+        v.ref_hs_fix = .Some(cfg.hs_fix)
+        v.ref_bpm = reference_bpm(chart, cfg.hs_fix)
+    }
+    let green_us = cfg.green_ms.to_i64() * 1000
+    Scroll {
+        t,
+        now_y: chart.y_at(t),
+        per_y: chart.speed_at(t) / visible_y(cfg.green_ms, v.ref_bpm),
+        per_us: if aids.constant { .Some(1.0 / green_us.to_f64()) } else { .None },
+        appear_us: if cfg.constant { .Some(green_us) } else { .None },
+    }
+}

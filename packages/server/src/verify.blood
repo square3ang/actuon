@@ -1,0 +1,124 @@
+namespace actuon_server
+
+const MAX_CHART: u64 = 16_777_216
+const MAX_REPLAY: u64 = 16_777_216
+const VERIFY_TIMEOUT_NS: u64 = 30_000_000_000
+/// A real chart takes far less: about 500 bytes a note.
+const CHILD_MEMORY_BYTES: u64 = 1_073_741_824
+const MAX_CHILD_STDOUT: u64 = 65_536
+const REJECTED: str = "chart or replay could not be verified"
+
+const RLIMIT_CPU: i32 = 0
+const RLIMIT_NOFILE: i32 = 7
+const RLIMIT_AS: i32 = 9
+
+@repr(C) @derive(Copy)
+struct Limit { current: u64, max: u64 }
+
+shareable extern service Limits {
+    fn setrlimit(resource: i32, limit: Limit) -> i32 = "setrlimit";
+}
+
+@derive(std.Json)
+struct Checked {
+    ok: bool,
+    clear: u8,
+    gauge_type: u8,
+    ex_score: u32,
+    max_combo: u32,
+    miss: u32,
+    total_notes: u32,
+    seed: u64,
+    title: str,
+    artist: str,
+}
+
+fn rejected() -> ApiError { api_error(422, REJECTED) }
+
+/// Runs this binary as a child: a chart that crashes or hangs the parser must not take the server down.
+/// The upload is the chart then the replay.
+fn verify_isolated(format: u8, chart_len: u64, upload: [u8]) -> Checked needs { std.sys.Process, std.sys.Clock } fails { ApiError } {
+    let out = try { child_output(format, chart_len, upload)? } catch {
+        std.sys.IoError { kind, .. } => fail if kind == .TimedOut { api_error(422, "verification timed out") } else { rejected() },
+        _ => ?,
+    }
+    std.json.decode<Checked>(out.to_str() ?? "") ?? fail rejected()
+}
+
+fn child_output(format: u8, chart_len: u64, upload: [u8]) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock } fails { ApiError, std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(
+        std.sys.Command {
+            program: "/proc/self/exe",
+            args: ["--verify", "$format", "$chart_len"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Null,
+            timeout_ns: VERIFY_TIMEOUT_NS,
+        },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true },
+    )?
+    let out = std.bytes.Bytes.new()
+    let exit = try {
+        child.write_all(upload)?
+        child.close_stdin()
+        while child.read_stdout_within(mut out, time_left(started)?)? > 0 {
+            if out.len() > MAX_CHILD_STDOUT { fail rejected() }
+        }
+        child.wait_within(time_left(started)?)?
+    } catch {
+        e => {
+            child.abort()
+            fail e
+        },
+    }
+    if exit is .Some(.Code(0)) {
+        let _ = child.close_exit()?
+        return out
+    }
+    child.abort()
+    fail rejected()
+}
+
+fn time_left(started: u64) -> u64 needs { std.sys.Clock } fails { ApiError } {
+    let spent = std.sys.Clock.now() - started
+    if spent >= VERIFY_TIMEOUT_NS { fail api_error(422, "verification timed out") }
+    VERIFY_TIMEOUT_NS - spent
+}
+
+/// Called once input is read: a hostile chart must not exhaust the host or let a parser bug open a file or socket.
+fn confine_child() -> bool needs { Limits } {
+    limit_to(RLIMIT_AS, CHILD_MEMORY_BYTES) && limit_to(RLIMIT_CPU, VERIFY_TIMEOUT_NS / 1_000_000_000) && limit_to(RLIMIT_NOFILE, 0)
+}
+
+fn limit_to(resource: i32, value: u64) -> bool needs { Limits } {
+    Limits.setrlimit(resource, Limit { current: value, max: value }) == 0
+}
+
+/// Child of verify_isolated: format and chart length in argv, chart then replay on stdin, result JSON on stdout.
+fn verify_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, Limits } {
+    let format = std.num.parse_u64(args.get(1) ?? "") ?? 0
+    let chart_len = std.num.parse_u64(args.get(2) ?? "") ?? std.u64.MAX
+    let upload = std.sys.Stdio.read_all_bytes(MAX_CHART + MAX_REPLAY) ?? return 2
+    if format < 1 || format > 3 || chart_len > upload.len() { return 2 }
+    if !confine_child() { return 2 }
+    let checked = check_replay(upload.view_range(0, chart_len), upload.view_range(chart_len, upload.len()), format.to_u8()) ?? return 1
+    std.sys.Stdio.write_out(std.json.encode(checked)) ?? return 2
+    0
+}
+
+fn check_replay(chart: [u8], replay: [u8], format: u8) -> Checked fails { actuon_core.VerifyError } {
+    let v = actuon_core.verify(chart, replay, format)?
+    Checked {
+        ok: v.result.ok,
+        clear: v.result.clear,
+        gauge_type: v.result.gauge_type,
+        ex_score: v.result.ex_score,
+        max_combo: v.result.max_combo,
+        miss: v.result.miss,
+        total_notes: v.result.total_notes,
+        seed: v.result.seed,
+        title: v.title.clone(),
+        artist: v.artist.clone(),
+    }
+}

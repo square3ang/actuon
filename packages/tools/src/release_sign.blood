@@ -1,0 +1,57 @@
+namespace actuon_tools.release_sign
+
+const USAGE: str = "usage: release_sign keygen <secret-key-file>
+       release_sign sign <secret-key-file> <tag> <asset>...
+keygen writes a new secret key and prints the public key for -Dupdate-key.
+sign writes <asset>.sig beside each asset of release <tag>."
+
+/// The 32-byte seed, then its public key.
+const SECRET_LEN: u64 = 64
+
+@derive(Copy, Eq, Show)
+struct BadSecretKey {}
+
+fn keygen(path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let seed = std.crypto.ed25519_keygen()?
+    defer std.mem.volatile_zero(mut seed)
+    let public = std.crypto.ed25519_public(seed)
+    // Exclusive, so a second keygen can never destroy the key every installed game trusts.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x180)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, seed)?
+    std.sys.Fs.write_all(fd, public)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.enc.hex_32(public)
+}
+
+fn sign_assets(key_path: str, tag: str, assets: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.NotFound, BadSecretKey } {
+    let secret = std.sys.Fs.read_regular_bounded(key_path, SECRET_LEN)?
+    defer secret.zeroize()
+    if secret.len() != SECRET_LEN { fail BadSecretKey {} }
+    let seed = secret.view_range(0, 32)
+    if !std.crypto.ct_eq(std.crypto.ed25519_public_slice(seed), secret.view_range(32, SECRET_LEN)) { fail BadSecretKey {} }
+    actuon_core.release_sig.check_tag(tag)?
+    for path in assets {
+        // A second run over out/* would otherwise sign the signatures too.
+        if path.ends_with(".sig") { continue }
+        let name = "$tag/${std.path.file_name(path)?}"
+        let sum = std.crypto.sha256(std.sys.Fs.read(path)?)
+        let sig = std.crypto.ed25519_sign_slice(seed, actuon_core.release_sig.message(name, sum))
+        std.sys.Fs.write_durable("$path.sig", sig, .Ordered)?
+        std.sys.Stdio.eprintln("signed $name")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, std.NotFound, BadSecretKey } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "keygen" {
+        std.sys.Stdio.write_out("${keygen(args[1])?}\n")?
+        return 0
+    }
+    if args.len() < 4 || args[0] != "sign" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    sign_assets(args[1], args[2], args[3..])?
+    0
+}

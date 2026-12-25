@@ -1,0 +1,238 @@
+// The skin tab: one default skin, and what each screen uses instead.
+namespace actuon_client.ui
+
+const SLOTS: [actuon_client.config.SkinSlot; 10] = [.Select, .Decide, .Result, .Beat7, .Beat5, .Beat14, .Beat10, .Popn9, .Beat4, .Beat6]
+
+struct SkinSlotsState {
+    /// Every skin file found; `.None` until the listing task answers.
+    files: Option<Vec<actuon_client.skins.SkinFile>> = .None
+    asked: bool = false
+    failed: str = ""
+    /// 0 is Default skin; 1..=SLOTS.len() are the screens.
+    row: u64 = 0
+    drop: Drop = Drop {}
+    drop_slot: u64 = 0
+}
+
+fn Gfx.slot_name(g: Gfx, slot: actuon_client.config.SkinSlot) -> str {
+    match slot {
+        .Select => g.tr("Song select"),
+        .Decide => g.tr("Decide"),
+        .Result => g.tr("Result"),
+        .Beat7 => g.tr("Play 7 keys"),
+        .Beat5 => g.tr("Play 5 keys"),
+        .Beat14 => g.tr("Play 14 keys"),
+        .Beat10 => g.tr("Play 10 keys"),
+        .Popn9 => g.tr("Play 9 buttons"),
+        .Beat4 => g.tr("Play 4 keys"),
+        .Beat6 => g.tr("Play 6 keys"),
+    }
+}
+
+/// Reading every skin's Lua header can take seconds, so a task does it.
+fn App.list_skins(mut a: App) {
+    if a.skinslots.asked { return }
+    a.skinslots.asked = true
+    a.wishes.push(.ListSkins)
+}
+
+fn App.close_skinslots(mut a: App) {
+    a.wishes.push(.StopListing)
+    a.skinslots = SkinSlotsState {}
+}
+
+fn SkinSlotsState.choices(s: SkinSlotsState, at: u64) -> Vec<str> {
+    let want = actuon_client.skins.slot_type(SLOTS[at])
+    let out: Vec<str> = []
+    if s.files is .Some(files) { for f in files { if f.type == want { out.push(f.path.clone()) } } }
+    out
+}
+
+fn App.skin_of(a: App, at: u64) -> str { a.cfg.skins.lookup(SLOTS[at].name()) ?? "" }
+
+fn App.set_skin(mut a: App, at: u64, move path: str) needs { std.sys.Fs, std.Log } {
+    a.cfg.skins.insert(SLOTS[at].name(), path)
+    a.save_config()
+}
+
+fn App.has_overrides(a: App) -> bool {
+    for i in 0..SLOTS.len() { if !a.skin_of(i).is_empty() { return true } }
+    false
+}
+
+fn App.reset_overrides(mut a: App) needs { std.sys.Fs, std.Log } {
+    a.cfg.skins = Map.new()
+    a.sfx(.Adjust)
+    a.save_config()
+}
+
+/// The default and the built-in come ahead of the files.
+fn slot_values(files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["", actuon_client.config.BUILTIN_SKIN.clone()]
+    for f in files { out.push(f.clone()) }
+    out
+}
+
+fn App.open_slot_drop(mut a: App, at: u64) needs { Ui } {
+    if a.skinslots.files is .None { return }
+    let values = slot_values(a.skinslots.choices(at))
+    let labels: Vec<str> = [a.g.fill("Default ({s})", [a.default_skin()]), a.g.tr("Built-in")]
+    for i in 2..values.len() { labels.push(folder_and_name(values[i])) }
+    a.skinslots.drop_slot = at
+    a.skinslots.drop.show(mut a.g, labels, values.index_of(a.skin_of(at)) ?? 0)
+}
+
+fn App.choose_slot(mut a: App, i: u64) needs { std.sys.Fs, std.Log } {
+    let values = slot_values(a.skinslots.choices(a.skinslots.drop_slot))
+    if i < values.len() { a.set_skin(a.skinslots.drop_slot, values[i].clone()) }
+}
+
+fn App.change_slot(mut a: App, at: u64, dir: i32) needs { std.sys.Fs, std.Log } {
+    if a.skinslots.files is .None { return }
+    a.set_skin(at, step_in(slot_values(a.skinslots.choices(at)), a.skin_of(at), dir))
+    a.sfx(.Adjust)
+}
+
+fn App.open_slot_options(mut a: App, at: u64) needs { Ui } {
+    a.sfx(.Confirm)
+    a.open_skinconf(SLOTS[at])
+}
+
+fn App.key_skinslots(mut a: App, sc: u32) needs { Ui } {
+    let row = a.skinslots.row
+    match sc {
+        KEY_UP => {
+            a.sfx(.Move)
+            a.skinslots.row = (row + SLOTS.len()) % (SLOTS.len() + 1)
+        },
+        KEY_DOWN => {
+            a.sfx(.Move)
+            a.skinslots.row = (row + 1) % (SLOTS.len() + 1)
+        },
+        KEY_LEFT | KEY_RIGHT => {
+            let dir = if sc == KEY_LEFT { -1 } else { 1 }
+            if row > 0 { return a.change_slot(row - 1, dir) }
+            a.sfx(.Adjust)
+            a.cycle_skin(dir)
+        },
+        KEY_RETURN => {
+            if row == 0 {
+                a.sfx(.Confirm)
+                a.open_setting_drop(.Skin)
+            } else if a.skinslots.files.is_some() {
+                a.sfx(.Confirm)
+                a.open_slot_drop(row - 1)
+            }
+        },
+        KEY_O => if row > 0 { a.open_slot_options(row - 1) },
+        KEY_ESCAPE => {
+            a.sfx(.Back)
+            a.set.inside = false
+        },
+        _ => {},
+    }
+}
+
+fn base_name(path: str) -> str { std.path.file_name(path) ?? path }
+
+/// Tells apart files that share a name.
+fn folder_and_name(path: str) -> str { "${base_name(std.path.parent(path) ?? "")}/${base_name(path)}" }
+
+fn App.default_skin(a: App) -> str { if a.cfg.skin.is_empty() { a.g.tr("Built-in") } else { base_name(a.cfg.skin) } }
+
+fn App.draw_skinslots(mut a: App, px: f32, pw: f32, help_y: f32) needs { Ui } {
+    a.list_skins()
+    let u = a.g.unit()
+    let s13 = a.g.scaled(13.0)
+    let open = a.g.tr("Open folder")
+    let open_w = a.g.measure(open, s13) + 20.0 * u
+    let open_x = px + pw - 14.0 * u - open_w
+    a.g.round(open_x, 26.0 * u, open_w, 28.0 * u, 14.0 * u, SLAB)
+    if a.g.ghost(open_x, 26.0 * u, open_w, 28.0 * u, open, s13, SKY, WHITE) {
+        a.sfx(.Confirm)
+        a.open_folder(actuon_client.skins.skins_dir(a.data))
+    }
+    let rx = px + 8.0 * u
+    let rw = pw - 16.0 * u
+    a.g.text(a.g.tr("GLOBAL DEFAULT"), px + 20.0 * u, 62.0 * u, s13, DIM)
+    a.draw_default_skin(rx, rw)
+
+    a.g.rect(px + 20.0 * u, 144.0 * u, pw - 40.0 * u, u, RULE)
+    a.g.text(a.g.tr("PER-SCREEN OVERRIDES & OPTIONS"), px + 20.0 * u, 154.0 * u, s13, DIM)
+    if a.has_overrides() {
+        let reset = a.g.tr("Reset all overrides")
+        let reset_w = a.g.measure(reset, a.g.scaled(12.0)) + 16.0 * u
+        if a.g.ghost(px + pw - 14.0 * u - reset_w, 151.0 * u, reset_w, 24.0 * u, reset, a.g.scaled(12.0), AMBER, WHITE) { a.reset_overrides() }
+    }
+    let top = 182.0 * u
+    let bottom = help_y - 12.0 * u
+    if a.skinslots.files is .None { return a.g.text(a.g.tr("Loading..."), px + 18.0 * u, top + 8.0 * u, a.g.scaled(16.0), DIM) }
+    let failed = !a.skinslots.failed.is_empty()
+    let end = if failed { bottom - 22.0 * u } else { bottom }
+    let row_h = (end - top) / SLOTS.len().to_f32()
+    for i in 0..SLOTS.len() { a.draw_slot(i, rx, top + i.to_f32() * row_h, rw, row_h - 6.0 * u) }
+    if failed { a.g.text(a.g.fill("Could not list the skins: {t}", [a.skinslots.failed.clone()]), px + 18.0 * u, bottom - 18.0 * u, s13, AMBER) }
+}
+
+fn App.draw_default_skin(mut a: App, rx: f32, rw: f32) needs { Ui } {
+    let u = a.g.unit()
+    let s16 = a.g.scaled(16.0)
+    let (y, rh) = (84.0 * u, 50.0 * u)
+    let on = a.set.inside && a.skinslots.row == 0
+    let hover = a.draw_row(rx, y, rw, rh, on)
+    let ty = y + (rh - 22.0 * u) / 2.0
+    a.g.text(a.g.tr("Default skin"), rx + 12.0 * u, ty, s16, if a.set.inside || hover { WHITE } else { DIM })
+    let right = rx + rw - 14.0 * u
+    let value = a.default_skin()
+    let w = std.f32.min(a.g.measure(value, s16), std.f32.max(rw - 240.0 * u, 60.0 * u))
+    let active = a.set.drop_for == .Skin
+    a.set.drop.chevron(mut a.g, active, right - 6.0 * u, y + rh / 2.0, 11.0 * u, 2.0 * u, if on { ACCENT } else { DIM })
+    a.g.text_clip(value, right - 26.0 * u - w, ty, w, s16, WHITE)
+    if active && a.set.drop.open { a.set.drop.anchor(y, rh, right) }
+    let on_value = a.g.click_in(right - 34.0 * u - w, y, w + 42.0 * u, rh)
+    if !on_value && !a.g.click_in(rx, y, rw, rh) { return }
+    a.set.inside = true
+    a.skinslots.row = 0
+    if !on_value && !on { return a.sfx(.Move) }
+    a.sfx(.Confirm)
+    a.open_setting_drop(.Skin)
+}
+
+fn App.draw_slot(mut a: App, i: u64, rx: f32, y: f32, rw: f32, rh: f32) needs { Ui } {
+    let u = a.g.unit()
+    let s16 = a.g.scaled(16.0)
+    let options_w = 84.0 * u
+    let right = rx + rw - 14.0 * u - options_w - 12.0 * u
+    let on = a.set.inside && a.skinslots.row == i + 1
+    let hover = a.draw_row(rx, y, rw, rh, on)
+
+    let ox = rx + rw - 8.0 * u - options_w
+    let oh = std.f32.min(34.0 * u, rh - 8.0 * u)
+    let oy = y + (rh - oh) / 2.0
+    let hot = on || a.g.hit(ox, oy, options_w, oh)
+    if hot { a.g.round(ox, oy, options_w, oh, oh / 2.0, ACCENT) }
+    a.g.text_centered(a.g.tr("Options"), ox + options_w / 2.0, oy + (oh - 18.0 * u) / 2.0, a.g.scaled(13.0), if hot { INK } else { SKY })
+    if a.g.click_in(ox, oy, options_w, oh) {
+        a.skinslots.row = i + 1
+        a.set.inside = true
+        a.open_slot_options(i)
+    }
+
+    let ty = y + (rh - 22.0 * u) / 2.0
+    a.g.text(a.g.slot_name(SLOTS[i]), rx + 12.0 * u, ty, s16, if a.set.inside || hover { WHITE } else { DIM })
+    let v = a.skin_of(i)
+    let value = if v.is_empty() { a.g.fill("Default ({s})", [a.default_skin()]) } else if v == actuon_client.config.BUILTIN_SKIN { a.g.tr("Built-in") } else { folder_and_name(v) }
+    let vw = std.f32.min(a.g.measure(value, s16), std.f32.max(right - (rx + 180.0 * u), 60.0 * u))
+    a.g.text_clip(value, right - 22.0 * u - vw, ty, vw, s16, if on { WHITE } else { DIM })
+    let active = a.skinslots.drop_slot == i
+    a.skinslots.drop.chevron(mut a.g, active, right - 6.0 * u, y + rh / 2.0, 11.0 * u, 2.0 * u, if on { ACCENT } else { DIM })
+    if active && a.skinslots.drop.open { a.skinslots.drop.anchor(y, rh, right) }
+
+    let on_value = a.g.click_in(right - 30.0 * u - vw, y, vw + 36.0 * u, rh)
+    if !on_value && !a.g.click_in(rx, y, rw, rh) { return }
+    a.skinslots.row = i + 1
+    a.set.inside = true
+    if !on_value && !on { return a.sfx(.Move) }
+    a.sfx(.Confirm)
+    a.open_slot_drop(i)
+}

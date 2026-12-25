@@ -1,0 +1,96 @@
+// `actuon latency`: how long input and sound take on this machine. The loopback needs the output wired to an input, or a monitor source selected as input.
+namespace actuon_client.latency
+
+const BENCH_EVENTS: u64 = 2000
+const MAX_KEYS: u64 = 4096
+const WAIT_NS: u64 = 250_000
+/// As in portaudio.c.
+const LOOP_CLICKS: u64 = 32
+
+pub bundle Access = { actuon_client.input.Access, actuon_client.portaudio.Pa, std.sys.Stdio, std.tasks.Tasks }
+
+pub fn median(values: [f64]) -> f64 {
+    let v = values.to_vec()
+    if v.is_empty() { return 0.0 }
+    v.sort_by({ a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } })
+    v[v.len() / 2]
+}
+
+fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1e6, 3) }
+
+fn report(name: str, ns: [u64]) -> str {
+    if ns.is_empty() { return "$name: no samples" }
+    let v = ns.to_vec()
+    v.sort()
+    "$name: n=${v.len()} p50=${ms(v[v.len() / 2])} ms p99=${ms(v[v.len() * 99 / 100])} ms max=${ms(v[v.len() - 1])} ms"
+}
+
+fn push_events(i: actuon_client.input.Input, n: u64) needs { actuon_client.input.Native, std.sys.Clock } {
+    for _ in 0..n {
+        actuon_client.input.Native.delay_precise(1_000_000)
+        i.push(actuon_client.input.Raw { mono_ns: std.sys.Clock.now(), code: 0, down: true })
+    }
+}
+
+/// How long after its time stamp each event arrives, until `most` came or `until_ns` passed.
+fn ages(i: actuon_client.input.Input, most: u64, until_ns: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let out: Vec<u64> = []
+    let got: Vec<actuon_client.input.Raw> = []
+    while out.len() < most && std.sys.Clock.now() < until_ns {
+        got.clear()
+        i.take(mut got, WAIT_NS)
+        let now = std.sys.Clock.now()
+        for e in got { out.push(now.saturating_sub(e.mono_ns)) }
+    }
+    out
+}
+
+fn queue_bench(n: u64) -> Vec<u64> needs { actuon_client.input.Native, std.sys.Clock, std.tasks.Tasks } {
+    let i = actuon_client.input.Input.new()
+    let out = scope {
+        let pusher = fork { push_events(i, n) }
+        let got = ages(i, n, std.sys.Clock.now() + (n + 1000) * 10_000_000)
+        std.tasks.Task.join_ok(move pusher)
+        got
+    }
+    actuon_client.input.Input.close(move i)
+    out
+}
+
+fn loopback() -> str needs { actuon_client.portaudio.Pa } {
+    if actuon_client.portaudio.Pa.initialize() != 0 { return "audio loopback: PortAudio did not start, skipped" }
+    let ms: Vec<f64> = Vec.filled(LOOP_CLICKS, 0.0f64)
+    let reported = [0.0f64, 0.0]
+    let n = actuon_client.portaudio.Pa.loopback(mut ms, mut reported)
+    let _ = actuon_client.portaudio.Pa.terminate()
+    if n < 0 { return "audio loopback: no duplex default device, skipped" }
+    let head = "audio: reported output latency ${std.text.fmt_f64_fixed(reported[0], 2)} ms, input ${std.text.fmt_f64_fixed(reported[1], 2)} ms"
+    if n == 0 { return "$head\naudio loopback: no click heard. Wire the output to the input and retry." }
+    "$head\naudio loopback: $n clicks, median round trip ${std.text.fmt_f64_fixed(median(ms.view_of()[0..n.to_u64()]), 2)} ms"
+}
+
+fn real_keys(seconds: u64) needs { Access } {
+    let i = actuon_client.input.Input.new()
+    i.set_focused(true)
+    if i.start_direct() {
+        std.sys.Stdio.eprintln("Press keys for $seconds s...")
+        let got = scope {
+            let events = fork { i.run_events() }
+            let got = ages(i, MAX_KEYS, std.sys.Clock.now() + seconds * 1_000_000_000)
+            i.stop()
+            std.tasks.Task.join_ok(move events)
+            got
+        }
+        std.sys.Stdio.eprintln(report("kernel timestamp to judge thread", got))
+    } else {
+        std.sys.Stdio.eprintln("direct input unavailable (on Linux: join the input group), real key test skipped")
+    }
+    actuon_client.input.Input.close(move i)
+}
+
+/// Takes about 10 s, and `key_seconds` more when over 0.
+pub fn run(key_seconds: u32) needs { Access } {
+    std.sys.Stdio.eprintln(report("input queue to judge thread", queue_bench(BENCH_EVENTS)))
+    std.sys.Stdio.eprintln(loopback())
+    if key_seconds > 0 { real_keys(key_seconds.to_u64()) }
+}

@@ -1,0 +1,93 @@
+namespace actuon_client.table
+
+bundle TestHost = { std.sys.Host, actuon_client.db.Sqlite, actuon_client.fs.Libc }
+
+const TABLE: str = "https://example.com/t.html"
+
+fn memory() -> actuon_client.db.Db needs { actuon_client.db.Access, std.sys.Stdio } fails { actuon_client.db.DbError } {
+    let db = actuon_client.db.Db.open(":memory:")?
+    actuon_client.db.initialize(db)?
+    db
+}
+
+fn put(db: actuon_client.db.Db, url: str, head: str, data: str) -> Stored needs { actuon_client.db.Access } fails { BadTable, actuon_client.db.DbError } {
+    store(db, url, std.bytes.of_str(head), std.bytes.of_str(data))?
+}
+
+test "a table cannot point at the player's own network" {
+    for ref in [
+        "http://localhost/x", "http://a.localhost/x", "http://127.0.0.1/x", "http://10.1.2.3/x", "http://192.168.0.1/x",
+        "http://172.16.0.1/x", "http://169.254.169.254/x", "http://0.0.0.0/x", "http://[::1]/x", "http://[fe80::1]/x",
+        "http://[fd00::1]/x", "http://2130706433/x", "http://0x7f.0.0.1/x", "file:///etc/passwd", "http://127.1/x",
+        "http://0177.0.0.1/x", "http://127.0.0.1./x", "http://100.64.0.1/x", "http://nas/x", "http://nas.local/x", "",
+    ] {
+        assert !ref_allowed(TABLE, ref)
+    }
+    for ref in ["https://example.com/data.json", "http://172.32.0.1/x", "http://100.128.0.1/x", "https://cafe.example/d.json"] {
+        assert ref_allowed(TABLE, ref)
+    }
+    assert ref_allowed("http://192.168.0.5/t.html", "http://192.168.0.5/d.json")
+}
+
+test "the meta tag names the header" {
+    assert find_meta("<html><META name=\"bmstable\" content=\"Head.json\" /></html>") == .Some("Head.json")
+    assert find_meta("<meta charset=utf-8><meta content='h.json' name='bmstable'>") == .Some("h.json")
+    assert find_meta("<meta name=bmstable content=h.json>") == .Some("h.json")
+    assert find_meta("<meta charset=utf-8>") == .None
+    assert find_meta("<meta name=\"bmstable\" content=\"cut") == .None
+}
+
+test "songs sort by level, and a link into the player's own network is dropped" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        let head = "{\"name\":\"T\",\"symbol\":\"t\",\"course\":[[{\"name\":\"C1\",\"md5\":[\"a\",\"b\"],\"constraint\":[\"grade\",\"no_good\"]}]]}"
+        let data = "[{\"md5\":\"m2\",\"level\":\"10\",\"url\":\"https://example.org/x.zip\"},{\"md5\":\"m1\",\"level\":2,\"url\":\"http://192.168.0.1/y.zip\"},{\"md5\":\"m3\",\"level\":\"?\"}]"
+        assert put(db, TABLE, head, data)? == Stored { songs: 3, courses: 1 }
+        assert db.find_text("SELECT group_concat(md5||'='||zip_url) FROM (SELECT * FROM table_song ORDER BY ord)")? == .Some("m1=,m2=https://example.org/x.zip,m3=")
+        assert db.find_text("SELECT hashes||'|'||constraints FROM course")? == .Some("m:a,m:b|grade,no_good,")
+    }
+    assert parse_constraints("grade,no_good,") == CourseLimits { random: .Off, no_good: true }
+}
+
+test "a table refresh keeps course scores on their courses" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        let _ = put(db, "A", "{\"name\":\"A\",\"course\":[{\"name\":\"one\",\"md5\":[\"a\"]},{\"name\":\"two\",\"md5\":[\"b\"]},{\"name\":\"old\",\"md5\":[\"c\"]}]}", "[]")?
+        let _ = put(db, "B", "{\"name\":\"B\",\"course\":[{\"name\":\"b1\",\"md5\":[\"x\"]}]}", "[]")?
+        db.exec("INSERT INTO course_score(course_id,clear,ex) SELECT id,5,length(name) FROM course WHERE table_url='A'")?
+        let _ = put(db, "A", "{\"name\":\"A\",\"course\":[{\"name\":\"new\",\"md5\":[\"d\"]},{\"name\":\"two\",\"md5\":[\"e\"]},{\"name\":\"one\",\"md5\":[\"a\"]}]}", "[]")?
+        assert db.find_text("SELECT group_concat(name||'='||hashes||'='||ex) FROM (SELECT c.name,c.hashes,COALESCE(s.ex,0) AS ex FROM course c LEFT JOIN course_score s ON s.course_id=c.id WHERE c.table_url='A' ORDER BY c.name)")? == .Some("new=m:d=0,one=m:a=3,two=m:e=3")
+        assert db.find_int("SELECT COUNT(*) FROM course_score")? == .Some(2)
+    }
+}
+
+test "a table added after one was removed does not inherit its course scores" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        let _ = put(db, "A", "{\"course\":[{\"name\":\"dan\",\"md5\":[\"a\"]}]}", "[]")?
+        db.exec("INSERT INTO course_score(course_id,clear,ex) SELECT id,5,9 FROM course; DELETE FROM course WHERE table_url='A'")?
+        let _ = put(db, "C", "{\"course\":[{\"name\":\"other\",\"md5\":[\"b\"]}]}", "[]")?
+        assert db.find_int("SELECT COUNT(*) FROM course c JOIN course_score s ON s.course_id=c.id")? == .Some(0)
+    }
+}
+
+test "non-finite levels sort as text, and rows of the wrong shape are skipped" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        let head = "{\"name\":\"T\",\"course\":[{\"name\":\"empty\",\"md5\":[]},{\"name\":\"ok\",\"md5\":[\"a\"]}]}"
+        assert put(db, TABLE, head, "[{\"level\":\"NaN\"},{\"level\":\"2\"},{\"level\":\"inf\"},{\"level\":\"1\"}]")? == Stored { songs: 4, courses: 1 }
+        assert db.find_text("SELECT group_concat(level) FROM (SELECT * FROM table_song ORDER BY ord)")? == .Some("1,2,NaN,inf")
+        let mixed = "[null, 42, {\"level\":1.5,\"extra\":{\"nested\":[1,2]},\"url\":123}, {\"level\":{},\"title\":[\"a\"],\"url\":[1,2]}]"
+        assert put(db, "u2", head, mixed)?.songs == 2
+        for bad in ["{}", "[", "42"] {
+            let stored: Option<Stored> = try put(db, TABLE, head, bad)
+            assert stored is .None
+        }
+        // A refused table leaves the stored one alone.
+        assert db.find_int("SELECT COUNT(*) FROM table_song WHERE url='$TABLE'")? == .Some(4)
+    }
+}

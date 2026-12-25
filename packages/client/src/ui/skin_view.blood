@@ -1,0 +1,192 @@
+// Loads what a skin names (images, movies, fonts, sounds) and draws the commands it answers with.
+namespace actuon_client.ui
+
+struct ShownSkin {
+    skin: actuon_client.skin.Skin
+    /// In `Skin.images` order; `App.skin_art` owns them.
+    media: Vec<Media> = []
+}
+
+fn Gfx.mouse(g: Gfx) -> actuon_client.skin.Mouse { actuon_client.skin.Mouse { x: g.mx, y: g.my, down: g.down, clicked: g.clicked } }
+
+fn Media.size(m: Media) -> Option<(f32, f32)> {
+    match m {
+        .None => .None,
+        .Image(t) => .Some((t.w, t.h)),
+        .Video(v) => .Some((v.tex.w, v.tex.h)),
+    }
+}
+
+fn load_skin_media(mut g: Gfx, path: str) -> Media needs { Access, Videos, std.sys.Fs, std.Log } {
+    if is_video(path) { return load_media(mut g, path) }
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE)).ok() ?? return .None
+    let image = decode(bytes, MAX_SKIN_IMAGE_PX) ?? return .None
+    if g.texture_from(image.px, image.w, image.h) is .Some(t) { .Image(t) } else { .None }
+}
+
+fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_core.Mode, song: actuon_client.lua.Song) -> Option<ShownSkin> needs { Ui } {
+    let root = a.cfg.skin_for(slot)
+    if root.is_empty() { return .None }
+    let want = actuon_client.skins.slot_type(slot)
+    let .Some(path) = actuon_client.skins.find(root, want) else {
+        std.Log.warn("no skin of the needed type under $root")
+        return .None
+    }
+    let from = actuon_client.skin.Load { path, mode, conf: actuon_client.skins.load_conf(a.data, root, want), aspect: a.g.w / a.g.h, cache: "${a.data}cache" }
+    let skin = actuon_client.skins.load(from, song) ?? {
+        std.Log.error("skin load failed: ${from.path}")
+        return .None
+    }
+    let media: Vec<Media> = []
+    for i in 0..skin.images.len() {
+        let m: Media = .None
+        if skin.images[i].path is .Some(file) {
+            m = if a.skin_art.lookup(file) is .Some(known) { known } else { load_skin_media(mut a.g, file) }
+            a.skin_art.insert(file.clone(), m)
+        }
+        skin.images[i].size = m.size()
+        media.push(m)
+    }
+    a.hear_skin(skin.lua)
+    .Some(ShownSkin { skin, media })
+}
+
+fn close_skin(mut slot: Option<ShownSkin>) needs { actuon_client.lua.Lua } {
+    if std.mem.take(mut slot) is .Some(s) { if s.skin.lua != 0 { actuon_client.lua.Lua.close(s.skin.lua) } }
+}
+
+/// Images stay cached between plays, until skins that do not use them have loaded.
+fn App.prune_skin_art(mut a: App) needs { Videos } {
+    let used: Set<str> = Set.new()
+    collect_paths(a.play_skin, mut used)
+    collect_paths(a.decide_skin, mut used)
+    collect_paths(a.result_skin, mut used)
+    collect_paths(a.select_skin, mut used)
+    for path in a.skin_art.keys() { if !used.contains(path) { a.drop_skin_art(path) } }
+}
+
+fn collect_paths(s: Option<ShownSkin>, mut used: Set<str>) {
+    if s is .Some(shown) { for i in shown.skin.images { if i.path is .Some(p) { let _ = used.insert(p.clone()) } } }
+}
+
+fn App.drop_skin_art(mut a: App, path: str) needs { Videos } {
+    match a.skin_art.remove(path) ?? Media.None {
+        .None => {},
+        .Image(t) => a.g.destroy(t),
+        .Video(v) => v.close(mut a.g),
+    }
+}
+
+/// Scripts are untrusted: they may only play files that really are inside a skin folder.
+fn skin_audio_allowed(path: str, dirs: [str]) -> bool needs { std.sys.Fs } {
+    if actuon_client.fs.climbs(path) { return false }
+    let real = (try std.path.resolve(path)).ok() ?? return false
+    for dir in dirs {
+        if dir.is_empty() { continue }
+        if (try std.path.resolve(dir)).ok() is .Some(real_dir) && actuon_client.db.is_under(real, real_dir) { return true }
+    }
+    false
+}
+
+/// The folder of the skin set for a screen; empty for the built-in look.
+fn App.skin_dir(a: App, slot: actuon_client.config.SkinSlot) -> str needs { std.sys.Fs } {
+    let root = a.cfg.skin_for(slot)
+    if actuon_client.fs.stat(root) is .Some(st) && !st.is_dir { std.path.parent(root) ?? root } else { root }
+}
+
+fn App.hear_skin(mut a: App, lua: u64) needs { actuon_client.lua.Access, std.sys.Fs } {
+    if lua == 0 { return }
+    let wanted = actuon_client.lua.sounds(lua)
+    if wanted.is_empty() { return }
+    let dirs: Vec<str> = []
+    for slot in SLOTS { dirs.push(a.skin_dir(slot)) }
+    for s in wanted { if skin_audio_allowed(s.path, dirs) { a.wishes.push(.SkinSound { path: s.path.clone(), op: s.op, gain: s.gain * a.cfg.sfx_volume }) } }
+}
+
+/// `now_ms` is the scene's clock, which the skin's own movies follow.
+fn App.paint(mut a: App, mut sk: ShownSkin, drawn: actuon_client.skin.Drawn, now_ms: i64) needs { Ui } {
+    if drawn.took_mouse { a.g.clicked = false }
+    for d in drawn.out {
+        match d {
+            .Fill { at, color } => a.g.rect(at.x, at.y, at.w, at.h, color),
+            .Sprite { image, from, at, look } => a.paint_sprite(mut sk, image, from, at, look, now_ms),
+            .Art { art, from, at, alpha } => {
+                if a.chart_art[match art { .Stagefile => 0u64, .Backbmp => 1u64, .Banner => 2u64 }] is .Some(t) { a.g.sprite(t, from, at, actuon_client.skin.Look { color: OPAQUE.alpha(alpha) }) }
+            },
+            .Bga { at, stretch, alpha } => a.paint_bga(at, stretch, alpha),
+            .Text { text, x, y, size, color, align, max_w, font } => {
+                a.g.text_font = (font ?? "").clone()
+                match align {
+                    .Left => if max_w > 0.0 { a.g.text_clip(text, x, y, max_w, size, color) } else { a.g.text(text, x, y, size, color) },
+                    .Center => a.g.text_centered(text, x, y, size, color),
+                    .Right => a.g.text_right(text, x, y, size, color),
+                }
+                a.g.text_font = ""
+            },
+        }
+    }
+    a.hear_skin(sk.skin.lua)
+}
+
+fn App.paint_sprite(mut a: App, mut sk: ShownSkin, image: u64, from: actuon_client.skin.Rect, at: actuon_client.skin.Rect, look: actuon_client.skin.Look, now_ms: i64) needs { Gpu, Videos } {
+    if image >= sk.media.len() { return }
+    match sk.media[image] {
+        .None => {},
+        .Image(t) => a.g.sprite(t, from, at, look),
+        .Video(shown) => {
+            let v = shown
+            v.tick_loop(a.g, now_ms)
+            a.g.sprite(v.shown(a.g, from, at), from, at, look)
+            sk.media[image] = .Video(v)
+            // The scaled texture belongs to the movie, wherever the skin loads it from next.
+            if sk.skin.images[image].path is .Some(p) { a.skin_art.insert(p.clone(), .Video(v)) }
+        },
+    }
+}
+
+fn App.paint_bga(mut a: App, at: actuon_client.skin.Rect, stretch: i32, alpha: u8) needs { Gpu, Videos } {
+    let .Some(v) = std.mem.take(mut a.view) else { return }
+    if std.mem.take(mut v.bga) is .Some(b) {
+        let t = a.now.snap.time_us - a.cfg.visual_offset_ms.to_i64() * 1000
+        b.draw(mut a.g, v.chart.bga, t, a.now.snap, at, stretch, alpha)
+        v.bga = .Some(move b)
+    }
+    a.view = .Some(move v)
+}
+
+fn App.reload_skins(mut a: App, mode: actuon_core.Mode) needs { Ui } {
+    a.drop_skins()
+    a.skin_mode = mode
+    a.wishes.push(.FindSounds)
+    let song = a.skin_state.song(true)
+    a.play_skin = a.load_skin(actuon_client.skins.play_slot(mode), mode, song)
+    a.decide_skin = a.load_skin(.Decide, mode, song)
+    a.result_skin = a.load_skin(.Result, mode, song)
+    a.prune_skin_art()
+}
+
+fn App.drop_skins(mut a: App) needs { actuon_client.lua.Lua } {
+    close_skin(mut a.play_skin)
+    close_skin(mut a.decide_skin)
+    close_skin(mut a.result_skin)
+}
+
+/// beatoraja builds the result skin on entry, and skins read the score while loading.
+fn App.reload_result_skin(mut a: App) needs { Ui } {
+    if a.load_skin(.Result, a.skin_mode, a.skin_state.song(false)) is .Some(fresh) {
+        close_skin(mut a.result_skin)
+        a.result_skin = .Some(move fresh)
+    }
+}
+
+fn App.sync_select_skin(mut a: App) needs { Ui } {
+    let root = a.cfg.skin_for(.Select)
+    if a.select_skin_root == .Some(root.clone()) { return }
+    let switched = a.select_skin_root.is_some()
+    close_skin(mut a.select_skin)
+    a.select_skin_root = .Some(root)
+    a.wishes.push(.FindSounds)
+    a.select_state = actuon_client.skin.State {}
+    a.select_skin = a.load_skin(.Select, .Beat7, a.select_state.song(true))
+    if switched { a.prune_skin_art() }
+}

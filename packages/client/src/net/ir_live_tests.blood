@@ -1,0 +1,75 @@
+namespace actuon_client.ir
+
+// Run with BLOOD_NO_VERDICT_CACHE=1, ACTUON_TEST_IR_PORT (fresh server) and ACTUON_TEST_REPLAY (mkreplay on stop.bms).
+test "live IR account, ranking, sync and versus" {
+    provide { Host } {
+        let port = std.sys.Env.var("ACTUON_TEST_IR_PORT") ?? return
+        let base = "http://127.0.0.1:$port"
+        let sha = "afab566bb5e7cba77c5f3c0fd8f4a27a63eda0183797aa68349e28e72cd33c3b"
+        let password = "test-password"
+        assert account(base, "alice", password, .Register)?.status == 200
+        let alice = Server { base: base.clone(), token: account(base, "alice", password, .Login)?.token ?? "" }
+        assert account(base, "alicia", alice.token, .Rename)?.status == 200
+        assert account(base, "alice", "bad", .Rename)?.status == 401
+        let bob = Server { base: base.clone(), token: account(base, "bob", password, .Register)?.token ?? "" }
+        assert fetch_board(alice, sha).place() == .NoScores
+        let replay = std.sys.Fs.read_regular_bounded(std.sys.Env.var("ACTUON_TEST_REPLAY") ?? "", 1000000)?
+        let play = Play { sha256: sha.clone(), chart_path: "tests/charts/stop.bms", replay: std.slice.to_vec(replay.view_of()) }
+        assert upload(alice, play).place() == .Ranked { rank: 1, total: 1 }
+        assert fetch_board(bob, sha).name(120) == "alicia"
+        assert fetch_page(alice, sha, 0)?.rows[0].name == "YOU"
+        assert query(alice, "/scores/$sha/rivals")?.len() == 1
+        assert query(bob, "/table-ranking", .Some("{\"sha256\":[\"$sha\"]}"))?.len() == 1
+        assert (try query(bob, "/missing")) is .Err(.Status(404))
+        assert (try query(bob, "/table-ranking", .Some(std.text.repeat("x", 1048577)))) is .Err(.Status(413))
+        let db = memory()?
+        defer db.close()
+        assert pull_scores(alice, db)? == 1
+        assert push_scores(bob, db, true, SyncProgress.new())?.claimed == 1
+        assert pull_scores(bob, db)? == 1
+        db.run("INSERT INTO song(path,folder,sha256,md5) VALUES(?1,'f',?2,'m')", [.Text(play.chart_path), .Text(sha.clone())])?
+        db.run("INSERT INTO replay(sha256,ex,clear,data) VALUES(?1,16,10,?2)", [.Text(sha.clone()), .Blob(play.replay)])?
+        assert push_scores(bob, db, true, SyncProgress.new())?.accepted == 1
+        assert fetch_page(alice, sha, 1)?.rows.len() == 1
+        let host = actuon_client.room.Room.create(alice, "", "")
+        defer host.close()
+        scope {
+            let h = fork { host.run() }
+            defer host.leave()
+            for _ in 0..100 {
+                if host.snapshot().status != .Connecting { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert host.snapshot().status == .Joined
+            let guest = actuon_client.room.Room.join(bob, host.snapshot().code) ?? {
+                host.leave()
+                std.tasks.Task.join_ok(move h)
+                fail bad_answer()
+            }
+            defer guest.close()
+            scope {
+                let g = fork { guest.run() }
+                defer guest.leave()
+                host.set_chart(sha, "stop")
+                for _ in 0..100 {
+                    if guest.snapshot().sha256 == sha { break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                assert guest.snapshot().players.len() == 2
+                assert guest.snapshot().title == "stop"
+                host.start()
+                guest.set_report(actuon_client.room.Report { round: 1, has_chart: true, ex: 8, judged: 4 })
+                for _ in 0..100 {
+                    if host.snapshot().players.any({ p => p.ex == 8 }) { break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                assert host.snapshot().round == 1
+                assert host.snapshot().players.any({ p => p.ex == 8 })
+                guest.leave()
+                std.tasks.Task.join_ok(move g)
+            }
+            host.leave()
+            std.tasks.Task.join_ok(move h)
+        }
+    }
+}

@@ -1,0 +1,155 @@
+namespace actuon_web;
+
+const DEAD_IR: str = "http://127.0.0.1:1"
+
+fn sha() -> str { std.text.repeat("a0", 32) }
+
+fn status(target: str) -> u16 needs { http.Client, std.sys.Stdio } {
+    get(.Get, target).status
+}
+
+fn get(method: http.Method, target: str) -> http.Response needs { http.Client, std.sys.Stdio } {
+    let at = target.find("?") ?? target.len()
+    respond(method, target[0..at], target[std.num.min(at + 1, target.len())..target.len()], DEAD_IR)
+}
+
+fn body(r: http.Response) -> str {
+    std.bytes.to_str(r.body.as_bytes()) ?? ""
+}
+
+fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+fn one_score() -> str {
+    r#"{"clear":5,"date":0,"ex":100,"max_combo":10,"miss":0,"name":"p","verified":true}"#
+}
+
+fn ranking(title: str, artist: str, scores: str, total: u64) -> str {
+    "{\"title\":\"$title\",\"artist\":\"$artist\",\"clears\":[0,1,1,1,0,1,1,0,0,0,1],\"rank\":0,\"total\":$total,\"scores\":[$scores]}"
+}
+
+test "only a lowercase hash is a chart" {
+    assert is_sha256(sha())
+    assert !is_sha256(std.text.repeat("A0", 32))
+    assert !is_sha256("../../health")
+    assert !is_sha256(std.text.repeat("a", 63))
+}
+
+test "dates are UTC days" {
+    assert utc_date(0) == "1970-01-01"
+    assert utc_date(-1) == "1969-12-31"
+    assert utc_date(951782400) == "2000-02-29"
+    assert utc_date(1793491200) == "2026-11-01"
+    assert utc_date(std.i64.MAX).len() > 0
+}
+
+test "the command line needs an address and an IR" {
+    let config = parse_config(["127.0.0.1:8731", "http://127.0.0.1:8730"])?
+    assert config.addr.port() == 8731
+    assert config.ir_url == "http://127.0.0.1:8730"
+    assert (try parse_config(["127.0.0.1:8731"])) is .Err(.Usage)
+    assert (try parse_config(["nowhere", "http://x"])) is .Err(.BadAddr { .. })
+}
+
+test "an offset that is not a u32 is the first page" {
+    assert parse_offset("offset=100") == 100
+    assert parse_offset("a=b&offset=7") == 7
+    assert parse_offset("") == 0
+    assert parse_offset("offset=-1") == 0
+    assert parse_offset("offset=4294967296") == 0
+    assert parse_offset("offset=99999999999999999999999") == 0
+}
+
+test "a recent score links to its chart and shows the actual EX" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let sha = sha()
+        http.ClientStubCtrl.on_get("/recent", 200, "{\"scores\":[{\"sha256\":\"$sha\",\"title\":\"A & B\",\"name\":\"Player\",\"ex\":42,\"clear\":7,\"miss\":0,\"date\":0},{\"sha256\":\"é<\",\"name\":\"<script>\",\"ex\":0,\"clear\":0,\"miss\":0,\"date\":0}]}")
+        let r = get(.Get, "/")
+        let page = body(r)
+        assert r.status == 200
+        assert page.contains("href=\"/charts/$sha\">A &amp; B</a>")
+        assert page.contains("<td class=\"ex\">42</td>")
+        assert page.contains("EX HARD")
+        assert page.contains(">é&lt;</a>")
+        assert !page.contains("<script>")
+    }
+}
+
+test "a player name cannot inject markup and an unknown lamp clamps" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let score = r#"{"clear":99,"date":0,"ex":1,"max_combo":1,"miss":0,"name":"<script>x</script>","verified":false}"#
+        http.ClientStubCtrl.on_get("/scores/${sha()}", 200, ranking("<b>t</b>", "a\\\"<i>", score, 4))
+        let page = body(get(.Get, "/charts/${sha()}"))
+        assert !page.contains("<script>") && !page.contains("<b>") && !page.contains("<i>")
+        assert page.contains("UNVERIFIED") && page.contains("lamp-10\">MAX")
+        assert page.contains("<p class=\"artist\">a&quot;&lt;i&gt;</p>")
+        assert page.contains("<dt>Players</dt><dd>4</dd></div><div><dt>Clears</dt><dd>3</dd>")
+    }
+}
+
+test "ranking pages render prev and next links" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let sha = sha()
+        http.ClientStubCtrl.on_get("/scores/$sha", 200, ranking("t", "", one_score(), 350))
+        let first = body(get(.Get, "/charts/$sha"))
+        assert first.contains("/charts/$sha?offset=100\">Next</a>")
+        assert !first.contains(">Prev<")
+        let second = body(get(.Get, "/charts/$sha?offset=100"))
+        assert second.contains(">101</td>")
+        assert second.contains("href=\"/charts/$sha\">Prev</a>")
+        assert second.contains("/charts/$sha?offset=200\">Next</a>")
+        let last = body(get(.Get, "/charts/$sha?offset=349"))
+        assert last.contains("/charts/$sha?offset=249\">Prev</a>")
+        assert !last.contains(">Next<")
+        let asked = http.ClientStubCtrl.requests()
+        assert asked[0].url == "$DEAD_IR/scores/$sha?limit=100"
+        assert asked[1].url == "$DEAD_IR/scores/$sha?limit=100&offset=100"
+    }
+}
+
+test "an IR answer of the wrong shape is a 502" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_get("/scores/${sha()}", 200, r#"{"clears":[0],"total":0,"scores":[]}"#)
+        http.ClientStubCtrl.on_get("/recent", 500, r#"{"scores":[]}"#)
+        assert status("/charts/${sha()}") == 502
+        assert status("/") == 502
+    }
+}
+
+test "a bad lookup and a dead IR are said plainly" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        let bad = get(.Get, "/?chart=nope")
+        assert bad.status == 502
+        assert body(bad).contains("Not a SHA-256 hash")
+        assert body(bad).contains("Could not reach the IR server")
+        assert status("/charts/..%2Fhealth") == 404
+        assert status("/nothing") == 404
+        let upper = std.text.repeat("A0", 32)
+        for target in ["/?chart=$upper", "/?chart=+%20$upper%20+"] {
+            let found = get(.Get, target)
+            assert found.status == 303
+            assert found.header("Location") == Option.Some("/charts/${sha()}")
+        }
+    }
+}
+
+test "every page forbids scripts and only GET and HEAD are answered" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        assert (get(.Get, "/nothing").header("Content-Security-Policy") ?? "").starts_with("default-src 'none'")
+        assert get(.Head, "/style.css").status == 200
+        let denied = get(.Post, "/")
+        assert denied.status == 405
+        assert denied.header("Allow") == Option.Some("GET, HEAD")
+    }
+}
+
+test "embedded assets match their files" {
+    provide { std.sys.Host } {
+        let css = std.sys.Fs.read("site/base.css")?
+        css.append_move(std.sys.Fs.read("packages/web/src/style.css")?)
+        assert same(CSS, css)
+        assert same(LOGO, std.sys.Fs.read("assets/brand/actuon_widelogo.svg")?)
+        assert same(ICON, std.sys.Fs.read("assets/brand/actuon_icon.svg")?)
+        assert same(FONT_MEDIUM, std.sys.Fs.read("assets/fonts/SUITE-Medium.ttf")?)
+        assert same(FONT_BOLD, std.sys.Fs.read("assets/fonts/SUITE-ExtraBold.ttf")?)
+    }
+}

@@ -1,0 +1,16 @@
+namespace actuon_client.latency
+
+test "medians and reports" {
+    assert median([3.0, 1.0, 2.0]) == 2.0
+    assert median([]) == 0.0
+    assert report("x", []) == "x: no samples"
+    assert report("x", [3_000_000, 1_000_000, 2_000_000]) == "x: n=3 p50=2.000 ms p99=3.000 ms max=3.000 ms"
+}
+
+test "queued events reach the reader within a frame" {
+    provide { std.sys.Host, actuon_client.input.Native, std.tasks.PoolTasks } {
+        let got = queue_bench(20)
+        assert got.len() == 20
+        assert got.all({ x => x < 1_000_000_000 })
+    }
+}

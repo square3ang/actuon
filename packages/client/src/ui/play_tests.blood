@@ -1,0 +1,99 @@
+namespace actuon_client.ui
+
+fn small_view(mode: actuon_core.Mode) -> PlayView {
+    let chart = actuon_core.Chart { mode, title: "T", bpm: 120.0, min_bpm: 100.0, max_bpm: 200.0, total_notes: 1, last_time_us: 1_000_000, notes: [actuon_core.Note { time_us: 0, wav: 0, lane: 0, kind: .Normal }] }
+    let notes = actuon_client.scroll.NoteView.new(chart)
+    PlayView { chart, params: actuon_client.session.Params { path: "" }, notes, density: Vec.filled(64, 1u32), density_max: 1 }
+}
+
+test "scores group thousands, and ranks follow ninths of the max EX" {
+    assert score_text(0) == "0"
+    assert score_text(1457) == "1,457"
+    assert score_text(4294967295) == "4,294,967,295"
+    assert rank_of(1600, 900) == "AAA"
+    assert rank_of(1599, 900) == "AA"
+    assert rank_of(0, 900) == "F"
+    assert rank_of(5, 0) == "F"
+}
+
+test "a target's EX" {
+    assert target_ex(0, 77, 900) == 77
+    assert target_ex(1, 77, 900) == 1800
+    assert target_ex(2, 77, 900) == 1600
+    assert target_ex(2, 0, 1) == 2
+    assert pace_target(0, true) == 1
+    assert pace_target(0, false) == 0
+    assert pace_target(3, true) == 3
+}
+
+test "density bars cover the same pixel width at fractional display scales" {
+    let g = Gfx { w: 1920.0, h: 1080.0 }
+    small_view(.Beat7).notes_graph(mut g, 17.3, 10.0, 723.5, 120.0, 0.51)
+    let bars: u64 = 0
+    for i in 0..g.batch.verts.len() / 4 {
+        let (a, b) = (g.batch.verts[4 * i], g.batch.verts[4 * i + 2])
+        if a.y > 50.0 || b.y < 50.0 || a.r == WHITE.r { continue }
+        assert b.x.round() - a.x.round() == 4.0
+        bars += 1
+    }
+    assert bars == 64
+}
+
+test "the instrument panel stays outside the lanes in single, double and narrow play" {
+    provide { Gpu, Fonts, Surfaces, Videos } {
+        for shape in [(1280.0f32, actuon_core.Mode.Beat7), (1280.0, .Beat14), (1024.0, .Beat14), (960.0, .Beat14)] {
+            let g = Gfx { w: shape.0 }
+            let left = Lanes.of(g, shape.1, actuon_client.config.Config {}, false).right
+            let v = small_view(shape.1)
+            v.draw_deck(mut g, actuon_client.session.Snapshot {}, 0, left, "")
+            assert g.batch.verts.len() > 0
+            for p in g.batch.verts { assert p.x >= left && p.x <= shape.0 && p.y >= 0.0 && p.y <= g.h }
+        }
+    }
+}
+
+test "hit feedback stays inside the gear and fades even on a held key" {
+    let snap = actuon_client.session.Snapshot { time_us: 100_000, held: [true; 18], bomb_at_us: [100_000i64; 18] }
+    assert hit_pulse(snap, 0) == 1.0
+    let modes: [actuon_core.Mode; 7] = [.Beat5, .Beat7, .Beat10, .Beat14, .Popn9, .Beat4, .Beat6]
+    for mode in modes {
+        let g = Gfx {}
+        let l = Lanes.of(g, mode, actuon_client.config.Config { lift: 0.9 }, true)
+        g.gear(l, snap, snap.held)
+        g.controller(l, snap, snap.held)
+        for p in g.batch.verts { assert p.x >= l.left - 1.0 && p.x <= l.right && p.y >= 0.0 && p.y <= l.pad_y + l.pad_h }
+    }
+    snap.time_us += 60_000
+    assert hit_pulse(snap, 0) == 0.5
+    snap.time_us += 60_000
+    assert hit_pulse(snap, 0) == 0.0
+}
+
+test "autoplay lights taps briefly and holds long notes; manual lights follow the keys" {
+    let snap = actuon_client.session.Snapshot { time_us: 200_000 }
+    snap.flash_at_us[0] = 180_000
+    snap.holding[1] = 8
+    snap.held[2] = true
+    assert lit_keys(snap, false) == snap.held
+    let lit = lit_keys(snap, true)
+    assert lit[0] && lit[1] && !lit[2]
+    snap.time_us += 100_000
+    assert !lit_keys(snap, true)[0]
+    snap.holding[1] = -1
+    assert !lit_keys(snap, true)[1]
+}
+
+test "a judged note is gone, a waiting one is drawn, and a 4 key gear has wide lanes" {
+    assert key_width(.Beat4) > key_width(.Beat7) * 2.0
+    assert drawn_verts(0) == 4
+    assert drawn_verts(1) == 0
+}
+
+fn drawn_verts(state: u8) -> u64 {
+    let v = small_view(.Beat7)
+    let g = Gfx {}
+    let l = Lanes.of(g, .Beat7, actuon_client.config.Config {}, false)
+    let sc = v.notes.scroll_at(v.chart, actuon_client.config.Config {}, actuon_client.config.Assists {}, -100_000)
+    v.draw_notes(mut g, l, Moment { snap: actuon_client.session.Snapshot {}, states: [state] }, sc, false)
+    g.batch.verts.len()
+}

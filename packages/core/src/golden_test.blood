@@ -1,0 +1,33 @@
+namespace actuon_core
+
+/// The fingerprint of tools/golden/DumpChart.java; negative wavs print alike.
+@overflow(wrap)
+fn mix(h: u64, v: i64) -> u64 { (h ^ v.to_u64()) * 0x100000001b3 }
+
+fn unpadded_hex(v: u64) -> str {
+    let digit = "0123456789abcdef"[v & 15..(v & 15) + 1]
+    if v < 16 { digit.clone() } else { "${unpadded_hex(v >> 4)}${digit}" }
+}
+
+fn golden_line(name: str, c: Chart) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for n in c.notes { h = mix(mix(mix(mix(h, n.time_us), n.lane.to_i64()), n.kind.index().to_i64()), std.num.max<i64>(n.wav.to_i64(), -1)) }
+    "${name}\t${c.md5}\t${c.sha256}\t${c.mode.keys()}\t${c.total_notes}\t${c.last_time_us / 1000}\t${c.last_note_us / 1000}\t${unpadded_hex(h)}"
+}
+
+test "every golden chart parses to its beatoraja fingerprint" {
+    provide { std.sys.Host } { check_golden("tests/charts")? }
+}
+
+fn check_golden(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError } {
+    let want = std.sys.Fs.read_text("${dir}/golden.tsv")?
+    let checked: u64 = 0
+    for line in want.trim().split("\n") {
+        let name = line.split("\t")[0]
+        let data = std.sys.Fs.read_regular_bounded("${dir}/${name}", 1048576)?
+        let c = parse_chart(Format.of(name), data.view_of(), ParseOptions { selected_random: Vec.filled(256, 1) })?
+        assert golden_line(name, c) == line
+        checked += 1
+    }
+    assert checked == 16
+}

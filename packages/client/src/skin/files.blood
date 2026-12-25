@@ -1,0 +1,155 @@
+// Skin files by the paths skins write, kept inside the skin's folder, and the player's choices among them.
+namespace actuon_client.skin_files
+
+/// Bytes one skin may read across its files and includes.
+pub const MAX_SKIN_BYTES: u64 = 8_388_608
+/// Depth alone lets each file include many: the count stops the fan-out.
+pub const MAX_INCLUDES: u32 = 256
+
+@derive(Copy, Eq, Show)
+pub enum SkinError { BadSkin, BadInclude, TooBig, Script, Canceled }
+
+fn starts_with_ci(s: str, pre: str) -> bool { std.text.ascii_lower_str(s).starts_with(std.text.ascii_lower_str(pre)) }
+
+pub fn ends_with_ci(s: str, suf: str) -> bool { std.text.ascii_lower_str(s).ends_with(std.text.ascii_lower_str(suf)) }
+
+pub fn find_ci(s: str, needle: str) -> Option<u64> { (try std.text.ascii_lower_str(s).find(std.text.ascii_lower_str(needle))).ok() }
+
+/// Skins write either separator.
+pub fn slashes(path: str) -> str { path.replace("\\", "/") }
+
+pub fn outside(rel: str) -> bool { actuon_client.fs.climbs(rel) || std.path.is_abs(rel) || (rel.len() > 1 && rel.byte(1) == ':') }
+
+/// `room` is the skin's bytes left to read.
+pub fn read_limited(path: str, mut room: u64) -> Vec<u8> needs { std.sys.Fs } fails { SkinError, std.sys.IoError } {
+    if actuon_client.fs.stat(path) is .Some(st) && st.size > room { fail .TooBig }
+    let bytes = std.sys.Fs.read_regular_bounded(path, room)?
+    room -= bytes.len()
+    bytes.view_of().to_vec()
+}
+
+pub fn read_text(path: str, mut room: u64) -> str needs { std.sys.Fs } fails { SkinError, std.sys.IoError } {
+    let text = actuon_client.dxa.legacy_text(read_limited(path, mut room)?)
+    if text.starts_with("\u{feff}") { text[3..].clone() } else { text }
+}
+
+/// Walks a folder ignoring case, listing each folder once for the whole load.
+pub struct Walk { pub root: str, real_root: Option<str> = .None, dirs: Map<str, Vec<actuon_client.fs.Entry>> = Map.new() }
+
+pub fn Walk.new(root: str) -> Walk { Walk { root: root.clone() } }
+
+fn Walk.pick(mut w: Walk, dir: str, seg: str) -> Option<str> needs { std.sys.Fs } {
+    if !w.dirs.contains(dir) {
+        let listed = (try actuon_client.fs.list(dir)).ok()?
+        w.dirs.insert(dir.clone(), listed)
+    }
+    let entries = w.dirs.get_view(dir)?
+    let star = (try seg.find("*")).ok()
+    let best: Option<str> = .None
+    for e in entries.view_of() {
+        if star is .Some(at) {
+            let pre = seg[..at]
+            let suf = seg[at + 1..]
+            if e.name.len() < pre.len() + suf.len() || !starts_with_ci(e.name, pre) || !ends_with_ci(e.name, suf) { continue }
+            if best is .Some(b) && e.name >= b { continue }
+            best = .Some(e.name.clone())
+        } else if std.text.eq_ignore_ascii_case(e.name, seg) {
+            return .Some(e.name.clone())
+        }
+    }
+    best
+}
+
+/// `.None` unless it exists and stays inside the root, symlinks followed.
+pub fn Walk.find(mut w: Walk, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = w.root.clone()
+    for seg in rel.split("/") {
+        if seg.is_empty() { continue }
+        cur = std.path.join(cur, w.pick(cur, seg)?)
+    }
+    if w.real_root.is_none() { w.real_root = .Some((try std.path.resolve(w.root)).ok()?) }
+    let real_root = w.real_root.clone()?
+    let real = (try std.path.resolve(cur)).ok()?
+    if actuon_client.db.is_under(real, real_root) { .Some(cur) } else { .None }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Offset { pub x: i32 = 0, pub y: i32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub r: i32 = 0, pub a: i32 = 0 }
+
+pub const AXES: [str; 6] = ["x", "y", "w", "h", "r", "a"]
+
+pub fn Offset.axis(o: Offset, i: u64) -> i32 { [o.x, o.y, o.w, o.h, o.r, o.a][i] }
+
+/// Keyed by the skin's own names; names it no longer has do nothing.
+@derive(Eq, std.Json)
+pub struct Conf { pub property: Map<str, str> = Map.new(), pub file: Map<str, str> = Map.new(), pub offset: Map<str, Offset> = Map.new() }
+
+@derive(Copy, Eq, Show)
+pub enum ChoiceKind { Property, File, Offset }
+
+@derive(Eq, Show)
+pub struct Choice {
+    pub kind: ChoiceKind
+    pub name: str
+    pub choices: Vec<str> = []
+    pub def: str = ""
+    /// Offset: an index into `AXES`.
+    pub field: u64 = 0
+}
+
+/// A `filepath` or #CUSTOMFILE entry; `def` is already the player's pick.
+pub struct FileRule { pub path: str, pub def: str }
+
+struct Wild { base: u64, star: u64, end: u64 }
+
+fn wild_of(rel: str) -> Option<Wild> {
+    let star = (try rel.find("*")).ok()?
+    let base = if (try std.text.rfind(rel[..star], "/")).ok() is .Some(i) { i + 1 } else { 0 }
+    .Some(Wild { base, star, end: rel.find_from("/", star) ?? rel.len() })
+}
+
+/// The names a wildcard stands for, sorted. Shown to the player, so a skin lists only its own folder.
+pub fn wild_choices(dir: str, rel: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(w) = wild_of(rel) else { return out }
+    if outside(rel) { return out }
+    let tail = rel[w.star + 1..w.end]
+    let ext = tail[..tail.find("|") ?? tail.len()]
+    let pre = rel[w.base..w.star]
+    let .Some(real_dir) = (try std.path.resolve(dir)).ok() else { return out }
+    let named = std.path.join(dir, rel[..w.base].clone())
+    let .Some(folder) = (try std.path.resolve(named)).ok() else { return out }
+    if !actuon_client.db.holds(real_dir, folder) { return out }
+    for e in actuon_client.fs.list(folder) ?? [] {
+        if e.name.len() < pre.len() + ext.len() || !starts_with_ci(e.name, pre) || !ends_with_ci(e.name, ext) { continue }
+        if (w.end < rel.len() && !e.is_dir) || (!ext.is_empty() && e.is_dir) { continue }
+        out.push(e.name.clone())
+    }
+    out.sort()
+    out
+}
+
+/// In "dir/*.png|1|/foot" the |n| marks only tell `filepath` entries apart.
+pub fn resolve_wild(dir: str, files: [FileRule], rel: str) -> str needs { std.sys.Fs } {
+    let .Some(w) = wild_of(rel) else { return rel.clone() }
+    let def = ""
+    for f in files { if f.path == rel[..w.end] { def = f.def.clone() } }
+    let .Some(name) = closest(wild_choices(dir, rel), def) else { return rel.clone() }
+    "${rel[..w.base]}$name${rel[w.end..]}"
+}
+
+/// The exact name, else the one sharing the longest start.
+pub fn closest(names: [str], def: str) -> Option<str> {
+    let best: Option<str> = .None
+    let best_score: u64 = 0
+    for name in names {
+        if name == def { return .Some(name.clone()) }
+        let score: u64 = 0
+        while score < name.len() && score < def.len() && name.byte(score) == def.byte(score) { score += 1 }
+        if best.is_none() || score > best_score {
+            best = .Some(name.clone())
+            best_score = score
+        }
+    }
+    best
+}

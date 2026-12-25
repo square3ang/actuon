@@ -1,0 +1,129 @@
+// The pause menu. Resuming counts down so the chart does not restart under the player's hands.
+namespace actuon_client.ui
+
+const COUNT_MS: u64 = 3000
+
+@derive(Copy, Eq, Show)
+enum PauseAction { Resume, Retry, Quit }
+
+struct PauseState {
+    open: bool = false
+    opened_at: u64 = 0
+    closing_at: Option<u64> = .None
+    sel: u64 = 0
+    last_mx: f32 = -1.0
+    last_my: f32 = -1.0
+}
+
+fn App.open_pause(mut a: App) needs { Ticks } {
+    a.pause = PauseState { open: true, opened_at: Ticks.ms(), last_mx: a.g.mx, last_my: a.g.my }
+    a.wishes.push(.Pause(true))
+    a.sfx(.Back)
+}
+
+/// A course's retry would lose the stages before this one, and a versus round's would be a second try.
+fn App.pause_actions(a: App) -> Vec<PauseAction> {
+    if a.course.is_none() && !a.versus.in_round { [.Resume, .Retry, .Quit] } else { [.Resume, .Quit] }
+}
+
+fn App.pause_do(mut a: App, act: PauseAction) needs { Ticks } {
+    a.sfx(if act == .Quit { .Back } else { .Confirm })
+    match act {
+        .Resume => a.pause.closing_at = .Some(Ticks.ms()),
+        .Retry => a.retrying = true,
+        .Quit => a.ending = .Some(false),
+    }
+}
+
+fn App.key_pause(mut a: App, sc: u32) needs { Ticks } {
+    if a.pause.closing_at.is_some() {
+        if sc == KEY_ESCAPE {
+            a.pause.closing_at = .None
+            a.pause.opened_at = Ticks.ms()
+            a.sfx(.Back)
+        }
+        return
+    }
+    let actions = a.pause_actions()
+    let n = actions.len()
+    match sc {
+        KEY_ESCAPE => {
+            a.sfx(.Back)
+            a.pause.closing_at = .Some(Ticks.ms())
+        },
+        KEY_UP => {
+            a.pause.sel = (a.pause.sel + n - 1) % n
+            a.sfx(.Move)
+        },
+        KEY_DOWN => {
+            a.pause.sel = (a.pause.sel + 1) % n
+            a.sfx(.Move)
+        },
+        KEY_RETURN | KEY_SPACE => a.pause_do(actions[a.pause.sel]),
+        _ => {},
+    }
+}
+
+fn App.draw_countdown_to_resume(mut a: App, since: u64) needs { Ui } {
+    let left = COUNT_MS.saturating_sub(since)
+    if left == 0 {
+        a.wishes.push(.Pause(false))
+        a.pause.open = false
+        return
+    }
+    let u = a.g.unit()
+    let (cx, cy) = (a.g.w / 2.0, a.g.h / 2.0)
+    a.g.rect(0.0, 0.0, a.g.w, a.g.h, WELL.alpha((180.0 * (1.0 - fade(since))).to_u8()))
+    a.g.disc(cx, cy, 52.0 * u, PLATE)
+    let top = -std.f32.HALF_PI
+    a.g.ring(cx, cy, 52.0 * u, 4.0 * u, top, top + std.f32.TAU * left.to_f32() / COUNT_MS.to_f32(), ACCENT)
+    a.g.text_centered("${(left - 1) * 3 / COUNT_MS + 1}", cx, cy - 32.0 * u, a.g.scaled(56.0), WHITE)
+}
+
+fn App.draw_pause(mut a: App) needs { Ui } {
+    let now = Ticks.ms()
+    if a.pause.closing_at is .Some(at) { return a.draw_countdown_to_resume(now - at) }
+    let u = a.g.unit()
+    let cx = a.g.w / 2.0
+    let since = now - a.pause.opened_at
+    a.g.rect(0.0, 0.0, a.g.w, a.g.h, WELL.alpha((180.0 * fade(since)).to_u8()))
+    let actions = a.pause_actions()
+    let w = 460.0 * u
+    let row_h = 60.0 * u
+    let recorded = a.load.start.record
+    let head = if recorded { 112.0 * u } else { 88.0 * u }
+    let h = head + row_h * actions.len().to_f32() + 20.0 * u
+    let x = cx - w / 2.0
+    let y = a.g.h / 2.0 - h / 2.0 + (1.0 - space(since)) * 32.0 * u
+    a.g.round(x, y, w, h, 28.0 * u, PLATE)
+    a.g.text_centered(a.g.tr("PAUSED"), cx, y + 26.0 * u, a.g.scaled(32.0), WHITE)
+    if recorded { a.g.text_centered(a.g.tr("Resuming will leave this play unrecorded"), cx, y + 72.0 * u, a.g.scaled(16.0), AMBER) }
+    // Measured from where the mouse last counted, so sensor jitter never adds up to a move.
+    let moved = (a.g.mx - a.pause.last_mx).abs() + (a.g.my - a.pause.last_my).abs() > 8.0 * u
+    if moved {
+        a.pause.last_mx = a.g.mx
+        a.pause.last_my = a.g.my
+    }
+    let clicked: Option<PauseAction> = .None
+    for i in 0..actions.len() {
+        let (rx, ry) = (x + 24.0 * u, y + head + row_h * i.to_f32())
+        let (rw, rh) = (w - 48.0 * u, row_h - 6.0 * u)
+        if a.g.hit(rx, ry, rw, rh) {
+            // Only a moving mouse takes the selection, so a resting one cannot fight the keyboard.
+            if moved && a.pause.sel != i {
+                a.pause.sel = i
+                a.sfx(.Move)
+            }
+            if a.g.click_in(rx, ry, rw, rh) { clicked = .Some(actions[i]) }
+        }
+        let on = a.pause.sel == i
+        a.g.round(rx, ry, rw, rh, rh / 2.0, if on { ACCENT } else { SLAB })
+        let label = match actions[i] {
+            .Resume => a.g.tr("RESUME"),
+            .Retry => a.g.tr("RETRY"),
+            .Quit => a.g.tr("QUIT"),
+        }
+        a.g.text_centered(label, cx, ry + 15.0 * u, a.g.scaled(20.0), if on { INK } else { WHITE })
+    }
+    if clicked is .Some(act) { a.pause_do(act) }
+}

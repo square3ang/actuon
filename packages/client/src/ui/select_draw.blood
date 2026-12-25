@@ -1,0 +1,948 @@
+// Draws song select: the header, the wheel, the chart's details and the dock.
+namespace actuon_client.ui
+
+fn diff_color(d: i32) -> actuon_client.skin.Color {
+    match d {
+        1 => rgb(0x82eba5),
+        2 => rgb(0x8cc0ff),
+        3 => rgb(0xffda87),
+        4 => rgb(0xff9a8b),
+        5 => rgb(0xcbacff),
+        _ => WHITE,
+    }
+}
+
+fn centered_y(y: f32, h: f32, size: u32) -> f32 { y + (h - size.to_f32() * 1.3) / 2.0 }
+
+fn scroll_step(cur: f32, target: f32, dt_s: f32) -> f32 {
+    let next = target + (cur - target) * std.f32.pow(0.75, dt_s * 60.0)
+    if (target - next).abs() < 0.001 { target } else { next }
+}
+
+fn SelectState.ease_scroll(mut s: SelectState) needs { Ticks } {
+    let now = Ticks.ns()
+    s.scroll = scroll_step(s.scroll, s.cursor.to_f32(), (now.saturating_sub(s.scroll_at_ns).to_f64() / 1_000_000_000.0).to_f32())
+    s.scroll_at_ns = now
+}
+
+fn Gfx.sort_name(g: Gfx, i: u8) -> str {
+    match i {
+        0 => g.tr("TITLE"),
+        1 => g.tr("ARTIST"),
+        2 => "BPM",
+        3 => g.tr("LENGTH"),
+        4 => g.tr("LEVEL"),
+        5 => "CLEAR",
+        6 => "EX",
+        _ => "MISS",
+    }
+}
+
+fn App.show_drop(mut a: App, kind: SelectDrop, move labels: Vec<str>, cursor: u8) needs { Ui } {
+    a.sel.drop_kind = kind
+    a.sel.drop.show(mut a.g, labels, cursor.to_u64())
+    a.sfx(.Confirm)
+}
+
+fn App.open_sort_drop(mut a: App) needs { Ui } {
+    let labels: Vec<str> = []
+    for i in 0..SORT_COUNT { labels.push(a.g.sort_name(i.to_u8())) }
+    a.show_drop(.Sort, labels, a.sel.sort)
+}
+
+fn App.open_mode_drop(mut a: App) needs { Ui } {
+    let labels: Vec<str> = []
+    for i in 0..MODE_FILTERS.len() { labels.push(filter_name(i.to_u8())) }
+    a.show_drop(.Mode, labels, a.sel.mode_filter)
+}
+
+fn App.open_replay_drop(mut a: App, replays: u8) needs { Ui } {
+    if replays == 0 { return }
+    let labels: Vec<str> = []
+    for i in 0..replays { labels.push(a.g.fill("Replay: {d}/{d}", ["${i + 1}", "$replays"])) }
+    a.show_drop(.Replay, labels, replay_slot(a.sel.replay_slot, replays))
+}
+
+fn App.choose_select_drop(mut a: App, i: u64) needs { Ui } {
+    match a.sel.drop_kind {
+        .Sort => {
+            a.sel.sort = i.to_u8()
+            a.reload()
+        },
+        .Mode => a.filter_mode(i.to_u8()),
+        .Replay => {
+            a.sel.replay_slot = i.to_u8()
+            if a.sel.song() is .Some(song) { a.play_replay(song) }
+        },
+        .None => {},
+    }
+}
+
+fn Gfx.key_hint(mut g: Gfx, label: str, x: f32, cy: f32, w: f32, col: actuon_client.skin.Color) needs { Access } {
+    let u = g.unit()
+    let size = g.scaled(14.0)
+    g.outline(x, cy - 11.0 * u, w, 22.0 * u, 5.0 * u, u, col.alpha(102))
+    g.text_centered(label, x + w / 2.0, centered_y(cy, 0.0, size), size, col)
+}
+
+/// Ends at `right`, which moves on to its left edge.
+fn Gfx.shortcut_button(mut g: Gfx, mut right: f32, cy: f32, label: str, hint: str, col: actuon_client.skin.Color) -> bool needs { Access } {
+    let u = g.unit()
+    let size = g.scaled(14.0)
+    let kw = g.measure(hint, size) + 14.0 * u
+    let w = g.measure(label, size) + kw + 32.0 * u
+    let y = cy - 20.0 * u
+    right -= w
+    let x = right
+    let hot = g.hit(x, y, w, 40.0 * u)
+    let ink = if hot { WHITE } else { col }
+    if hot { g.round(x, y, w, 40.0 * u, 20.0 * u, if g.down { SHEET } else { SLAB }) }
+    g.text(label, x + 12.0 * u, centered_y(cy, 0.0, size), size, ink)
+    g.key_hint(hint, x + w - kw - 12.0 * u, cy, kw, ink)
+    g.click_in(x, y, w, 40.0 * u)
+}
+
+fn App.draw_header(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    let bar_h = 72.0 * u
+    let cy = bar_h / 2.0
+    let gap = a.g.w * 0.04
+    a.g.rect(0.0, bar_h - 1.0, a.g.w, 1.0, RULE)
+    a.load_logo()
+    let lw = std.f32.min(a.g.w * 0.078, 98.0 * u)
+    if a.sel.logo is .Some(t) {
+        let lh = lw * t.h / t.w
+        if a.g.click_in(gap, 0.0, lw, bar_h) {
+            a.end_search()
+            a.back_to(.Root)
+            a.sfx(.Back)
+        }
+        a.g.sprite(t, t.whole(), actuon_client.skin.Rect { x: gap, y: cy - lh / 2.0, w: lw, h: lh })
+    }
+    let x = a.draw_tabs(gap * 1.92 + lw, bar_h)
+
+    let right = a.g.w - gap + 12.0 * u
+    if a.g.shortcut_button(mut right, cy, a.g.tr("Settings"), "F10", DIM) {
+        if a.sel.searching { let _ = a.key_searching(KEY_RETURN) }
+        a.key_select(KEY_F10)
+    }
+    a.draw_search(x, right)
+    if a.sel.download is .Some(d) && d.total > 0 && !d.extracting {
+        a.g.rect(0.0, bar_h - 2.0 * u, a.g.w * std.num.min(d.done, d.total).to_f32() / d.total.to_f32(), 2.0 * u, ACCENT)
+    }
+}
+
+fn App.end_search(mut a: App) needs { Ui } { if a.sel.searching || !a.sel.search.is_empty() { a.clear_search() } }
+
+/// Answers where the tabs end.
+fn App.draw_tabs(mut a: App, from: f32, bar_h: f32) -> f32 needs { Ui } {
+    let u = a.g.unit()
+    let compact = a.g.w < 800.0 * u
+    let cy = bar_h / 2.0
+    let size = a.g.scaled(if compact { 14.0f32 } else { 17.0f32 })
+    let icon_w = if compact { 0.0f32 } else { 31.0 * u }
+    let now = Ticks.ms()
+    let favorites = a.sel.shelf is .Favorites && a.sel.search.is_empty()
+    let target = if a.sel.favorites_tab { 1.0f32 } else { 0.0f32 }
+    let tab = std.f32.lerp(a.sel.tab_from, target, space(now - a.sel.tab_at))
+    if a.sel.favorites_tab != favorites {
+        a.sel.tab_from = tab
+        a.sel.tab_at = now
+        a.sel.favorites_tab = favorites
+    }
+    let x = from
+    let first_w: f32 = 0.0
+    let labels: Vec<str> = [a.g.tr("Library"), a.g.tr("Favorites"), a.g.tr("Versus")]
+    for i in 0..3u64 {
+        let label_w = a.g.measure(labels[i], size) + icon_w
+        let w = if i == 2 { label_w + 32.0 * u } else { label_w }
+        let on = i == (if favorites { 1u64 } else { 0u64 })
+        let col = if on { ACCENT } else if a.g.hit(x, 0.0, w, bar_h) { WHITE } else { DIM }
+        if i == 0 { first_w = w }
+        if i == 1 { a.g.round(std.f32.lerp(from, x, tab), bar_h - 4.0 * u, std.f32.lerp(first_w, w, tab), 3.0 * u, 1.5 * u, ACCENT) }
+        if !compact {
+            if i == 0 { a.g.books(x, cy, u, col) } else if i == 1 { a.g.heart(x + 11.0 * u, cy, 10.0 * u, col) } else { a.g.swords(x + 11.0 * u, cy, u, col) }
+        }
+        a.g.text(labels[i], x + icon_w, centered_y(0.0, bar_h, size), size, col)
+        if i == 2 { a.g.key_hint("V", x + label_w + 8.0 * u, cy, 24.0 * u, col) }
+        if a.g.click_in(x, 0.0, w, bar_h) {
+            a.end_search()
+            if i == 2 { a.open_versus() } else {
+                if i == 0 { a.back_to(.Root) } else { a.go(.Favorites) }
+                a.sfx(.Confirm)
+            }
+        }
+        x += w + gap_of(a.g) * 0.6
+    }
+    x
+}
+
+fn gap_of(g: Gfx) -> f32 { g.w * 0.04 }
+
+fn Gfx.books(mut g: Gfx, x: f32, cy: f32, u: f32, col: actuon_client.skin.Color) {
+    g.stroke(x + 3.0 * u, cy - 8.0 * u, x + 3.0 * u, cy + 8.0 * u, 1.8 * u, col)
+    g.stroke(x + 8.0 * u, cy - 8.0 * u, x + 8.0 * u, cy + 8.0 * u, 1.8 * u, col)
+    g.stroke(x + 13.0 * u, cy - 7.0 * u, x + 19.0 * u, cy + 7.0 * u, 1.8 * u, col)
+}
+
+fn App.draw_search(mut a: App, left: f32, right: f32) needs { Ui } {
+    let u = a.g.unit()
+    let cy = 36.0 * u
+    let y = cy - 22.0 * u
+    let size = a.g.scaled(14.0)
+    let sw = std.f32.max(0.0, std.f32.min(right - left - 6.0 * u, a.g.w * 0.21))
+    let sx = right - sw - 6.0 * u
+    if a.sel.searching && a.g.clicked && !a.g.hit(sx, y, sw, 44.0 * u) { let _ = a.key_searching(KEY_RETURN) }
+    if sw <= 95.0 * u { return }
+    a.g.round(sx, y, sw, 44.0 * u, 22.0 * u, if a.g.hit(sx, y, sw, 44.0 * u) { SHEET } else { PLATE })
+    if a.sel.searching { a.g.outline(sx, y, sw, 44.0 * u, 22.0 * u, 2.0 * u, ACCENT) }
+    a.g.ring(sx + 23.0 * u, cy - 2.0 * u, 6.5 * u, 1.5 * u, 0.0, std.f32.TAU, DIM)
+    a.g.stroke(sx + 27.0 * u, cy + 2.0 * u, sx + 32.0 * u, cy + 7.0 * u, 1.5 * u, DIM)
+    let active = a.sel.searching || !a.sel.search.is_empty()
+    let text = if active { a.sel.search.clone() } else { a.g.tr("Search songs") }
+    let tx = sx + 42.0 * u
+    a.g.text_clip(text, tx, centered_y(y, 44.0 * u, size), sw - 93.0 * u, size, if active { WHITE } else { DIM })
+    if a.sel.searching { a.g.rect(tx + std.f32.min(a.g.measure(text, size), sw - 93.0 * u), cy - 9.0 * u, 1.5 * u, 18.0 * u, ACCENT) }
+    if active {
+        if a.g.ghost(sx + sw - 38.0 * u, y, 34.0 * u, 44.0 * u, "×", a.g.scaled(18.0), DIM, WHITE) {
+            a.clear_search()
+            a.sfx(.Back)
+        }
+    } else { a.g.key_hint(if a.cfg.beatoraja_select { "0" } else { "F6" }, sx + sw - 46.0 * u, cy, 30.0 * u, DIM) }
+    if a.g.click_in(sx, y, sw, 44.0 * u) {
+        a.start_search()
+        a.sfx(.Confirm)
+    }
+}
+
+fn App.draw_status_pill(mut a: App) needs { Ui } {
+    if a.sel.searching { return }
+    let msg = if a.sel.scanning is .Some(n) { a.g.fill("Scanning... {d}", ["$n"]) } else { a.sel.status.clone() }
+    if msg.is_empty() { return }
+    let u = a.g.unit()
+    let size = a.g.scaled(13.0)
+    let w = std.f32.min(a.g.measure(msg, size) + 28.0 * u, a.g.w * 0.5)
+    let h = 24.0 * u
+    let x = (a.g.w - w) / 2.0
+    let y = 76.0 * u
+    a.g.round(x, y, w, h, 12.0 * u, WELL.alpha(225))
+    a.g.text_clip(msg, x + 14.0 * u, centered_y(y, h, size), w - 28.0 * u, size, if a.sel.scanning.is_some() { DIM } else { SKY })
+}
+
+fn App.shelf_title(a: App) -> str {
+    if !a.sel.search.is_empty() { return a.g.tr("Search songs") }
+    match a.sel.shelf {
+        .Root => a.g.tr("Library"),
+        .Library => if a.sel.library_root.is_empty() { a.g.tr("Library") } else { root_name(a.sel.library_root) },
+        .Folder => root_name(a.sel.folder),
+        .Table => if a.sel.table_name.is_empty() { a.g.tr("Table") } else { a.sel.table_name.clone() },
+        .Level => a.sel.level.clone(),
+        .Favorites => a.g.tr("Favorites"),
+        .Courses => a.g.tr("Courses"),
+        .All => a.g.tr("All songs"),
+    }
+}
+
+fn App.draw_collection(mut a: App, x: f32, w: f32) needs { Ui } {
+    let u = a.g.unit()
+    let (y, h) = (97.0 * u, 40.0 * u)
+    let size = a.g.scaled(14.0)
+    let right = x + w - 6.0 * u
+    let labels: Vec<str> = [a.g.fill("Sort: {s}", [a.g.sort_name(a.sel.sort)]), filter_name(a.sel.mode_filter)]
+    for i in 0..2u64 {
+        let hint = if i == 1 { "1" } else if a.cfg.beatoraja_select { "2" } else { "F4" }
+        let kw = a.g.measure(hint, size) + 14.0 * u
+        let bw = a.g.measure(labels[i], size) + kw + (if i == 0 { 78.0f32 } else { 52.0f32 }) * u
+        let bx = right - bw
+        let active = a.sel.drop_kind == (if i == 0 { SelectDrop.Sort } else { SelectDrop.Mode })
+        let open = a.sel.drop.open && active
+        if open { a.sel.drop.anchor(y, h + 4.0 * u, right) }
+        let col = if open || (i == 1 && a.sel.mode_filter != 0) { SKY } else { WHITE }
+        a.g.round(bx, y, bw, h, h / 2.0, if a.g.hit(bx, y, bw, h) { SLAB } else { PLATE })
+        if i == 0 {
+            for line in 0..3u64 {
+                let offset = line.to_f32() * 4.0 * u
+                a.g.stroke(bx + 16.0 * u, y + 16.0 * u + offset, bx + 28.0 * u - offset, y + 16.0 * u + offset, 1.5 * u, col)
+            }
+        }
+        a.g.text_right(labels[i], right - 40.0 * u - kw, centered_y(y, h, size), size, col)
+        a.g.key_hint(hint, right - 32.0 * u - kw, y + h / 2.0, kw, DIM)
+        a.sel.drop.chevron(mut a.g, active, right - 18.0 * u, y + h / 2.0, 9.0 * u, 1.5 * u, col)
+        if a.g.click_in(bx, y, bw, h) { if i == 0 { a.open_sort_drop() } else { a.open_mode_drop() } }
+        right = bx - 8.0 * u
+    }
+    let left = x + 6.0 * u
+    if !(a.sel.shelf is .Root) || !a.sel.search.is_empty() {
+        a.g.arrow(left + 8.0 * u, y + h / 2.0, 16.0 * u, 2.0 * u, if a.g.hit(left - 8.0 * u, y, 32.0 * u, h) { WHITE } else { DIM })
+        if a.g.click_in(left - 8.0 * u, y, 32.0 * u, h) { a.click_key = .Some(KEY_ESCAPE) }
+        left += 30.0 * u
+    }
+    let title = a.shelf_title()
+    let large = a.g.scaled(24.0)
+    a.g.text_clip(title, left, centered_y(y, h, large), std.f32.max(0.0, right - left - 8.0 * u), large, WHITE)
+    left += a.g.measure(title, large) + 10.0 * u
+    if left < right && (!a.sel.search.is_empty() || a.sel.shelf is .Folder | .All | .Favorites | .Level) {
+        let count = a.g.fill("{d} charts", ["${a.sel.rows.len()}"])
+        if left + a.g.measure(count, size) < right { a.g.text(count, left, centered_y(y, h, size), size, DIM) }
+    }
+}
+
+fn Gfx.lamp_name(g: Gfx, clear: u8) -> str { if clear == 0 || clear.to_u64() >= CLEAR_NAMES.len() { g.tr("Unplayed") } else { CLEAR_NAMES[clear.to_u64()].clone() } }
+
+/// By clear, from failed to MAX.
+const LAMP_COLORS: [u32; 10] = [0xffa9a1, 0xc99aff, 0xe5bcff, 0x83dbc1, 0x88bfff, 0xff7179, 0xffc968, 0x96e9ff, 0xffb4db, 0xffed96]
+
+fn lamp_color(clear: u8, unplayed: actuon_client.skin.Color) -> actuon_client.skin.Color {
+    if clear == 0 || clear.to_u64() > LAMP_COLORS.len() { unplayed } else { rgb(LAMP_COLORS[clear.to_u64() - 1]) }
+}
+
+fn visible_rows(g: Gfx) -> u64 { ((g.h / g.unit() - 261.0) / 76.0).round().to_u64() }
+
+fn App.empty_text(a: App) -> str {
+    if !a.sel.search.is_empty() { a.g.tr("No charts match.") } else if !a.cfg.roots.is_empty() { a.g.tr("Nothing here.") } else if a.cfg.beatoraja_select { a.g.tr("No library folders yet. Press 6 to add one.") } else { a.g.tr("No library folders yet. Press F10 to add one.") }
+}
+
+fn App.draw_wheel(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
+    let u = a.g.unit()
+    let width = a.g.w * 0.96 - wheel_x
+    let (top, bottom) = (151.0 * u, dock_y - 22.0 * u)
+    let rows = visible_rows(a.g)
+    let row_h = (bottom - top) / rows.to_f32()
+    a.draw_collection(wheel_x, width)
+    if a.sel.rows.is_empty() { return a.g.text_centered(a.empty_text(), a.g.w / 2.0, (top + bottom) / 2.0, a.g.scaled(18.0), DIM) }
+    let target = a.sel.cursor.to_f32()
+    if (a.sel.scroll - target).abs() > 5.0 { a.sel.scroll = target }
+    a.sel.ease_scroll()
+    let start = std.f32.clamp(a.sel.scroll - ((rows - 1) / 2).to_f32(), 0.0, a.sel.rows.len().saturating_sub(rows).to_f32())
+    a.tick_card_art(rows - 1)
+    if a.sel.highlight != a.sel.cursor {
+        a.sel.highlight = a.sel.cursor
+        a.sel.highlight_at = Ticks.ms()
+    }
+    a.g.clip(0.0, top, a.g.w, bottom - top)
+    let first = start.to_u64()
+    for i in first..std.num.min(first + rows + 1, a.sel.rows.len()) {
+        a.draw_wheel_row(i, wheel_x, width, top + (i.to_f32() - start + 0.5) * row_h, row_h, a.g.my >= top && a.g.my < bottom)
+    }
+    a.g.unclip()
+}
+
+fn App.draw_wheel_row(mut a: App, i: u64, wheel_x: f32, width: f32, cy: f32, row_h: f32, in_view: bool) needs { Ui } {
+    let u = a.g.unit()
+    let row = a.sel.rows[i].clone()
+    let on = i == a.sel.cursor
+    let age = Ticks.ms() - a.sel.highlight_at
+    let pop = if on { fast(age) } else { 0.0 }
+    let h = row_h - (10.0 - pop * 6.0) * u
+    let y = cy - h / 2.0
+    let x = wheel_x - width * 0.015 * pop
+    let rw = width * (1.0 + 0.03 * pop)
+    let r = (18.0 + pop * 4.0) * u
+    let hover = in_view && a.g.hit(x, y, rw, h)
+    if hover && a.g.click_in(x, y, rw, h) {
+        if on { a.click_key = .Some(KEY_RETURN) } else {
+            a.sel.cursor = i
+            a.sfx(.Move)
+        }
+    }
+    a.g.round(x, y, rw, h, r, if on { SLAB } else { PLATE })
+    a.draw_card_art(row, x, y, rw, h, r)
+    if row.song.is_some() || row.artwork().is_some() || on { a.g.row_shade(x, y, rw, h, r, if on { fade(age) } else { 0.0 }) }
+    if on || hover { a.g.outline(x, y, rw, h, r, if on { 3.0 * u } else { 2.0 * u }, if on { ACCENT } else { SKY.alpha(155) }) }
+    let size = a.g.scaled(20.0)
+    let right = wheel_x + width * 0.96
+    let .Some(song) = row.song else {
+        let col = if row.kind is .Missing { DIM } else { WHITE }
+        a.g.text_clip(row.label, wheel_x + 26.0 * u, centered_y(cy, 0.0, size), std.f32.max(width - 90.0 * u, 0.0), size, col)
+        a.g.stroke(right - 8.0 * u, cy - 6.0 * u, right - 2.0 * u, cy, 2.0 * u, col)
+        a.g.stroke(right - 2.0 * u, cy, right - 8.0 * u, cy + 6.0 * u, 2.0 * u, col)
+        return
+    }
+    let level = song.shown_level()
+    let ls = a.g.scaled(if level.len() > 3 { 17.0f32 } else { 24.0f32 })
+    let level_w = std.f32.min(width * 0.12, a.g.measure(level, ls))
+    let lx = wheel_x + width * 0.073
+    a.g.text_clip(level, lx - level_w / 2.0, centered_y(cy, 0.0, ls), level_w, ls, if on { WHITE } else { diff_color(song.difficulty) })
+    let tx = std.f32.max(lx + level_w / 2.0 + 10.0 * u, wheel_x + width * 0.135)
+    let tw = std.f32.max(0.0, right - tx - 110.0 * u)
+    let small = a.g.scaled(14.0)
+    let sub = if on { WHITE } else { rgb(0xd1def1) }
+    let sy = centered_y(cy + 13.0 * u, 0.0, small)
+    a.g.text_clip(row.label, tx, centered_y(cy - 11.0 * u, 0.0, size), tw, size, WHITE)
+    let diff = difficulty_name(song.difficulty)
+    let detail = if diff.is_empty() { song.artist.clone() } else { diff }
+    let text = if detail.is_empty() { mode_name(song.mode) } else { "${mode_name(song.mode)}  ·  $detail" }
+    let inset = if song.favorite { 19.0 * u } else { 0.0f32 }
+    if song.favorite { a.g.heart(tx + 7.0 * u, cy + 13.0 * u, 7.0 * u, SKY) }
+    a.g.text_clip(text, tx + inset, sy, std.f32.max(0.0, tw - inset), small, sub)
+    let gs = a.g.scaled(18.0)
+    a.g.text_right(if song.ex > 0 { rank_of(song.ex, song.notes) } else { "—" }, right, centered_y(cy - 11.0 * u, 0.0, gs), gs, WHITE)
+    a.g.text_right(a.g.lamp_name(song.clear), right, sy, small, lamp_color(song.clear, sub))
+}
+
+fn whole(v: f64) -> str { "${v.round().to_i64()}" }
+
+fn Gfx.metadata(mut g: Gfx, song: actuon_client.db.Song, x: f32, cy: f32, w: f32) needs { Access } {
+    let u = g.unit()
+    let len_s = std.num.max(song.length_ms, 0) / 1000
+    let labels: Vec<str> = [
+        mode_name(song.mode),
+        if song.min_bpm != song.max_bpm { "${whole(song.min_bpm)}–${whole(song.max_bpm)} BPM" } else { "${whole(song.max_bpm)} BPM" },
+        g.fill("{s} notes", [score_text(song.notes)]),
+        "${len_s / 60}:${two(len_s % 60)}",
+    ]
+    let size = g.scaled(if w < 450.0 * u { 14.0f32 } else { 17.0f32 })
+    let text_w: f32 = 0.0
+    for label in labels { text_w += g.measure(label, size) }
+    let icons = text_w + 140.0 * u <= w
+    let icon_w = if icons { 28.0 * u } else { 0.0f32 }
+    let left = x + 4.0 * u
+    let remaining = w - 8.0 * u - icon_w * 4.0
+    let gap = std.f32.max(0.0, (remaining - text_w) / 3.0)
+    let fit = std.f32.clamp((remaining - 12.0 * u) / std.f32.max(text_w, 1.0), 0.0, 1.0)
+    for i in 0..labels.len() {
+        if icons { g.fact_icon(i, left + 10.0 * u, cy, u) }
+        left += icon_w
+        let tw = g.measure(labels[i], size) * fit
+        g.text_clip(labels[i], left, centered_y(cy, 0.0, size), tw, size, WHITE)
+        left += tw + std.f32.max(gap, 4.0 * u)
+    }
+}
+
+/// A keyboard, a pulse, notes and a clock.
+fn Gfx.fact_icon(mut g: Gfx, which: u64, cx: f32, cy: f32, u: f32) {
+    let t = 1.6 * u
+    match which {
+        0 => {
+            g.outline(cx - 9.0 * u, cy - 7.0 * u, 18.0 * u, 14.0 * u, 3.0 * u, t, DIM)
+            for offset in [-3.0f32, 3.0] {
+                let x = cx + offset * u
+                g.stroke(x, cy - 6.0 * u, x, cy + 7.0 * u, u, DIM)
+                g.round(x - 1.5 * u, cy - 6.0 * u, 3.0 * u, 7.0 * u, u, DIM)
+            }
+        },
+        1 => {
+            let points = [(-9.0f32, 0.0f32), (-5.0, 0.0), (-2.0, -8.0), (2.0, 8.0), (5.0, 0.0), (9.0, 0.0)]
+            for i in 1..points.len() { g.stroke(cx + points[i - 1].0 * u, cy + points[i - 1].1 * u, cx + points[i].0 * u, cy + points[i].1 * u, t, DIM) }
+        },
+        2 => for k in [0.0f32, 1.0] {
+            let x = cx + (10.0 * k - 3.0) * u
+            let y = cy - 2.0 * k * u
+            g.ring(x - 2.5 * u, y + 5.0 * u, 3.4 * u, t, 0.0, std.f32.TAU, DIM)
+            g.stroke(x, y + 5.0 * u, x, y - 6.0 * u, t, DIM)
+            g.stroke(cx - 3.0 * u, cy - (6.0 - 3.0 * k) * u, cx + 7.0 * u, cy - (8.0 - 3.0 * k) * u, t, DIM)
+        },
+        _ => {
+            g.ring(cx, cy, 8.5 * u, t, 0.0, std.f32.TAU, DIM)
+            g.stroke(cx, cy - 5.0 * u, cx, cy, t, DIM)
+            g.stroke(cx, cy, cx + 4.0 * u, cy + 2.0 * u, t, DIM)
+        },
+    }
+}
+
+fn App.draw_cover(mut a: App, row: Row, x: f32, y: f32, w: f32, h: f32, favorite_button: bool) needs { Ui } {
+    let u = a.g.unit()
+    let r = std.f32.min(w * 0.06, 30.0 * u)
+    a.g.round(x, y, w, h, r, PLATE)
+    let now = Ticks.ms()
+    let age = now - a.sel.jacket_fade_at
+    let eased = fade(age)
+    let fallback = 1.0 - jacket_presence(a.sel.jacket.is_some(), a.sel.jacket_old.is_some(), eased)
+    if fallback > 0.0 { a.draw_no_cover(row, x + w / 2.0, y + h * 0.39, w, fallback) }
+    if a.sel.jacket_old is .Some(old) { a.g.cover(old, x, y, w, h, r, Cover { crop_y: 0.32, alpha: if a.sel.jacket.is_some() { 255 } else { (255.0 * (1.0 - eased)).to_u8() } }) }
+    if a.sel.jacket is .Some(tex) { a.g.cover(tex, x, y, w, h, r, Cover { crop_y: 0.32, alpha: (255.0 * eased).to_u8(), enter_ms: .Some(age) }) }
+    a.g.cover_shade(x, y, w, h, r)
+    let inset = std.f32.min(w * 0.06, 32.0 * u)
+    let fav = favorite_button && row.song.is_some()
+    let tw = std.f32.max(0.0, w - inset * 2.0 - (if fav { 64.0 * u } else { 0.0f32 }))
+    let title_size = a.g.scaled(std.f32.min(56.0, h / u * 0.18))
+    while title_size > a.g.scaled(24.0) && a.g.measure(row.label, title_size) > tw { title_size = title_size.saturating_sub(std.num.max(1, a.g.scaled(8.0))) }
+    let title_h = a.g.measure_size(row.label, title_size).1
+    let sub = if row.song is .Some(song) { song.artist.clone() } else if row.kind is .Missing { a.g.tr("download this chart") } else { a.g.tr("open") }
+    let sub_size = a.g.scaled(16.0)
+    let sub_h = a.g.measure_size(sub, sub_size).1
+    let sub_y = y + h - inset - 12.0 * u - sub_h / 2.0
+    let delay = now - a.sel.highlight_at
+    let title_y = sub_y - title_h - 4.0 * u * space(delay)
+    a.g.text_clip(row.label, x + inset, title_y, tw, title_size, OPAQUE.alpha((175.0 + 80.0 * fade(delay)).to_u8()))
+    a.g.text_clip(sub, x + inset, sub_y, tw, sub_size, WHITE)
+    if !fav { return }
+    let .Some(song) = row.song else { return }
+    let (fx, fy) = (x + w - inset - 27.0 * u, (title_y + sub_y + sub_h) / 2.0)
+    let hover = a.g.hit(fx - 27.0 * u, fy - 27.0 * u, 54.0 * u, 54.0 * u)
+    a.g.disc(fx, fy, 27.0 * u, if song.favorite { ACCENT } else if hover { SLAB } else { rgb(0x10192d).alpha(184) })
+    a.g.heart(fx, fy, 10.0 * u, if song.favorite { INK } else { WHITE })
+    if a.g.click_in(fx - 27.0 * u, fy - 27.0 * u, 54.0 * u, 54.0 * u) {
+        a.sfx(.Adjust)
+        a.toggle_favorite(song)
+    }
+}
+
+fn App.draw_no_cover(mut a: App, row: Row, cx: f32, cy: f32, w: f32, strength: f32) needs { Ui } {
+    let alpha = 135.0 * strength
+    let col = SKY.alpha(alpha.to_u8())
+    if row.song is .Some(song) {
+        let size = a.g.scaled(72.0)
+        let level = song.shown_level()
+        let tw = std.f32.min(w * 0.85, a.g.measure(level, size))
+        a.g.text_clip(level, cx - tw / 2.0, centered_y(cy, 0.0, size), tw, size, col)
+    } else if row.kind is .Group && row.id == 2 {
+        // Opaque segments keep the joins from brightening as the cover fades.
+        a.g.heart(cx, cy, 42.0 * a.g.unit(), mix(PLATE, SKY, alpha / 255.0))
+    } else if a.sel.logo is .Some(logo) {
+        let lw = w * 0.42
+        let lh = lw * logo.h / logo.w
+        a.g.sprite(logo, logo.whole(), actuon_client.skin.Rect { x: cx - lw / 2.0, y: cy - lh / 2.0, w: lw, h: lh }, actuon_client.skin.Look { color: col })
+    }
+}
+
+fn App.draw_chart_info(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
+    if a.sel.cursor >= a.sel.rows.len() { return }
+    let row = a.sel.rows[a.sel.cursor].clone()
+    let u = a.g.unit()
+    let x = a.g.w * 0.04
+    let w = wheel_x - x * 2.0
+    let extra = a.g.body_inset()
+    let top = 94.0 * u + extra * 0.45
+    let bottom = dock_y - 180.0 * u - extra * 0.6
+    a.draw_cover(row, x, top, w, bottom - top, true)
+    // A click on the cover's heart reloads the rows.
+    let .Some(song) = a.sel.song() else { return }
+    let y = bottom + 60.0 * u + extra * 0.3
+    a.g.metadata(song, x, (bottom + y) / 2.0, w)
+    a.g.rect(x, y, w, 1.0, RULE)
+    let small = a.g.scaled(14.0)
+    let (left, right) = (x + 4.0 * u, x + w - 4.0 * u)
+    let ty = centered_y(y + 25.0 * u, 0.0, small)
+    let label = a.g.tr("Personal best")
+    a.g.text(label, left, ty, small, DIM)
+    let lamp = a.g.lamp_name(song.clear)
+    let lamp_x = right - a.g.measure(lamp, small)
+    let lamp_col = lamp_color(song.clear, DIM)
+    a.g.text_right(lamp, right, ty, small, lamp_col)
+    if song.clear > 1 {
+        let (cx, cy) = (lamp_x - 14.0 * u, y + 25.0 * u)
+        a.g.ring(cx, cy, 7.5 * u, 1.4 * u, 0.0, std.f32.TAU, lamp_col)
+        a.g.stroke(cx - 4.0 * u, cy, cx - u, cy + 3.0 * u, 1.5 * u, lamp_col)
+        a.g.stroke(cx - u, cy + 3.0 * u, cx + 4.0 * u, cy - 3.0 * u, 1.5 * u, lamp_col)
+    }
+    let extra_x = left + a.g.measure(label, small) + 14.0 * u
+    if song.miss >= 0 && song.played > 0 {
+        let bp = "BP ${song.miss}   ×${song.played}"
+        let bp_w = a.g.measure(bp, small)
+        if extra_x + bp_w < lamp_x - 30.0 * u {
+            a.g.text(bp, extra_x, ty, small, DIM)
+            extra_x += bp_w + 14.0 * u
+        }
+    }
+    let place = if a.sel.board is .Some(b) { a.place_text(b) } else if a.sel.board_asked { a.g.tr("IR: loading...") } else { "" }
+    a.g.text_clip(place, extra_x, ty, std.f32.max(0.0, lamp_x - extra_x - 30.0 * u), small, SKY)
+    a.draw_best(song, left, right, x + w * 0.55, y, std.f32.min(56.0 * u, w * 0.13))
+}
+
+fn App.draw_best(mut a: App, song: actuon_client.db.Song, left: f32, right: f32, graph_x: f32, y: f32, rs: f32) needs { Ui } {
+    let u = a.g.unit()
+    let small = a.g.scaled(14.0)
+    let large = a.g.scaled(24.0)
+    let played = song.ex > 0
+    let rank = if played { rank_of(song.ex, song.notes) } else { "—" }
+    let rw = (if played { rank.len() } else { 1u64 }).to_f32() * rs * 0.72
+    a.g.rank(rank, left + rw / 2.0, y + 70.0 * u, rs, ACCENT)
+    let tx = left + rw + 16.0 * u
+    let rate = song.ex.to_f64() * 50.0 / std.num.max(1, song.notes).to_f64()
+    let pct = if played { "${std.text.fmt_f64_fixed(rate, 2)}%" } else { a.g.tr("No record") }
+    a.g.text(pct, tx, centered_y(y + 60.0 * u, 0.0, large), large, WHITE)
+    let ex = "EX ${if played { score_text(song.ex) } else { "—" }} / ${score_text(song.notes.saturating_mul(2))}"
+    a.g.text(ex, tx, centered_y(y + 86.0 * u, 0.0, small), small, DIM)
+    let text_w = std.f32.max(a.g.measure(pct, large), a.g.measure(ex, small))
+    let gx = std.f32.max(tx + text_w + 12.0 * u, graph_x)
+    if gx < right { a.draw_graph(gx, y + 92.0 * u, right - gx) }
+}
+
+fn App.draw_graph(mut a: App, x: f32, bottom: f32, w: f32) {
+    if !a.sel.preview_checked { return }
+    let .Some(p) = a.sel.preview else { return }
+    if p.path != a.sel.graph_of { return }
+    let peak: u32 = 0
+    for n in a.sel.graph { peak = std.num.max(peak, n) }
+    if peak == 0 { return }
+    let u = a.g.unit()
+    let step = w / a.sel.graph.len().to_f32()
+    for i in 0..a.sel.graph.len() {
+        let bh = a.sel.graph[i].to_f32() * 44.0 * u / peak.to_f32()
+        a.g.vgrad(x + step * i.to_f32(), bottom - bh, std.f32.max(0.5, step - u), bh, CYAN, rgb(0x4476eb))
+    }
+}
+
+fn on_off(b: bool) -> str { if b { "ON" } else { "OFF" } }
+
+fn App.selected_replays(mut a: App) -> u8 needs { actuon_client.db.Access, std.Log } { if a.sel.song() is .Some(song) { a.replays_of(song.sha256) } else { 0 } }
+
+fn App.draw_dock(mut a: App, dock_y: f32) needs { Ui } {
+    a.g.rect(0.0, dock_y, a.g.w, a.g.h - dock_y, PLATE)
+    a.g.rect(0.0, dock_y, a.g.w, 1.0, RULE)
+    if a.cfg.beatoraja_select { return a.draw_beatoraja_dock(dock_y) }
+    let u = a.g.unit()
+    let cy = (dock_y + a.g.h) / 2.0
+    let compact = a.g.w < 1150.0 * u
+    let label = if compact { a.g.tr("Options") } else { a.g.tr("Play Options") }
+    let size = a.g.scaled(if compact { 15.0f32 } else { 17.0f32 })
+    let w = a.g.measure(label, size) + 108.0 * u
+    let h = 54.0 * u
+    let x = a.g.w * 0.04
+    let y = cy - h / 2.0
+    a.g.round(x, y, w, h, h / 2.0, if a.g.hit(x, y, w, h) { RULE } else { SLAB })
+    for side in [-1.0f32, 1.0] {
+        let ly = cy + side * 5.0 * u
+        let cx = x + (34.0 + side * 3.0) * u
+        a.g.stroke(x + 25.0 * u, ly, cx - 3.0 * u, ly, 1.5 * u, WHITE)
+        a.g.stroke(cx + 3.0 * u, ly, x + 43.0 * u, ly, 1.5 * u, WHITE)
+        a.g.ring(cx, ly, 3.6 * u, 1.6 * u, 0.0, std.f32.TAU, WHITE)
+    }
+    a.g.text(label, x + 52.0 * u, centered_y(y, h, size), size, WHITE)
+    a.g.key_hint("O", x + w - 46.0 * u, cy, 24.0 * u, DIM)
+    if a.g.click_in(x, y, w, h) { a.click_key = .Some(KEY_O) }
+    let right = a.draw_play_button(cy, size) - 12.0 * u
+    a.draw_dock_hints(mut right, cy)
+    a.draw_dock_values(x + w, right, cy, size)
+}
+
+/// Answers its left edge.
+fn App.draw_play_button(mut a: App, cy: f32, size: u32) -> f32 needs { Ui } {
+    let u = a.g.unit()
+    let has_row = a.sel.cursor < a.sel.rows.len()
+    let label = if a.sel.on_song() && !a.versus.picking { if a.sel.autoplay { a.g.tr("Autoplay") } else { a.g.tr("Play") } } else if has_row && a.sel.rows[a.sel.cursor].kind is .Missing { a.g.tr("download this chart") } else { a.g.tr("open") }
+    let pw = a.g.measure(label, size)
+    let w = std.f32.max(pw + 134.0 * u, 216.0 * u)
+    let x = a.g.w * 0.96 - w
+    let y = cy - 28.0 * u
+    let ink = if has_row { INK } else { DIM }
+    a.g.round(x, y, w, 56.0 * u, 28.0 * u, if !has_row { SLAB } else if a.g.hit(x, y, w, 56.0 * u) { HOVER } else { ACCENT })
+    let px = x + (w - pw - 44.0 * u) / 2.0
+    let s16 = a.g.scaled(16.0)
+    a.g.text("▶", px - 26.0 * u, centered_y(cy, 0.0, s16), s16, ink)
+    a.g.text(label, px, centered_y(cy, 0.0, size), size, ink)
+    a.g.key_hint("Enter", px + pw + 19.0 * u, cy, 49.0 * u, ink)
+    if has_row && a.g.click_in(x, y, w, 56.0 * u) { a.click_key = .Some(KEY_RETURN) }
+    x
+}
+
+fn App.draw_dock_hints(mut a: App, mut right: f32, cy: f32) needs { Ui } {
+    let u = a.g.unit()
+    if !a.sel.on_song() {
+        let quits = a.sel.shelf is .Root && !a.sel.searching && a.sel.search.is_empty() && !a.versus.picking
+        if a.g.shortcut_button(mut right, cy, if quits { a.g.tr("Quit") } else { a.g.tr("Back") }, "Esc", DIM) { a.click_key = .Some(KEY_ESCAPE) }
+        return
+    }
+    if a.g.shortcut_button(mut right, cy, a.g.tr("Actions"), "Tab", DIM) { a.click_key = .Some(KEY_TAB) }
+    let replays = a.selected_replays()
+    if replays == 0 { return }
+    if a.sel.drop.open && a.sel.drop_kind is .Replay { a.sel.drop.anchor(cy - 20.0 * u, 40.0 * u, right) }
+    let label = a.g.fill("Replay: {d}/{d}", ["${replay_slot(a.sel.replay_slot, replays) + 1}", "$replays"])
+    if a.g.shortcut_button(mut right, cy, label, "4", SKY) { a.open_replay_drop(replays) }
+}
+
+fn App.draw_dock_values(mut a: App, left: f32, right: f32, cy: f32, size: u32) needs { Ui } {
+    let u = a.g.unit()
+    let (y, h) = (cy - 27.0 * u, 54.0 * u)
+    let small = a.g.scaled(14.0)
+    // Each with its row in the quick options; autoplay toggles right here.
+    let facts: Vec<(str, str, Option<u64>)> = [
+        (a.g.tr("Gauge"), GAUGE_NAMES[a.cfg.gauge_type.to_u64()].clone(), .Some(1)),
+        (a.g.tr("Random"), RANDOM_NAMES[a.cfg.random.to_u64()].clone(), .Some(0)),
+        (a.g.tr("LN mode"), LN_NAMES[a.cfg.ln_mode.to_u64()].clone(), .Some(4)),
+        (a.g.tr("Green number"), "${a.cfg.green_ms} ms", .Some(5)),
+        (a.g.tr("Autoplay"), on_off(a.sel.autoplay), .None),
+    ]
+    let inset = if right - left < 560.0 * u { 8.0 * u } else { 16.0 * u }
+    let x = left + inset + 4.0 * u
+    for f in facts {
+        let value_w = a.g.measure(f.1, size)
+        let is_auto = f.2.is_none()
+        let w = std.f32.max(a.g.measure(f.0, small), if is_auto { value_w + 38.0 * u } else { value_w }) + 2.0 * inset
+        if x + w > right { return }
+        if a.g.hit(x, y, w, h) { a.g.round(x, y, w, h, 12.0 * u, SLAB) }
+        if a.g.click_in(x, y, w, h) {
+            if f.2 is .Some(row) {
+                a.sel.options_open = true
+                a.sel.options_row = row
+                a.sfx(.OptionOpen)
+            } else {
+                a.sel.autoplay = !a.sel.autoplay
+                a.sfx(.Adjust)
+            }
+        }
+        let lit = is_auto && a.sel.autoplay
+        a.g.text(f.0, x + inset, centered_y(cy - 13.0 * u, 0.0, small), small, if lit { SKY } else { DIM })
+        a.g.text(f.1, x + inset, centered_y(cy + 12.0 * u, 0.0, size), size, if lit { SKY } else { WHITE })
+        if is_auto { a.g.key_hint("F5", x + inset + value_w + 8.0 * u, cy + 12.0 * u, 30.0 * u, if lit { SKY } else { DIM }) }
+        x += w
+    }
+}
+
+fn App.draw_beatoraja_dock(mut a: App, dock_y: f32) needs { Ui } {
+    let u = a.g.unit()
+    let replays = a.selected_replays()
+    let replay = if replays == 0 { a.g.tr("NONE") } else { "${replay_slot(a.sel.replay_slot, replays) + 1} / $replays" }
+    let tabs: Vec<(u32, str, str, str)> = [
+        (KEY_F4, "2", a.g.tr("SORT"), a.g.sort_name(a.sel.sort)),
+        (KEY_1, "1", a.g.tr("KEY MODE"), filter_name(a.sel.mode_filter)),
+        (KEY_3, "3", "LN MODE", LN_NAMES[a.cfg.ln_mode.to_u64()].clone()),
+        (KEY_4, "4", a.g.tr("REPLAY"), replay),
+        (KEY_F5, "F5", a.g.tr("AUTOPLAY"), on_off(a.sel.autoplay)),
+    ]
+    let tw = (a.g.w - 52.0 * u) / 5.0
+    for i in 0..tabs.len() {
+        let t = tabs[i].clone()
+        let x = 14.0 * u + (tw + 6.0 * u) * i.to_f32()
+        if t.0 == KEY_4 && a.sel.drop.open && a.sel.drop_kind is .Replay { a.sel.drop.anchor(dock_y, 48.0 * u, x + tw) }
+        if a.g.click_in(x, dock_y, tw, 48.0 * u) { if t.0 == KEY_4 && replays > 0 { a.open_replay_drop(replays) } else { a.click_key = .Some(t.0) } }
+        if a.g.hit(x, dock_y, tw, 48.0 * u) { a.g.round(x, dock_y + 4.0 * u, tw, 44.0 * u, 12.0 * u, SLAB) }
+        a.g.key_hint(t.1, x + 8.0 * u, dock_y + 27.0 * u, 30.0 * u, SKY)
+        a.g.text_clip(t.2, x + 46.0 * u, dock_y + 9.0 * u, tw - 52.0 * u, a.g.scaled(12.0), DIM)
+        a.g.text_clip(t.3, x + 46.0 * u, dock_y + 24.0 * u, tw - 52.0 * u, a.g.scaled(16.0), WHITE)
+    }
+    let p1: Vec<str> = []
+    for code in a.cfg.p1 { p1.push(key_name(code)) }
+    let start = key_name(a.cfg.start_select[0])
+    a.draw_commands([
+        (KEY_RETURN, a.g.fill("{s} Open", [p1[0].clone()])),
+        (0, a.g.fill("{s} Auto", [p1[4].clone()])),
+        (0, a.g.fill("{s} Replay", [p1[6].clone()])),
+        (KEY_ESCAPE, a.g.fill("{s} Back", [p1[1].clone()])),
+        (0, a.g.fill("{s}, {s} Scroll", [p1[7].clone(), p1[8].clone()])),
+        (0, a.g.fill("Hold {s} Options", [start.clone()])),
+        (0, a.g.fill("Hold {s}+{s} or 5 Detail", [start, key_name(a.cfg.start_select[1])])),
+        (KEY_0, a.g.tr("0 Search")),
+        (KEY_7, a.g.tr("7 IR page")),
+        (KEY_V, a.g.tr("V Versus")),
+        (KEY_8, a.g.tr("8 Folder")),
+        (KEY_9, a.g.tr("9 Target")),
+        (KEY_6, a.g.tr("6 Key config")),
+    ])
+}
+
+/// The key each one presses, 0 for a hint only, and its text.
+fn App.draw_commands(mut a: App, cmds: Vec<(u32, str)>) needs { Ui } {
+    let u = a.g.unit()
+    let size = a.g.scaled(12.0)
+    let labels_w: f32 = 0.0
+    for c in cmds { labels_w += a.g.measure(c.1, size) }
+    let count = cmds.len().to_f32()
+    let gap = std.f32.clamp((a.g.w - labels_w) / std.f32.max(count, 1.0), 8.0 * u, 24.0 * u)
+    let fit = std.f32.clamp((a.g.w - gap * count) / std.f32.max(labels_w, 1.0), 0.0, 1.0)
+    let x = (a.g.w - labels_w * fit - gap * count) / 2.0
+    let y = a.g.h - 28.0 * u
+    for c in cmds {
+        let w = a.g.measure(c.1, size) * fit + gap
+        let hover = a.g.hit(x, y, w, 24.0 * u)
+        if a.g.click_in(x, y, w, 24.0 * u) && c.0 != 0 { a.click_key = .Some(c.0) }
+        if hover { a.g.round(x, y, w, 24.0 * u, 6.0 * u, RULE) }
+        a.g.text_clip(c.1, x + gap / 2.0, y + 4.0 * u, w - gap, size, if hover { WHITE } else { DIM })
+        x += w
+    }
+}
+
+fn SelectState.sheet_open(s: SelectState) -> bool { s.actions_open || s.options_open || s.query.is_some() || s.quit_open }
+
+fn App.block_click_under_overlay(mut a: App) { if a.practice.open || a.sel.sheet_open() { a.g.clicked = false } }
+
+fn App.draw_select(mut a: App) needs { Ui } {
+    let overlay_click = a.g.clicked && a.sel.sheet_open()
+    if !a.sel.sheet_open() { a.sel.sheet_at = Ticks.ms() }
+    a.block_click_under_overlay()
+    let drop_click = a.sel.drop.capture(mut a.g)
+    a.tick_scan()
+    a.sel.status_fade.tick(mut a.sel.status, Ticks.ms())
+    a.tick_download()
+    if a.sel.searching && a.sel.search != a.text {
+        a.sel.search = a.text.clone()
+        a.sel.cursor = 0
+        a.reload()
+    }
+    let skinned = a.select_skin.is_some()
+    let u = a.g.unit()
+    let wheel_x = a.g.w * 0.47
+    let dock_y = a.g.h - 88.0 * u
+    if !skinned {
+        a.draw_header()
+        let age = Ticks.ms() - a.sel.page_at
+        let slide = a.g.slide(a.sel.page_direction * 36.0 * u * (1.0 - space(age)), 0.0)
+        a.draw_wheel(wheel_x, dock_y)
+        a.g.end_slide(slide)
+        let left = if a.sel.rows.is_empty() { 0.0f32 } else { wheel_x - 0.04 * a.g.w }
+        if a.sel.page_direction != 0.0 { a.g.fade_in(left, 73.0 * u, a.g.w - left, dock_y - 73.0 * u, age, 155.0) }
+    }
+    a.tick_board(Ticks.ms())
+    a.update_preview()
+    if skinned { a.draw_skinned_select() } else {
+        a.tick_jacket(if a.sel.cursor < a.sel.rows.len() { a.sel.rows[a.sel.cursor].artwork() } else { .None })
+        a.draw_chart_info(wheel_x, dock_y)
+        a.draw_dock(dock_y)
+        a.draw_status_pill()
+        a.draw_panel()
+    }
+    a.g.hits_blocked = false
+    a.draw_actions(overlay_click)
+    a.draw_quick_options(overlay_click)
+    a.draw_query(overlay_click)
+    if a.sel.quit_open { return a.draw_quit(overlay_click) }
+    if a.sel.drop.draw(mut a.g, mut a.tones, drop_click) is .Some(i) { a.choose_select_drop(i) }
+    if !a.sel.drop.is_shown() { a.sel.drop_kind = .None }
+}
+
+fn bar_of(row: Row) -> actuon_client.skin.Bar {
+    let kind: actuon_client.skin.BarKind = match row.kind {
+        .Song => .Song,
+        .Folder => .Folder,
+        .Table | .Level => .Table,
+        .Course => .Grade,
+        .Missing => .Missing,
+        .Group => .Command,
+    }
+    let b = actuon_client.skin.Bar { label: row.label.clone(), kind }
+    if row.song is .Some(song) {
+        b.level = std.num.parse_i64(song.level) ?? 0
+        b.difficulty = song.difficulty
+        b.clear = song.clear
+        b.has_ln = song.has_ln
+    }
+    b
+}
+
+fn App.shelf_path(a: App) -> str {
+    match a.sel.shelf {
+        .Root => "",
+        .Library => if a.sel.library_root.is_empty() { a.g.tr("LIBRARY") } else { root_name(a.sel.library_root) },
+        .Folder => root_name(a.sel.folder),
+        .Table => a.g.tr("TABLE"),
+        .Level => a.sel.level.clone(),
+        .Courses => a.g.tr("COURSES"),
+        .Favorites => a.g.tr("Favorites"),
+        .All => a.g.tr("All songs"),
+    }
+}
+
+fn App.fill_skin_state(mut a: App) needs { actuon_client.db.Access, std.Log } {
+    let bar = if a.sel.cursor < a.sel.rows.len() { bar_of(a.sel.rows[a.sel.cursor]) } else { actuon_client.skin.Bar { label: "", kind: .Command } }
+    let replays = a.selected_replays()
+    let info = actuon_client.skin.SelectInfo {
+        kind: if a.sel.searching { .Search } else { bar.kind },
+        directory: a.shelf_path(),
+        search: a.text.clone(),
+        clear: bar.clear,
+        has_ln: bar.has_ln,
+        panel: a.sel.panel().to_i32(),
+        cfg: a.cfg.clone(),
+        mode_index: MODE_FILTERS[a.sel.mode_filter.to_u64()].skin_index,
+        sort_index: a.sel.sort.to_i64(),
+        replays: replays.to_i32(),
+        replay_slot: replay_slot(a.sel.replay_slot, replays).to_i32(),
+    }
+    let st = actuon_client.skin.State {
+        timers: a.select_state.timers,
+        title: bar.label.clone(),
+        playlevel: bar.level,
+        difficulty: bar.difficulty,
+        mode: a.select_state.mode,
+        green_ms: a.cfg.green_ms,
+        cover: a.cfg.cover_shown(),
+        lift: a.cfg.lift_shown(),
+        hidden: a.cfg.hidden_shown(),
+        judge_offset_ms: a.cfg.judge_offset_ms,
+        stagefile: if a.sel.jacket is .Some(t) { .Some((t.w, t.h)) } else { .None },
+        board: std.mem.take(mut a.sel.board),
+        board_loading: a.sel.board_asked,
+    }
+    st.board_loading = st.board_loading && st.board.is_none()
+    if a.sel.song() is .Some(song) {
+        st.title = song.title.clone()
+        st.subtitle = song.subtitle.clone()
+        st.artist = song.artist.clone()
+        st.genre = song.genre.clone()
+        st.total_notes = song.notes
+        st.min_bpm = song.min_bpm
+        st.max_bpm = song.max_bpm
+        st.length_us = song.length_ms * 1000
+        st.best_ex = song.ex
+        st.mode = if song.mode.to_u64() < MODES.len() { MODES[song.mode.to_u64()] } else { .Beat7 }
+        info.ex = song.ex
+        info.miss = .Some(song.miss)
+        info.played = song.played
+    }
+    st.select = .Some(info)
+    a.select_state = st
+}
+
+/// Search, status and the IR ranking have no place in a skin, so they are drawn here.
+fn App.draw_skinned_select(mut a: App) needs { Ui } {
+    let stage: Option<Artwork> = if a.sel.song() is .Some(song) && !song.stagefile.is_empty() { Artwork.of(song) } else { .None }
+    a.tick_jacket(stage)
+    a.chart_art = [a.sel.jacket, .None, .None]
+    let now = Ticks.ms()
+    // Back from another screen: the skin's opening runs again.
+    if now - a.select_seen > 500 {
+        a.select_at = now
+        for i in 0..a.select_state.timers.len() { a.select_state.timers[i] = -1 }
+        a.select_state.timers[1] = 0
+        a.select_state.timers[11] = 0
+        a.select_row = a.sel.cursor
+        a.sel.panel_seen = 0
+    }
+    a.select_seen = now
+    let shown = (now - a.select_at).to_i64()
+    if a.sel.cursor != a.select_row {
+        a.select_row = a.sel.cursor
+        a.select_state.timers[11] = shown
+    }
+    a.time_panels(shown)
+    a.sel.ease_scroll()
+    a.fill_skin_state()
+    let .Some(sk) = std.mem.take(mut a.select_skin) else { return }
+    let list = actuon_client.skin.BarList { len: a.sel.rows.len(), scroll: a.sel.scroll, bars: [] }
+    if !a.sel.rows.is_empty() && sk.skin.bar_places() is .Some(places) {
+        for i in 0..places.0 { list.bars.push(bar_of(a.sel.rows[actuon_client.skin.bar_row(a.sel.scroll, i, places.1, list.len)])) }
+    }
+    let drawn = actuon_client.skin.draw_select(sk.skin, mut a.select_state, list, shown, a.g.w, a.g.h, a.g.mouse())
+    a.sel.board = std.mem.take(mut a.select_state.board)
+    a.paint(mut sk, drawn, shown)
+    a.select_skin = .Some(move sk)
+    a.chart_art = [.None, .None, .None]
+    if drawn.clicked is .Some(row) {
+        if row == a.sel.cursor { a.click_key = .Some(KEY_RETURN) } else {
+            a.sel.cursor = row
+            a.sfx(.Move)
+        }
+    }
+    a.draw_over_skin()
+}
+
+/// Runs the option panels' own timers: 21 up while open, 31 up once closed.
+fn App.time_panels(mut a: App, shown: i64) {
+    let panel = a.sel.panel()
+    let was = a.sel.panel_seen
+    if panel == was { return }
+    if was != 0 {
+        a.select_state.timers[20 + was.to_u64()] = -1
+        a.select_state.timers[30 + was.to_u64()] = shown
+    }
+    if panel != 0 {
+        a.select_state.timers[20 + panel.to_u64()] = shown
+        a.select_state.timers[30 + panel.to_u64()] = -1
+    }
+    a.sel.panel_seen = panel
+}
+
+fn App.draw_over_skin(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    if a.sel.searching {
+        a.g.panel(10.0 * u, 8.0 * u, a.g.w - 20.0 * u, 40.0 * u, "")
+        a.g.text(a.g.fill("SEARCH: {s}_", [a.text.clone()]), 26.0 * u, 18.0 * u, a.g.scaled(16.0), CYAN)
+    } else if a.sel.scanning is .Some(n) {
+        a.g.text(a.g.fill("Scanning... {d}", ["$n"]), 26.0 * u, 8.0 * u, a.g.scaled(14.0), DIM)
+    } else if !a.sel.status.is_empty() {
+        a.g.panel(10.0 * u, 8.0 * u, a.g.w - 20.0 * u, 40.0 * u, "")
+        a.g.text_clip(a.sel.status, 26.0 * u, 19.0 * u, a.g.w - 52.0 * u, a.g.scaled(14.0), SKY)
+    }
+    if a.sel.rows.is_empty() { a.g.text_centered(a.empty_text(), a.g.w * 0.72, a.g.h * 0.48, a.g.scaled(16.0), WHITE) }
+}

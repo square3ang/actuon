@@ -1,0 +1,103 @@
+// Score files of other players. They are untrusted: every count is clamped instead of trapping on -1 or overflow.
+namespace actuon_client.db
+
+@derive(Copy, Eq, Show)
+pub struct ImportStats { pub imported: u32 = 0, pub skipped: u32 = 0 }
+
+/// Negative or missing minbp means "no BP recorded", never 0 (which MIN would lock permanently).
+fn clamp_bp(v: Option<i64>) -> u32 {
+    let bp = v ?? return NO_BP
+    if bp < 0 { NO_BP } else { clamp_i64(bp, 0, NO_BP.to_i64()).to_u32() }
+}
+
+fn Stmt.count(st: Stmt, at: i32) -> i64 needs { Sqlite } { to_count(st.int(at)).to_i64() }
+
+fn ex_of(pg: i64, gr: i64) -> u32 { to_count(pg * 2 + gr) }
+
+/// The source is opened read-only.
+pub fn import_beatoraja(db: Db, path: str) -> ImportStats needs { Access } fails { DbError } {
+    let src = Db.open_read_only(path)?
+    defer src.close()
+    let st = src.prepare("SELECT sha256,clear,epg,lpg,egr,lgr,egd,lgd,ebd,lbd,epr,lpr,ems,lms,combo,minbp,playcount,clearcount,date,mode FROM score WHERE mode IN (0,1,2)")?
+    defer st.finalize()
+    let writer = ScoreWriter.open(db)?
+    defer writer.close()
+    let stats = ImportStats {}
+    db.begin()?
+    errdefer db.rollback()
+    while st.next()? {
+        let counts = [0u32; 6]
+        for i in 0..6 {
+            let at = (2 + i * 2).to_i32()
+            counts[i] = to_count(st.count(at) + st.count(at + 1))
+        }
+        writer.write(ScoreIn {
+            sha256: st.text(0),
+            mode: st.int(19).to_u8(),
+            clear: clamp_i64(st.int(1), 0, 10).to_u8(),
+            ex: ex_of(counts[0].to_i64(), counts[1].to_i64()),
+            counts,
+            max_combo: to_count(st.int(14)),
+            miss: clamp_bp(if st.is_null(15) { .None } else { .Some(st.int(15)) }),
+            played: to_count(st.int(16)),
+            cleared: to_count(st.int(17)),
+            date: st.int(18),
+            source: "beatoraja",
+        })?
+        stats.imported += 1
+    }
+    db.commit()?
+    stats
+}
+
+const LR2_CLEARS: [u8; 7] = [0, 1, 4, 5, 6, 8, 9]
+
+/// The named column's value; `.None` when the file has no such column or it is null.
+fn Stmt.named(st: Stmt, name: str) -> Option<i64> needs { Access } {
+    let at = st.column(name)?
+    if st.is_null(at) { .None } else { .Some(st.int(at)) }
+}
+
+fn Stmt.named_count(st: Stmt, name: str) -> u32 needs { Access } { to_count(st.named(name) ?? 0) }
+
+/// LR2 keys scores by MD5, so unscanned charts are skipped, as in ScoreDataImporter.
+pub fn import_lr2(db: Db, path: str) -> ImportStats needs { Access } fails { DbError } {
+    let src = Db.open_read_only(path)?
+    defer src.close()
+    let st = src.prepare("SELECT * FROM score")?
+    defer st.finalize()
+    let look = db.prepare("SELECT sha256 FROM song WHERE md5=?1 LIMIT 1")?
+    defer look.finalize()
+    let writer = ScoreWriter.open(db)?
+    defer writer.close()
+    let hash_at = st.column("hash")
+    let stats = ImportStats {}
+    db.begin()?
+    errdefer db.rollback()
+    while st.next()? {
+        look.bind([.Text(if hash_at is .Some(at) { st.text(at) } else { "" })])?
+        if !look.next()? {
+            stats.skipped += 1
+            continue
+        }
+        let pg = st.named_count("perfect")
+        let gr = st.named_count("great")
+        writer.write(ScoreIn {
+            sha256: look.text(0),
+            clear: LR2_CLEARS[clamp_i64(st.named("clear") ?? 0, 0, 6).to_u64()],
+            ex: ex_of(pg.to_i64(), gr.to_i64()),
+            counts: [pg, gr, st.named_count("good"), st.named_count("bad"), st.named_count("poor"), 0],
+            max_combo: st.named_count("maxcombo"),
+            miss: clamp_bp(st.named("minbp")),
+            played: st.named_count("playcount"),
+            cleared: st.named_count("clearcount"),
+            date: 0,
+            source: "LR2",
+        })?
+        stats.imported += 1
+    }
+    // An open read would keep the transaction from committing cleanly on older SQLite.
+    look.reset()
+    db.commit()?
+    stats
+}

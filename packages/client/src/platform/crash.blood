@@ -1,0 +1,44 @@
+// Nothing leaves the machine: the player attaches crash-last.txt to a bug report by hand.
+namespace actuon_client.crash
+
+shareable extern service Tty {
+    fn open(@ptr path: [u8], flags: i32, mode: i32) -> i32 = "open";
+    fn dup2(from_fd: i32, to_fd: i32) -> i32 = "dup2";
+    fn close(fd: i32) -> i32 = "close";
+    fn isatty(fd: i32) -> i32 = "isatty";
+}
+
+const STDERR: i32 = 2
+
+fn report_path(dir: str) -> str { std.path.join(dir, "crash.txt") }
+
+fn last_path(dir: str) -> str { std.path.join(dir, "crash-last.txt") }
+
+/// The Blood runtime starts both of its crash reports this way. Anything else in the file is the log.
+fn is_crash(text: str) -> bool {
+    text.lines().any({ line => line.starts_with("blood trap:") || line.starts_with("blood crash:") })
+}
+
+/// Call before `install`, which empties the report. True when the last run crashed and its report was kept.
+pub fn take_previous(dir: str) -> bool needs { std.sys.Fs } {
+    let report = report_path(dir)
+    let text = std.text.from_utf8_lossy((try std.sys.Fs.read(report)).ok() ?? return false)
+    if !is_crash(text) { return false }
+    if (try std.sys.Fs.rename(report, last_path(dir))).is_err() { return false }
+    true
+}
+
+/// The runtime writes crash reports to stderr and exits without a hook, so stderr becomes the report file.
+/// A terminal keeps its stderr, since the crash is already in front of whoever ran it.
+pub fn install(dir: str) -> bool needs { Tty } {
+    if Tty.isatty(STDERR) != 0 { return false }
+    redirect(report_path(dir), STDERR)
+}
+
+fn redirect(path: str, target: i32) -> bool needs { Tty } {
+    // shortcut: Linux values of O_WRONLY|O_CREAT|O_TRUNC, take them per OS when macOS or Windows builds.
+    let fd = Tty.open(actuon_client.fs.c_bytes(path), 0x241, 0x1a4)
+    if fd < 0 { return false }
+    defer { let _ = Tty.close(fd) }
+    Tty.dup2(fd, target) >= 0
+}

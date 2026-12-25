@@ -1,0 +1,119 @@
+namespace actuon_core
+
+fn bms(src: str) -> Chart fails { ParseError } { parse_bms(src, false, ParseOptions {})? }
+
+fn replay_error(bytes: [u8]) -> Option<ReplayError> {
+    let r = try decode_replay(bytes)
+    if r is .Err(e) { .Some(e) } else { .None }
+}
+
+fn spliced(head: [u8], tail: [u8]) -> Vec<u8> {
+    let out = head.to_vec()
+    for b in tail { out.push(b) }
+    out
+}
+
+test "a replay survives the round trip and resimulates" {
+    let c = bms("#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n#00111:01010101\n")?
+    let r = Replay { sha256: c.sha256.clone() }
+    for i in 0..c.notes.len() {
+        let t = c.notes[i].time_us + i.to_i64() * 7000
+        r.events.push(Event { time_us: t, lane: c.notes[i].lane, down: true })
+        r.events.push(Event { time_us: t + 50000, lane: c.notes[i].lane, down: false })
+    }
+    let bytes = encode_replay(r)
+    let back = decode_replay(bytes)?
+    assert back.events == r.events && back.gas == .None && back.sha256 == c.sha256
+    // 0, 7 and 14 ms are PG; 21 ms at NORMAL is GR.
+    let res = resimulate(mut c, back)
+    assert res.ok && res.ex_score == 7
+    assert replay_error(bytes[0..bytes.len() - 1]) == .Some(.Truncated)
+}
+
+test "options survive the round trip, version 1 keeps its layout and a high floor is refused" {
+    let bytes = encode_replay(Replay { gauge: .ExHard, gas: .BestClear, gas_floor: .Normal, random2: .Spiral, flip: true, algorithm: .Lowest, seed: std.u64.MAX })
+    let g = decode_replay(bytes)?
+    assert g.gas == .BestClear && g.gas_floor == .Normal && g.random2 == .Spiral && g.flip
+    assert g.algorithm == .Lowest && g.gauge == .ExHard && g.seed == std.u64.MAX
+    let v1 = spliced(bytes[0..71], bytes[74..bytes.len()])
+    v1[4] = 1
+    v1[69] = v1[69] | GAS_BIT
+    let old = decode_replay(v1)?
+    assert old.gas == .SelectToUnder && old.gauge == .ExHard && old.random2 == .Off
+    bytes[71] = 3 | 3 << 4
+    assert replay_error(bytes) == .Some(.BadField)
+}
+
+test "the LN mode survives the round trip and a bad one is rejected" {
+    let bytes = encode_replay(Replay { random: .Mirror, ln_mode: .Hcn })
+    let back = decode_replay(bytes)?
+    assert back.ln_mode == .Hcn && back.random == .Mirror
+    bytes[70] = bytes[70] | 3 << 6
+    assert replay_error(bytes) == .Some(.BadField)
+}
+
+test "the size limits reject a replay" {
+    let good = encode_replay(Replay {})
+    let head = good[0..75]
+    assert replay_error(spliced(head, [0x81, 0x20])) == .Some(.BadField)
+    assert replay_error(spliced(head, [0, 0xFF, 0x7F])) == .Some(.BadField)
+    assert replay_error(spliced(head, [0xFFu8; 12])) == .Some(.BadVarint)
+    // The tenth byte's high bits fall off, as in Zig.
+    assert replay_error(spliced(head, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F])) == .Some(.BadField)
+    assert replay_error(b"nope") == .Some(.BadMagic)
+}
+
+test "a key pressed before the song starts survives, time travel does not" {
+    let c = bms("#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n#00111:01\n")?
+    let r = Replay { events: [
+        Event { time_us: -1500000, lane: 0, down: true },
+        Event { time_us: -1400000, lane: 0, down: false },
+        Event { time_us: c.notes[0].time_us, lane: 0, down: true },
+    ] }
+    let back = decode_replay(encode_replay(r))?
+    assert back.events == r.events
+    assert resimulate(mut c, back).ex_score == 2
+    let bad = Replay { events: [Event { time_us: 5, lane: 0, down: true }, Event { time_us: 4, lane: 0, down: false }] }
+    assert replay_error(encode_replay(bad)) == .Some(.BadField)
+}
+
+test "a failed replay counts the notes it never reached as BP" {
+    let bar = "01".repeat(32)
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00111:${bar}\n#00211:${bar}\n#00311:${bar}\n")?
+    let res = resimulate(mut c, Replay { gauge: .Hard })
+    let judged: u32 = 0
+    for n in res.counts { judged += n }
+    assert judged < c.total_notes && res.miss == c.total_notes
+}
+
+fn verify_as(src: str, format: u8, move r: Replay) -> Verified fails { VerifyError } {
+    r.sha256 = std.enc.hex_str(std.crypto.sha256(src))
+    verify(src, encode_replay(r), format)?
+}
+
+fn verify_error(src: str, format: u8, move r: Replay) -> Option<VerifyError> {
+    let v = try verify_as(src, format, move r)
+    if v is .Err(e) { .Some(e) } else { .None }
+}
+
+test "the server refuses CN, course gauges, overrun, hash mismatch, PMS note drops, and empty charts" {
+    let chart = "#TITLE Long Song\n#ARTIST Composer\n#BPM 120\n#WAV01 a.wav\n#00111:01\n"
+    let v = verify_as(chart, 1, Replay {})?
+    assert v.title == "Long Song" && v.artist == "Composer" && v.result.total_notes == 1
+    assert verify_error(chart, 1, Replay { ln_mode: .Cn }) == .Some(.BadReplay)
+    for g in [GaugeType.Class, GaugeType.ExClass, GaugeType.ExHardClass] {
+        assert verify_error(chart, 1, Replay { gauge: g }) == .Some(.BadReplay)
+    }
+    assert verify_error("#BPM 120\n#WAV01 a.wav\n#00101:01\n", 1, Replay { gauge: .Hard }) == .Some(.BadChart)
+    // Channel 16 is scratch in BMS and dropped by PMS parsing.
+    assert verify_error("#BPM 120\n#WAV01 a.wav\n#00111:01\n#00116:01\n", 2, Replay {}) == .Some(.BadChart)
+    let late = Replay { events: [Event { time_us: 2000000 + MAX_OVERRUN_US + 1, lane: 0, down: true }] }
+    assert verify_error(chart, 1, move late) == .Some(.BadReplay)
+    let other = try verify(chart, encode_replay(Replay {}), 1)
+    assert other is .Err(.HashMismatch)
+}
+
+test "a long title is cut between characters" {
+    assert cut_text("가".repeat(100)).len() == 255
+    assert cut_text("a${"가".repeat(100)}").len() == 253
+}

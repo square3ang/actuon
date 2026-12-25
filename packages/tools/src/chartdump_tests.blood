@@ -1,0 +1,16 @@
+namespace actuon_tools.chartdump
+
+test "each golden chart prints its golden line" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("tests/charts/golden.tsv")?.trim().split("\n")
+        assert lines.len() > 0
+        for line in lines {
+            let name = line.split("\t")[0].clone()
+            assert dump(name, std.sys.Fs.read("tests/charts/$name")?, false) == "$line\n"
+        }
+    }
+}
+
+test "a chart that does not parse prints why" {
+    assert dump("x.bmson", b"{", false) == "x.bmson\tFAILED BadJson\n"
+}

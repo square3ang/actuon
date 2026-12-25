@@ -1,0 +1,234 @@
+namespace actuon_client.db
+
+bundle TestHost = { std.sys.Host, Sqlite, actuon_client.fs.Libc }
+
+fn memory() -> Db needs { Access, std.sys.Stdio } fails { DbError } {
+    let db = Db.open(":memory:")?
+    initialize(db)?
+    db
+}
+
+fn folded(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let _ = fold_case(mut bytes)
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "fold lowers Latin, Greek, Cyrillic and full-width Latin, and leaves the rest" {
+    assert folded("ABC xyz") == "abc xyz"
+    assert folded("ÀÞĀĹŹΑΣςЀЯＡẠŸ") == "àþāĺźασσѐяａạÿ"
+    assert folded("差分★한글😀×") == "差分★한글😀×"
+    let bad: Vec<u8> = [0xc3, 0x80, 0x80, 0xde, 0xff, 0x41]
+    assert fold_case(mut bad)
+    assert bad == [0xc3, 0xa0, 0x80, 0xde, 0xff, 0x61]
+    let cuts: Vec<Vec<u8>> = [[0xe3, 0x81], [0xc0, 0xaf], [0xf0, 0x9f]]
+    for cut in mut cuts { assert !fold_case(mut cut) }
+}
+
+test "search folds case inside SQLite" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        assert db.find_text("SELECT fold('ÀB')")? == .Some("àb")
+        assert db.find_int("SELECT fold('ＡÉ x') LIKE fold('ａé%')")? == .Some(1)
+        assert db.find_int("SELECT fold(NULL) IS NULL")? == .Some(1)
+    }
+}
+
+test "a failed statement says why" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        assert (try db.run("SELECT nothing")) is .Err(DbError { why, .. }) && why.contains("nothing")
+    }
+}
+
+test "an old database drops the columns nothing reads and keeps its rows" {
+    provide { TestHost } {
+        let db = Db.open(":memory:")?
+        defer db.close()
+        db.exec(r#"
+CREATE TABLE song(path TEXT PRIMARY KEY, folder TEXT NOT NULL, sha256 TEXT NOT NULL, md5 TEXT NOT NULL, title TEXT, total REAL, judgerank INTEGER, has_mine INTEGER, has_random INTEGER);
+CREATE TABLE table_song(url TEXT, level TEXT, ord INTEGER, md5 TEXT, sha256 TEXT, title TEXT, artist TEXT, zip_url TEXT, name_diff TEXT);
+INSERT INTO song(path,folder,sha256,md5,title,total) VALUES('p','f','s','m','kept',300);
+INSERT INTO table_song(url,title,name_diff) VALUES('u','kept','x');
+CREATE TABLE favorite(sha256 TEXT PRIMARY KEY, date INTEGER);
+INSERT INTO favorite VALUES('s', 5);
+CREATE TABLE dir(path TEXT PRIMARY KEY, mtime INTEGER);
+"#)?
+        initialize(db)?
+        assert db.find_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='dir'")? == .Some(0)
+        for (table, column) in [("song", "total"), ("song", "has_random"), ("table_song", "name_diff"), ("favorite", "date")] {
+            assert !db.has_column(table, column)?
+        }
+        assert db.has_column("song", "title")?
+        assert db.has_column("score", "clearcount")?
+        // Still a favorite, so this takes it off.
+        assert !toggle_favorite(db, "s")?
+        assert db.find_text("SELECT (SELECT title FROM song) || (SELECT title FROM table_song)")? == .Some("keptkept")
+    }
+}
+
+const OLD_SCORE: str = "clear INTEGER DEFAULT 0, ex INTEGER DEFAULT 0, pg INTEGER DEFAULT 0, gr INTEGER DEFAULT 0, gd INTEGER DEFAULT 0, bd INTEGER DEFAULT 0, pr INTEGER DEFAULT 0, ms INTEGER DEFAULT 0, max_combo INTEGER DEFAULT 0, min_bp INTEGER DEFAULT 2147483647, playcount INTEGER DEFAULT 0, clearcount INTEGER DEFAULT 0, date INTEGER DEFAULT 0, source TEXT DEFAULT ''"
+
+test "an old database keeps its scores as LN plays, and each LN mode has its own best" {
+    provide { TestHost } {
+        let db = Db.open(":memory:")?
+        defer db.close()
+        db.exec("CREATE TABLE score(sha256 TEXT PRIMARY KEY, $OLD_SCORE)")?
+        db.exec(r#"
+CREATE TABLE replay(id INTEGER PRIMARY KEY, sha256 TEXT, date INTEGER, ex INTEGER, clear INTEGER, data BLOB);
+CREATE TABLE song(path TEXT PRIMARY KEY, folder TEXT NOT NULL, sha256 TEXT NOT NULL, md5 TEXT NOT NULL, has_ln INTEGER, mtime INTEGER, title TEXT, subtitle TEXT, artist TEXT, subartist TEXT, genre TEXT, level TEXT, difficulty INTEGER, mode INTEGER, notes INTEGER, min_bpm REAL, max_bpm REAL, length_ms INTEGER, stagefile TEXT, banner TEXT, preview TEXT);
+INSERT INTO score(sha256,ex) VALUES('a',50);
+INSERT INTO song(path,folder,sha256,md5,has_ln,mtime) VALUES('p','f','a','m',1,9);
+"#)?
+        initialize(db)?
+        initialize(db)?
+        record_score(db, ScoreIn { sha256: "a", mode: 2, clear: 1, ex: 7, max_combo: 0, miss: 0, date: 1 })?
+        assert db.find_text("SELECT group_concat(mode||':'||ex) FROM (SELECT mode,ex FROM score ORDER BY mode)")? == .Some("0:50,2:7")
+        assert db.find_int("SELECT mtime FROM song")? == .Some(0)
+        assert db.has_column("replay", "miss")?
+    }
+}
+
+/// A replay whose 71st byte, right after the gauge, is `flags`.
+fn replay_bytes(flags: u8) -> Vec<u8> {
+    let out = Vec.zeroed_u8(80)
+    out[70] = flags
+    out
+}
+
+test "replays are labelled from the LN mode inside them, once" {
+    provide { TestHost } {
+        let db = Db.open(":memory:")?
+        defer db.close()
+        db.exec("CREATE TABLE replay(id INTEGER PRIMARY KEY, sha256 TEXT, date INTEGER, ex INTEGER, clear INTEGER, data BLOB, ln_mode INTEGER NOT NULL DEFAULT 0)")?
+        for flags in [0x01u8, 0x41, 0x81] { db.run("INSERT INTO replay(data) VALUES(?1)", [.Blob(replay_bytes(flags))])? }
+        db.exec("INSERT INTO replay(id) VALUES(4)")?
+        initialize(db)?
+        assert db.find_text("SELECT group_concat(ln_mode||':'||max_combo||':'||miss) FROM (SELECT * FROM replay ORDER BY id)")? == .Some("0:0:2147483647,1:0:2147483647,2:0:2147483647,0:0:2147483647")
+        db.exec("UPDATE replay SET ln_mode=1")?
+        initialize(db)?
+        assert db.find_int("SELECT SUM(ln_mode) FROM replay")? == .Some(4)
+    }
+}
+
+test "score bests are per field" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        record_score(db, ScoreIn { sha256: "a", clear: 5, ex: 100, counts: [1u32; 6], max_combo: 10, miss: 5, date: 1 })?
+        record_score(db, ScoreIn { sha256: "a", clear: 1, ex: 90, counts: [2u32; 6], max_combo: 20, miss: 9, date: 2 })?
+        assert db.find_text("SELECT clear||','||ex||','||pg||','||max_combo||','||min_bp||','||playcount FROM score")? == .Some("5,100,1,20,5,2")
+    }
+}
+
+test "alternating two imports adds each source's counts once, and only what it gained since" {
+    provide { TestHost } {
+        let db = Db.open(":memory:")?
+        defer db.close()
+        // A database from before score_import, whose row last took 5 plays from LR2.
+        db.exec("CREATE TABLE score(sha256 TEXT NOT NULL, mode INTEGER NOT NULL DEFAULT 0, $OLD_SCORE, PRIMARY KEY(sha256, mode)); INSERT INTO score(sha256,playcount,clearcount,source) VALUES('a',5,2,'LR2')")?
+        initialize(db)?
+        assert !db.has_column("score", "source")?
+        for (source, played, cleared) in [("LR2", 5u32, 2u32), ("beatoraja", 3, 1), ("LR2", 5, 2), ("beatoraja", 3, 1), ("LR2", 7, 2), ("", 1, 1)] {
+            record_score(db, ScoreIn { sha256: "a", clear: 1, ex: 1, max_combo: 0, miss: 0, played, cleared, date: 1, source: source.clone() })?
+        }
+        assert db.find_text("SELECT playcount||','||clearcount FROM score")? == .Some("11,4")
+    }
+}
+
+fn write_db(path: str, sql: str) needs { Access } fails { DbError } {
+    let db = Db.open(path)?
+    defer db.close()
+    db.exec(sql)?
+}
+
+test "imports map clears, skip unknown charts, and clamp negative and huge counts" {
+    provide { TestHost } {
+        let tmp = std.test.TempDir.with_prefix("import")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO song(path,folder,sha256,md5) VALUES('p','f','shaA','md5A'),('q','f','shaL','md5L')")?
+        let lr2 = tmp.join("lr2.db")?
+        write_db(lr2, "CREATE TABLE score(hash TEXT, clear INT, perfect INT, great INT, good INT, bad INT, poor INT, minbp INT, playcount INT, clearcount INT); INSERT INTO score VALUES('md5A',4,10,5,1,1,1,3,7,2),('nope',1,1,1,1,1,1,1,1,1),('md5L',4,-1,9999999999,0,0,0,-1,-1,-1)")?
+        let bo = tmp.join("bo.db")?
+        write_db(bo, "CREATE TABLE score(sha256 TEXT,clear INT,epg INT,lpg INT,egr INT,lgr INT,egd INT,lgd INT,ebd INT,lbd INT,epr INT,lpr INT,ems INT,lms INT,combo INT,minbp INT,playcount INT,clearcount INT,date INT,mode INT); INSERT INTO score VALUES('shaB',5,9223372036854775807,1,-5,0,0,0,0,0,0,0,0,0,-1,-1,-1,-1,0,0)")?
+        assert import_lr2(db, lr2)? == ImportStats { imported: 2, skipped: 1 }
+        assert import_beatoraja(db, bo)? == ImportStats { imported: 1 }
+        let row = "SELECT clear||','||pg||','||gr||','||ex||','||playcount||','||min_bp FROM score WHERE sha256=?1"
+        assert db.find_text(row, [.Text("shaA")])? == .Some("6,10,5,25,7,3")
+        assert db.find_text(row, [.Text("shaL")])? == .Some("6,0,4294967295,4294967295,0,2147483647")
+        assert db.find_text(row, [.Text("shaB")])? == .Some("5,4294967295,0,4294967295,0,2147483647")
+        // Read-only, so a wrong path is an error and no new file.
+        assert (try import_lr2(db, tmp.join("none.db")?)).is_err()
+        assert !actuon_client.fs.exists(tmp.join("none.db")?)
+    }
+}
+
+fn first_song(db: Db, tail: str = "") -> Song needs { Access } fails { DbError, NotFound } {
+    let st = db.prepare("$SONG_SELECT $tail")?
+    defer st.finalize()
+    if !st.next()? { fail NotFound {} }
+    read_song(st)
+}
+
+test "song select shows the score of its LN mode only on charts that leave it open" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO song(path,folder,sha256,md5,has_open_ln,title) VALUES('open','f','o','',1,'a'),('set','f','s','',0,'b'); INSERT INTO score(sha256,mode,ex,playcount) VALUES('o',0,10,0),('o',1,20,0),('s',0,30,8589934590)")?
+        set_ln_mode(db, 1)?
+        assert first_song(db, "ORDER BY s.title")?.ex == 20
+        let set = first_song(db, "ORDER BY s.title DESC")?
+        assert set.ex == 30
+        assert set.played == std.u32.MAX
+        assert score_mode(db, "o", 1, 0)? == 1
+        assert score_mode(db, "s", 1, 0)? == 0
+        assert score_mode(db, "unscanned", 0, 2)? == 2
+    }
+}
+
+test "a favorite toggles, and a table's level matches by the hash it has" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO bms_table(url,name,symbol) VALUES('u1','A','★'),('u2','B','☆'); INSERT INTO song(path,folder,sha256,md5,level) VALUES('p1','f','hit','','3'),('p2','f','miss','','4'); INSERT INTO table_song(url,level,ord,md5,sha256) VALUES('u1','10',0,'','other'),('u2','12',1,'','hit')")?
+        assert toggle_favorite(db, "hit")?
+        let hit = first_song(db, "WHERE s.path='p1'")?
+        assert hit.favorite
+        assert hit.shown_level() == "☆12"
+        assert first_song(db, "WHERE s.path='p2'")?.shown_level() == "4"
+        assert !toggle_favorite(db, "hit")?
+        assert !first_song(db, "WHERE s.path='p1'")?.favorite
+    }
+}
+
+test "an assist lamp shows in the list, apart from the lamp IR sync claims" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO song(path,folder,sha256,md5) VALUES('p','f','a','')")?
+        record_score(db, ScoreIn { sha256: "a", clear: 0, assist: 3, ex: 0, max_combo: 0, miss: NO_BP, date: 1 })?
+        let lamp_only = first_song(db)?
+        assert lamp_only.clear == 3
+        assert lamp_only.miss == -1
+        record_score(db, ScoreIn { sha256: "a", clear: 1, ex: 5, max_combo: 0, miss: 9, date: 2 })?
+        let played = first_song(db)?
+        assert played.clear == 3
+        assert played.miss == 9
+        assert db.find_int("SELECT clear FROM score")? == .Some(1)
+    }
+}
+
+test "pruning keeps the newest replays and the best ones" {
+    provide { TestHost } {
+        let db = memory()?
+        defer db.close()
+        // 1 holds the best lamp, 2 the best EX, 3 the best combo, 4 the fewest BP: IR sync wants each.
+        db.exec("INSERT INTO replay(id,sha256,date,ex,clear,max_combo,miss) VALUES(1,'a',1,1,6,1,9),(2,'a',2,99,1,1,9),(3,'a',3,1,1,50,9),(4,'a',4,1,1,1,0),(5,'a',5,1,1,1,9),(6,'a',6,1,1,1,9),(7,'a',7,1,1,1,9),(8,'a',8,1,1,1,9),(9,'a',9,1,1,1,9),(10,'b',1,1,1,1,9)")?
+        prune_replays(db, "a", 0)?
+        assert db.find_text("SELECT group_concat(id) FROM (SELECT id FROM replay ORDER BY id)")? == .Some("1,2,3,4,6,7,8,9,10")
+    }
+}

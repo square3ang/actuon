@@ -1,0 +1,293 @@
+namespace actuon_client.lua
+
+/// Runs a script under a load's budget.
+fn runs(h: u64, text: str) -> bool needs { Access, std.sys.Stdio } {
+    let got = Lua.text(h, actuon_client.fs.c_bytes(text), 0, 0)
+    if got == 1 { std.sys.Stdio.eprintln(output(h)) }
+    got == 0
+}
+
+/// Runs a script under one draw callback's budget.
+fn runs_short(h: u64, text: str) -> bool needs { Access } { Lua.text(h, actuon_client.fs.c_bytes(text), 0, 1) == 0 }
+
+fn ref_of(h: u64, text: str) -> i32 needs { Access } { Lua.ref(h, actuon_client.fs.c_bytes(text)) }
+
+test "skins cannot reach native code or bytecode" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert runs(h, r#"
+            assert(package.loadlib == nil and string.dump == nil and debug == nil and io.popen == nil and io.lines == nil and not io.open("/etc/hostname"))
+            assert(os.execute == nil and os.remove == nil and os.getenv == nil)
+            assert(package.searchers[3] == nil and package.searchers[4] == nil)
+            assert(load("\27Lua") == nil)
+            assert(load("return 7")() == 7)
+            assert(load("return x", "c", "t", { x = 8 })() == 8)
+            package.cpath = "./?.so"
+            assert(not pcall(require, "no_such_module"))
+        "#)
+    }
+}
+
+test "file access stops at the skin folder, links included" {
+    provide { std.sys.Host, Access, actuon_client.skin_files.Links } {
+        let tmp = std.test.TempDir.with_prefix("skinlua")?
+        defer tmp.close()?
+        let root = tmp.path().clone()
+        actuon_client.skin_files.put(root, "s/inside.lua", b"return 7")?
+        actuon_client.skin_files.put(root, "s/sub/inside.lua", b"return 7")?
+        actuon_client.skin_files.put(root, "outside.lua", b"return 8")?
+        actuon_client.skin_files.put(root, "secret/key.lua", b"return 9")?
+        let dir = std.path.join(root, "s")
+        assert actuon_client.skin_files.Links.symlink(b"../secret/key.lua\x00", actuon_client.fs.c_bytes(std.path.join(dir, "file.lua"))) == 0
+        assert actuon_client.skin_files.Links.symlink(b"../secret\x00", actuon_client.fs.c_bytes(std.path.join(dir, "away"))) == 0
+        assert actuon_client.skin_files.Links.symlink(b"sub/inside.lua\x00", actuon_client.fs.c_bytes(std.path.join(dir, "near.lua"))) == 0
+        let h = new_state(std.path.join(dir, "s.luaskin"))?
+        defer Lua.close(h)
+        assert runs(h, "SKIN = ${quoted(dir)}")
+        assert runs(h, r#"
+            assert(package.searchpath == nil)
+            assert(dofile("inside.lua") == 7)
+            assert(dofile(SKIN .. "/inside.lua") == 7)
+            assert(loadfile("inside.lua")() == 7)
+            assert(require("inside") == 7)
+            assert(loadfile("../outside.lua") == nil)
+            assert(loadfile(SKIN .. "/../outside.lua") == nil)
+            assert(loadfile("..\\outside.lua") == nil)
+            assert(loadfile("/etc/hostname") == nil)
+            assert(loadfile("C:/Windows/win.ini") == nil)
+            assert(not pcall(dofile, "../outside.lua"))
+            assert(loadfile("near.lua")() == 7)
+            local f, e = loadfile("file.lua")
+            assert(f == nil and e == "skins read only their own folder")
+            assert(loadfile("away/key.lua") == nil)
+            assert(not pcall(dofile, "file.lua"))
+            assert(not pcall(require, "file"))
+            assert(not pcall(require, "away.key"))
+            package.path = "../?.lua;" .. SKIN .. "/../?.lua"
+            assert(not pcall(require, "outside"))
+            string.sub = function() return SKIN .. "/" end
+            string.find = function() return nil end
+            assert(loadfile("../outside.lua") == nil)
+        "#)
+    }
+}
+
+test "a script that never ends is stopped, and stays stopped" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert runs(h, "assert(not pcall(setmetatable, {}, { __gc = function() while true do end end }))")
+        let fine = ref_of(h, "return 12.5")
+        let spin = ref_of(h, "while true do pcall(function() while true do end end) end")
+        assert Lua.number(h, fine) == 12.5
+        assert Lua.truth(h, spin) == 0
+        assert Lua.number(h, fine) == 0.0
+    }
+}
+
+test "a script cannot allocate past the cap" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert runs_short(h, r#"
+            assert(not pcall(string.rep, "x", 1 << 34))
+            assert(#string.rep("x", 1 << 20) == 1 << 20)
+            assert(not pcall(string.rep, "", 1e15))
+            assert(not pcall(table.move, {}, 1, 1e15, 1))
+            assert(table.move({ 1, 2 }, 1, 2, 2)[3] == 2)
+        "#)
+    }
+}
+
+test "deep and self-repeating tables convert without a crash" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        let deep = "local t = {} for i = 1, 500 do t = i % 2 == 0 and { t } or { k = t } end return t"
+        assert Lua.text(h, actuon_client.fs.c_bytes(deep), 1, 0) == 0
+        let _ = actuon_client.skin_json.parse(output(h))?
+        for big in [
+            "local t = { 1 } for i = 1, 60 do t = { t, t } end return t",
+            "local s = string.rep('x', 1 << 22) local t = {} for i = 1, 100 do t[i] = s end return t",
+            "local s = string.rep('k', 1 << 20) local t = {} for i = 1, 200 do t[i] = { [s] = 1 } end return t",
+            "local big = {} for i = 2, 5000 do big[i] = 1 end local t = {} for i = 1, 1000 do t[i] = big end return t",
+        ] { assert Lua.text(h, actuon_client.fs.c_bytes(big), 1, 0) == 2 }
+    }
+}
+
+test "a table's text and numbers survive the way out" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert Lua.text(h, actuon_client.fs.c_bytes("return { t = '\"\\\\\\n한', i = -3, f = 2.75, n = 0/0, big = 1e300, on = true, fn = function() end }"), 1, 0) == 0
+        let v = actuon_client.skin_json.parse(output(h))?
+        assert actuon_client.skin_json.text(v, "t") == "\"\\\n한"
+        assert actuon_client.skin_json.int(v, "i") == -3
+        assert actuon_client.skin_json.int(v, "f") == 2
+        assert actuon_client.skin_json.int(v, "n", 7) == 7
+        assert actuon_client.skin_json.int(v, "big") == 10_000_000
+        assert actuon_client.skin_json.truth(v, "on")
+        assert actuon_client.skin_json.callback(v, "fn") > 0
+    }
+}
+
+test "a backtracking pattern on a long string is refused, not run" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert runs(h, r#"
+            local long, slow = string.rep("a", 1e5), string.rep("a-", 12) .. "b"
+            assert(not pcall(string.find, long, slow))
+            assert(not pcall(function() return long:find(slow) end))
+            assert(not pcall(string.gsub, long, slow, ""))
+            assert(not pcall(string.match, long, slow))
+            assert(not pcall(string.gmatch, long, slow))
+            assert(long:find("b", 1, true) == nil)
+            assert(long:find("aab") == nil)
+            local needle = string.rep("a", 5e4) .. "b"
+            assert(not pcall(string.find, long, needle))
+            assert(not pcall(string.find, long, needle, 1, true))
+            assert(not pcall(string.find, long, "^[" .. string.rep("b", 1e5) .. "a]*x"))
+            assert(not pcall(string.gsub, string.rep("a ", 5e3), string.rep("%f[%a]", 2e5) .. "x", ""))
+            assert(("bg_01.png"):match("^(.-)%.(%a+)$") == "bg_01")
+            assert(select(2, ("a,b,c"):gsub(",", ";")) == 2)
+            -- Fast on a long string though a worst-case bound on their quantifiers would refuse them.
+            assert((long .. ".png"):match("^(.-)%.(%a+)$") == long)
+            assert(long:find("^a*b?c?d?$") == 1)
+            assert(select(2, long:gsub("(a)(a?)", "%2")) == 5e4)
+            local n = 0 for w in (long .. " x"):gmatch("%S+") do n = n + 1 end assert(n == 2)
+            assert(not pcall(string.gsub, ("("):rep(1e5), "%b()", ""))
+        "#)
+    }
+}
+
+test "slow matches and long C calls run out of a callback's budget" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert runs(h, "s = string.rep('a', 15e5) function f(n) for i = 1, n do s:find('%d') end end")
+        assert runs_short(h, "f(1)")
+        assert !runs_short(h, "f(10)")
+        let other = new_state("./s.luaskin")?
+        defer Lua.close(other)
+        let start = std.sys.Clock.now()
+        assert !runs_short(other, "for i = 1, 1e9 do local s = string.rep('x', 1e6) end")
+        assert std.sys.Clock.now() - start < 2_000_000_000
+    }
+}
+
+test "get_path picks a wildcard file after the load too" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.test.TempDir.with_prefix("skinpick")?
+        defer tmp.close()?
+        let dir = tmp.path().clone()
+        for f in ["f/a.ttf", "f/b.ttf", "g/z.png", "g/A.png"] { actuon_client.skin_files.put(dir, f, b"")? }
+        let head = actuon_client.skin_json.parse("{\"filepath\":[{\"name\":\"Font\",\"path\":\"f/*.ttf\",\"def\":\"b.ttf\"}]}")?
+        let h = new_state(std.path.join(dir, "s.luaskin"))?
+        defer Lua.close(h)
+        set_config(h, dir, head, actuon_client.skin_files.Conf {})?
+        assert call_text(h, ref_of(h, "return skin_config.get_path('f/*.ttf')")) == "$dir/f/b.ttf"
+        assert call_text(h, ref_of(h, "return skin_config.get_path('g/*.png')")) == "$dir/g/A.png"
+        assert call_text(h, ref_of(h, "return skin_config.get_path('../*.png')")) == "$dir/../*.png"
+        assert call_text(h, ref_of(h, "return skin_config.get_path('plain.png')")) == "$dir/plain.png"
+    }
+}
+
+test "a name in the header cannot run as code, and picks reach skin_config" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        let head = actuon_client.skin_json.parse("{\"property\":[{\"name\":\"a\\\"]=1} os=nil --\\\\\",\"item\":[{\"name\":\"on\",\"op\":901}]}]}")?
+        let conf = actuon_client.skin_files.Conf {}
+        conf.offset.insert("O", actuon_client.skin_files.Offset { x: -4, a: 7 })
+        set_config(h, ".", head, conf)?
+        assert runs(h, "assert(os and skin_config.option['a\"]=1} os=nil --\\\\'] == 901 and skin_config.enabled_options[1] == 901)")
+        assert runs(h, "assert(skin_config.offset.O.x == -4 and skin_config.offset.O.a == 7 and skin_config.offset.other.x == 0)")
+    }
+}
+
+test "scripts read the frame's facts, and only while they run" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        let st = actuon_client.skin.State { title: "곡", autoplay: true, total_notes: 100 }
+        st.timers[5] = 2
+        st.snap.score.counts[0] = [30, 10]
+        set_facts(h, st.facts(), st.timers, 9)
+        assert runs(h, "assert(main_state.judge(1 << 40) == 0 and main_state.judge(-(1 << 40)) == 0 and main_state.timer(5) == main_state.TIMER_OFF and main_state.number(74) == 0)")
+        assert Lua.number(h, ref_of(h, "return main_state.timer(5)")) == 2000.0
+        assert Lua.number(h, ref_of(h, "return main_state.time()")) == 9000.0
+        assert Lua.number(h, ref_of(h, "return main_state.number(74)")) == 100.0
+        assert Lua.number(h, ref_of(h, "return main_state.judge(0)")) == 40.0
+        assert Lua.number(h, ref_of(h, "return main_state.exscore()")) == 80.0
+        assert Lua.truth(h, ref_of(h, "return main_state.option(33) and not main_state.option(32)")) == 1
+        assert call_text(h, ref_of(h, "return main_state.text(10)")) == "곡"
+    }
+}
+
+test "numbers from Lua do not trap" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert Lua.number(h, ref_of(h, "return 0/0")) == 0.0
+        assert Lua.number(h, ref_of(h, "return 1e300")) == 9e15
+        assert Lua.number(h, ref_of(h, "return -1/0")) == -9e15
+        // An off timer stays off, or a skin's closed panel would show for good.
+        assert Lua.number(h, ref_of(h, "return require('timer_util').timer_observe_boolean(function() return false end)()")) == -9e15
+    }
+}
+
+test "replacing globals cannot bypass the guards, and huge table shifts are refused" {
+    provide { std.sys.Host, Access } {
+        let h = new_state("./s.luaskin")?
+        defer Lua.close(h)
+        assert runs(h, r#"
+            local m = setmetatable({}, { __len = function() return 1 << 40 end })
+            assert(not pcall(table.remove, m, 1))
+            assert(not pcall(table.insert, m, 1, 1))
+            local a = { 1, 2, 3 }
+            table.insert(a, 2, 9)
+            assert(a[2] == 9 and #a == 4)
+            assert(table.remove(a, 2) == 9 and #a == 3)
+            table.insert(a, 4)
+            assert(a[4] == 4)
+            assert(table.remove(a) == 4 and #a == 3)
+            error = function() end
+            assert(not pcall(setmetatable, {}, { __gc = function() end }))
+            assert(not pcall(string.rep, "", 1e15))
+            local long, slow = string.rep("a", 1e5), string.rep("a-", 12) .. "b"
+            assert(not pcall(string.find, long, slow))
+        "#)
+    }
+}
+
+test "a Lua skin loads with its callbacks, options and sounds" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.test.TempDir.with_prefix("skinfull")?
+        defer tmp.close()?
+        actuon_client.skin_files.put_text(tmp.path(), "s.luaskin", r#"
+            local head = { type = 0, w = 800, h = 600, property = { { name = "P", item = { { name = "a", op = 901 }, { name = "b", op = 902 } } } } }
+            if not skin_config then return head end
+            head.text = { { id = "t", value = function() return "ex " .. main_state.exscore() end } }
+            head.image = { { id = "i" } }
+            head.destination = {
+                { id = "t", dst = { { x = 1, y = 2, w = 3, h = 4 } } },
+                { id = "i", op = { skin_config.option.P }, draw = function() return main_state.option(33) end, dst = { { w = 1, h = 1 } } },
+            }
+            main_state.audio_play(skin_config.get_path("a.wav"), 0.5)
+            return head
+        "#)?
+        let conf = actuon_client.skin_files.Conf {}
+        conf.property.insert("P", "b")
+        let skin = load(actuon_client.skin.Load { path: std.path.join(tmp.path(), "s.luaskin"), conf, cache: "" }, Song { quiet: true })?
+        defer Lua.close(skin.lua)
+        assert skin.w == 800.0 && skin.objects.len() == 2
+        assert skin.enabled.contains(902) && skin.objects[1].ops == [902]
+        assert call_text(skin.lua, skin.objects[0].lua_value) == "ex 0"
+        assert Lua.truth(skin.lua, skin.objects[1].lua_draw) == 0
+        let asked = sounds(skin.lua)
+        assert asked.len() == 1 && asked[0].op is .Cache && asked[0].gain == 0.5 && asked[0].path.ends_with("/a.wav")
+        assert sounds(skin.lua).is_empty()
+    }
+}

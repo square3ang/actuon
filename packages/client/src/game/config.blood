@@ -1,0 +1,376 @@
+namespace actuon_client.config
+
+const DEFAULT_DOWNLOAD_URL: str = "https://gingerrush.com/download/package/{md5}"
+const DEFAULT_IR_URL: str = "https://ir.actuon.app"
+const MAX_COVERED: f32 = 0.9
+/// Every keyboard scancode and joystick code the input side reports: `code_count` in input.zig.
+pub const CODE_COUNT: u64 = 672
+
+/// Field names and values are the saved config.json, shared with older versions.
+@derive(Eq, std.Json)
+pub struct Config {
+    pub roots: Vec<str> = []
+    pub tables: Vec<str> = ["https://stellabms.xyz/st/table.html"]
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    pub fullscreen: bool = false
+    pub vsync: i32 = 1
+    /// 0 leaves it to VSync.
+    pub fps_limit: u32 = 0
+    /// 0 off, 1 on, 2 on with Boost.
+    pub reflex: i32 = 0
+    pub bga_upscale: bool = true
+    pub bga: bool = true
+    pub bga_auto: bool = false
+    pub audio_rate: u32 = 48000
+    pub audio_frames: u32 = 128
+    /// Empty picks the output automatically.
+    pub audio_device: str = ""
+    /// Hz. 0 uses OS key events instead, which on Linux carry evdev's kernel timestamps.
+    pub input_poll_hz: u32 = default_poll_hz()
+    pub volume: f32 = 0.8
+    pub key_volume: f32 = 1.0
+    pub bg_volume: f32 = 1.0
+    pub bgm_volume: f32 = 1.0
+    pub bgm_volume_migrated: bool = false
+    pub sfx_volume: f32 = 1.0
+    pub sfx_volume_migrated: bool = false
+    /// Added to input timestamps: positive means "the player hits late, forgive it".
+    pub judge_offset_ms: i32 = 0
+    pub visual_offset_ms: i32 = 0
+    /// Index into the gauge types up to hazard.
+    pub gauge_type: u8 = 4
+    /// An `actuon_core.Gas`: beatoraja's gauge auto shift.
+    pub gauge_auto_shift: u8 = 4
+    /// The lowest gauge a shift may fall to: A-EASY, EASY or NORMAL.
+    pub gas_floor: u8 = 0
+    /// An older save's gauge, where 6 meant auto shift from EX HARD. Moved to the fields above on load.
+    pub gauge: Option<u8> = .None
+    /// `actuon_core.Random` for each side; the second is for double play.
+    pub random: u8 = 0
+    pub random2: u8 = 0
+    /// An `actuon_core.Double`.
+    pub double_option: u8 = 0
+    /// An `actuon_core.Algorithm`.
+    pub judge_algorithm: u8 = 0
+    /// What LNs the chart leaves open become: 0 LN, 1 CN, 2 HCN.
+    pub ln_mode: u8 = 0
+    /// What a play is measured against, an index into the play screen's pace targets.
+    pub pace_target: u8 = 0
+    pub versus_panel_left: bool = false
+    /// 0 start BPM, 1 max BPM, 2 main BPM (mode of the chart), 3 off (classic HS), 4 min BPM.
+    pub hs_fix: u8 = 2
+    pub hs_auto_adjust: bool = false
+    /// ms a note is visible at the reference BPM.
+    pub green_ms: u32 = 600
+    pub lane_cover: f32 = 0.0
+    /// Fractions of the lane.
+    pub lift: f32 = 0.0
+    pub hidden: f32 = 0.0
+    pub lane_cover_on: bool = true
+    pub lift_on: bool = true
+    pub hidden_on: bool = true
+    pub constant: bool = false
+    pub judge_auto_adjust: bool = false
+    pub assist: Assists = Assists {}
+    pub skin: str = ""
+    /// By `SkinSlot.name`. Missing or empty means `skin`. Otherwise a skin file, or a folder searched for the right type.
+    pub skins: Map<str, str> = Map.new()
+    /// Wins over the skin's music; empty for the skin's own.
+    pub bgm_path: str = ""
+    pub bgm_root: str = ""
+    /// Wins over the skin's sounds; empty for the skin's own.
+    pub sound_path: str = ""
+    pub sound_root: str = ""
+    /// Empty follows the OS language.
+    pub language: str = ""
+    pub ir_url: str = DEFAULT_IR_URL
+    pub ir_token: str = ""
+    pub ir_send_failed: bool = true
+    /// Either a direct archive or a JSON answer naming one (see `actuon_client.download.package_url`).
+    pub download_url: str = DEFAULT_DOWNLOAD_URL
+    /// Scancode or joystick code per button: 7 keys, scratch A, B. `p1` is 7 key; double layouts start from these.
+    pub p1: Vec<u16> = [29, 22, 27, 7, 6, 9, 25, 225, 224]
+    pub p2: Vec<u16> = [16, 14, 54, 15, 55, 51, 56, 229, 228]
+    pub pms: Vec<u16> = [4, 22, 7, 9, 44, 13, 14, 15, 51]
+    /// None until set, which keeps an older config's keys.
+    pub keys5: Option<Vec<u16>> = .None
+    pub keys10: Option<Vec<u16>> = .None
+    pub keys14: Option<Vec<u16>> = .None
+    pub keys4: Vec<u16> = [7, 9, 13, 14]
+    pub keys6: Vec<u16> = [22, 7, 9, 13, 14, 15]
+    pub beatoraja_select: bool = false
+    /// Q and W, as beatoraja.
+    pub start_select: Vec<u16> = [20, 26]
+}
+
+fn default_poll_hz() -> u32 { if std.os.linux() { 0 } else { 1000 } }
+
+pub fn Config.set_lift(mut cfg: Config, v: f32) { cfg.lift = std.num.clamp(v, 0.0, MAX_COVERED - cfg.lane_cover) }
+
+pub fn Config.set_cover(mut cfg: Config, v: f32) { cfg.lane_cover = std.num.clamp(v, 0.0, MAX_COVERED - cfg.lift) }
+
+pub fn Config.set_hidden(mut cfg: Config, v: f32) { cfg.hidden = std.num.clamp(v, 0.0, MAX_COVERED) }
+
+pub fn Config.cover_shown(cfg: Config) -> f32 { if cfg.lane_cover_on { cfg.lane_cover } else { 0.0 } }
+
+pub fn Config.lift_shown(cfg: Config) -> f32 { if cfg.lift_on { cfg.lift } else { 0.0 } }
+
+pub fn Config.hidden_shown(cfg: Config) -> f32 { if cfg.hidden_on { cfg.hidden } else { 0.0 } }
+
+pub fn Config.open_lane(cfg: Config) -> f32 { 1.0 - cfg.lift_shown() - cfg.cover_shown() }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum SkinSlot { Select, Decide, Result, Beat7, Beat5, Beat14, Beat10, Popn9, Beat4, Beat6 }
+
+pub fn SkinSlot.name(slot: SkinSlot) -> str { std.text.lower("$slot".replace("SkinSlot.", "")) }
+
+pub const BUILTIN_SKIN: str = "builtin"
+
+/// Empty for the built-in look.
+pub fn Config.skin_for(cfg: Config, slot: SkinSlot) -> str {
+    let own = cfg.skins.lookup(slot.name()) ?? ""
+    if own == BUILTIN_SKIN { "" } else if own.is_empty() { cfg.skin.clone() } else { own }
+}
+
+fn side_of_5(side: Vec<u16>) -> Vec<u16> { [side[0], side[1], side[2], side[3], side[4], side[7], side[8]] }
+
+fn both(a: Vec<u16>, b: Vec<u16>) -> Vec<u16> {
+    let out = a.clone()
+    for code in b { out.push(code) }
+    out
+}
+
+/// Per side: the keys, then scratch A and B.
+pub fn Config.keys(cfg: Config, mode: actuon_core.Mode) -> Vec<u16> {
+    match mode {
+        .Popn9 => cfg.pms.clone(),
+        .Beat4 => cfg.keys4.clone(),
+        .Beat6 => cfg.keys6.clone(),
+        .Beat7 => cfg.p1.clone(),
+        .Beat5 => cfg.keys5.clone() ?? side_of_5(cfg.p1),
+        .Beat10 => cfg.keys10.clone() ?? both(side_of_5(cfg.p1), side_of_5(cfg.p2)),
+        .Beat14 => cfg.keys14.clone() ?? both(cfg.p1, cfg.p2),
+    }
+}
+
+/// `at` is an index into what `keys` answers for the mode.
+pub fn Config.set_key(mut cfg: Config, mode: actuon_core.Mode, at: u64, code: u16) {
+    let keys = cfg.keys(mode)
+    keys[at] = code
+    match mode {
+        .Popn9 => cfg.pms = keys,
+        .Beat4 => cfg.keys4 = keys,
+        .Beat6 => cfg.keys6 = keys,
+        .Beat7 => cfg.p1 = keys,
+        .Beat5 => cfg.keys5 = .Some(keys),
+        .Beat10 => cfg.keys10 = .Some(keys),
+        .Beat14 => cfg.keys14 = .Some(keys),
+    }
+}
+
+/// `key` tells scratch A from B on one lane.
+@derive(Copy, Eq, Show)
+pub struct Binding { pub lane: u8, pub key: u8 }
+
+fn bind(mut table: Vec<Option<Binding>>, code: u16, lane: u64, key: u8) {
+    if code.to_u64() < table.len() { table[code.to_u64()] = .Some(Binding { lane: lane.to_u8(), key }) }
+}
+
+/// What each input code plays, `CODE_COUNT` long.
+pub fn Config.bindings(cfg: Config, mode: actuon_core.Mode) -> Vec<Option<Binding>> {
+    let table: Vec<Option<Binding>> = Vec.with_capacity(CODE_COUNT)
+    for _ in 0..CODE_COUNT { table.push(.None) }
+    let keys = cfg.keys(mode)
+    if mode is .Popn9 | .Beat4 | .Beat6 {
+        for i in 0..keys.len() { bind(mut table, keys[i], i, 0) }
+        return table
+    }
+    let per_side: u64 = if mode is .Beat5 | .Beat10 { 5 } else { 7 }
+    for side in 0..mode.players().to_u64() {
+        let at = side * (per_side + 2)
+        let first = side * (per_side + 1)
+        for i in 0..per_side { bind(mut table, keys[at + i], first + i, 0) }
+        bind(mut table, keys[at + per_side], first + per_side, 0)
+        bind(mut table, keys[at + per_side + 1], first + per_side, 1)
+    }
+    table
+}
+
+/// The options a play starts with; the session fills in the rest of the replay.
+pub fn Config.play_options(cfg: Config, seed: u64) -> actuon_core.Replay {
+    actuon_core.Replay {
+        gauge: actuon_core.GaugeType.of(cfg.gauge_type.to_u64()),
+        gas: actuon_core.Gas.of(cfg.gauge_auto_shift.to_u64()),
+        gas_floor: actuon_core.GaugeType.of(cfg.gas_floor.to_u64()),
+        random: actuon_core.Random.of(cfg.random.to_u64()),
+        random2: actuon_core.Random.of(cfg.random2.to_u64()),
+        flip: actuon_core.Double.of(cfg.double_option.to_u64()) is .Flip,
+        ln_mode: actuon_core.LnMode.of(cfg.ln_mode.to_u64()),
+        algorithm: actuon_core.Algorithm.of(cfg.judge_algorithm.to_u64()),
+        seed,
+    }
+}
+
+/// In beatoraja's order. Any of them keeps the play from being saved.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Assists {
+    pub expand_judge: bool = false
+    pub constant: bool = false
+    pub judge_area: bool = false
+    pub legacy: bool = false
+    pub mark_note: bool = false
+    pub bpm_guide: bool = false
+    pub no_mine: bool = false
+}
+
+pub const ASSIST_NAMES: [str; 7] = ["EXPAND JUDGE", "CONSTANT", "JUDGE AREA", "LEGACY NOTE", "MARK NOTE", "BPM GUIDE", "NO MINE"]
+
+/// In the order of `ASSIST_NAMES`.
+pub fn Assists.flags(a: Assists) -> [bool; 7] {
+    [a.expand_judge, a.constant, a.judge_area, a.legacy, a.mark_note, a.bpm_guide, a.no_mine]
+}
+
+/// `at` is an index into `ASSIST_NAMES`.
+pub fn Assists.toggle(mut a: Assists, at: u64) {
+    let f = a.flags()
+    f[at] = !f[at]
+    a = Assists { expand_judge: f[0], constant: f[1], judge_area: f[2], legacy: f[3], mark_note: f[4], bpm_guide: f[5], no_mine: f[6] }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Assist { pub battle: bool = false, pub auto_scratch: bool = false, pub picked: Assists = Assists {} }
+
+/// Changes the notes or their judging: beatoraja's ASSIST rather than LIGHT ASSIST.
+pub fn Assist.judging(a: Assist) -> bool { a.battle || a.picked.legacy || a.picked.no_mine || a.picked.expand_judge }
+
+/// The rest only draw aids: they judge nothing differently, but beatoraja counts them as assists too.
+pub fn Assist.is_any(a: Assist) -> bool {
+    a.judging() || a.picked.constant || a.picked.judge_area || a.picked.mark_note || a.picked.bpm_guide
+}
+
+pub fn Config.assist_of(cfg: Config) -> Assist {
+    let double = actuon_core.Double.of(cfg.double_option.to_u64())
+    Assist { battle: double is .Battle | .BattleAutoScratch, auto_scratch: double is .BattleAutoScratch, picked: cfg.assist }
+}
+
+fn or_default(v: u32, fallback: u32, lo: u32, hi: u32) -> u32 { if v == 0 { fallback } else { std.num.clamp(v, lo, hi) } }
+
+/// A hand-edited value would crash an enum cast, or show one option and play another.
+fn clamp_options(mut cfg: Config) {
+    if cfg.gauge is .Some(old) {
+        cfg.gauge_type = if old >= 6 { 4 } else { old }
+        cfg.gauge_auto_shift = if old >= 6 { 4 } else { 0 }
+        cfg.gauge = .None
+    }
+    // Each limit is the last value of the enum the field's comment names.
+    cfg.gauge_type = std.num.min(cfg.gauge_type, 5)
+    cfg.gauge_auto_shift = std.num.min(cfg.gauge_auto_shift, 4)
+    cfg.gas_floor = std.num.min(cfg.gas_floor, 2)
+    cfg.random = std.num.min(cfg.random, 9)
+    cfg.random2 = std.num.min(cfg.random2, 9)
+    cfg.double_option = std.num.min(cfg.double_option, 3)
+    cfg.judge_algorithm = std.num.min(cfg.judge_algorithm, 2)
+    cfg.ln_mode = std.num.min(cfg.ln_mode, 2)
+    cfg.hs_fix = std.num.min(cfg.hs_fix, 4)
+    cfg.width = std.num.max(cfg.width, 320)
+    cfg.height = std.num.max(cfg.height, 240)
+    cfg.audio_rate = or_default(cfg.audio_rate, 48000, 8000, 384000)
+    cfg.audio_frames = or_default(cfg.audio_frames, 128, 16, 4096)
+    cfg.green_ms = or_default(cfg.green_ms, 600, 1, 10000)
+    cfg.volume = std.num.clamp(cfg.volume, 0.0, 2.0)
+    cfg.key_volume = std.num.clamp(cfg.key_volume, 0.0, 2.0)
+    cfg.bg_volume = std.num.clamp(cfg.bg_volume, 0.0, 2.0)
+    cfg.bgm_volume = std.num.clamp(cfg.bgm_volume, 0.0, 2.0)
+    cfg.sfx_volume = std.num.clamp(cfg.sfx_volume, 0.0, 2.0)
+    cfg.lane_cover = std.num.clamp(cfg.lane_cover, 0.0, MAX_COVERED)
+    cfg.set_lift(cfg.lift)
+    cfg.set_hidden(cfg.hidden)
+}
+
+fn is_len(keys: Option<Vec<u16>>, want: u64) -> bool { if keys is .Some(k) { k.len() == want } else { true } }
+
+fn keys_fit(cfg: Config) -> bool {
+    cfg.p1.len() == 9 && cfg.p2.len() == 9 && cfg.pms.len() == 9 && cfg.keys4.len() == 4 && cfg.keys6.len() == 6
+        && cfg.start_select.len() == 2 && is_len(cfg.keys5, 7) && is_len(cfg.keys10, 14) && is_len(cfg.keys14, 18)
+}
+
+/// Saved copies of old defaults: one domain expired, the other caps out near 1 MB/s.
+fn migrate_download_url(url: str) -> str {
+    if url == "https://bms.wrigglebug.xyz/download/package/{md5}" || url == "https://bms.alvorna.com/api/hash?md5={md5}" {
+        DEFAULT_DOWNLOAD_URL
+    } else {
+        url.clone()
+    }
+}
+
+/// An older save may hold plain HTTP to the internet, which would send its token and next password readable.
+fn drop_plain_ir(mut cfg: Config) -> bool {
+    if !actuon_client.web.sends_in_clear(cfg.ir_url) { return false }
+    cfg.ir_url = DEFAULT_IR_URL
+    cfg.ir_token = ""
+    true
+}
+
+/// `.None` when it is not a config this version can read.
+fn parse(text: str) -> Option<Config> {
+    let cfg: Config = (try std.json.decode<Config>(text)).ok()?
+    if !keys_fit(cfg) { return .None }
+    if !cfg.bgm_volume_migrated { cfg.bgm_volume = 1.0 }
+    if !cfg.sfx_volume_migrated { cfg.sfx_volume = 1.0 }
+    clamp_options(mut cfg)
+    cfg.download_url = migrate_download_url(cfg.download_url)
+    // Every request appends "/path", and the room's WebSocket breaks on "//".
+    while cfg.ir_url.ends_with("/") { cfg.ir_url = cfg.ir_url[..cfg.ir_url.len() - 1].clone() }
+    .Some(cfg)
+}
+
+/// `Stuck`: the unreadable file could not be moved, so `save` leaves it alone.
+@derive(Copy, Eq, Show)
+pub enum File { Read, SetAside, Stuck }
+
+pub struct Loaded { pub cfg: Config = Config {}, pub file: File = .Read }
+
+pub fn path(dir: str) -> str { std.path.join(dir, "config.json") }
+
+/// The defaults are saved on exit: keep the player's settings out of their way.
+fn set_aside(p: str) -> File needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("config unreadable: $p")
+    // Until it has moved, saving defaults would write over the only copy of the player's settings.
+    try {
+        std.sys.Fs.rename(p, "$p.bad")?
+        .SetAside
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("could not move $p: $err")
+            .Stuck
+        },
+    }
+}
+
+/// `dir` is the data folder. A broken file falls back to defaults rather than blocking startup.
+pub fn load(dir: str) -> Loaded needs { std.sys.Fs, std.sys.Stdio } {
+    let p = path(dir)
+    let text = try { actuon_client.fs.read_small(p)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return Loaded {},
+        std.sys.IoError { .. } | std.Malformed { .. } => return Loaded { file: set_aside(p) },
+    }
+    let cfg = parse(text) ?? return Loaded { file: set_aside(p) }
+    let url = cfg.ir_url.clone()
+    if drop_plain_ir(mut cfg) {
+        std.sys.Stdio.eprintln("IR address $url is plain HTTP on the internet: signed out, back to the default")
+    }
+    Loaded { cfg }
+}
+
+@derive(Copy)
+pub struct Unreadable {}
+
+pub fn save(dir: str, file: File, cfg: Config) needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    if file is .Stuck { fail Unreadable {} }
+    let saved = cfg.clone()
+    saved.bgm_volume_migrated = true
+    saved.sfx_volume_migrated = true
+    let text = std.json.encode(saved)
+    actuon_client.fs.write_atomic(path(dir), std.json.format_pretty(text) ?? text)?
+}

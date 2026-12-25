@@ -1,0 +1,19 @@
+namespace actuon_client
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log } {
+    provide { actuon_client.ui.Host, actuon_client.input.Native, actuon_client.input.Evdev, actuon_client.web.Curl } { launch() }
+}
+
+fn launch() -> u8 needs { std.sys.Env, actuon_client.ui.Runtime, actuon_client.latency.Access } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "latency" {
+        let seconds = 0u32
+        if args.len() != 1 {
+            if args.len() != 3 || args[1] != "--keys" { return 2 }
+            seconds = std.num.parse_u32(args[2]) ?? return 2
+        }
+        actuon_client.latency.run(seconds)
+        return 0
+    }
+    actuon_client.ui.run()
+}

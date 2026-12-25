@@ -1,0 +1,322 @@
+// PortAudio's ALSA backend insists on two periods; this goes down to one, as SideALSA PRO does.
+namespace actuon_client.alsa
+
+shareable extern service Snd {
+    fn open(mut pcm: u64, @ptr name: [u8], stream: i32, mode: i32) -> i32 = "snd_pcm_open";
+    fn close(pcm: u64) -> i32 = "snd_pcm_close";
+    fn drop(pcm: u64) -> i32 = "snd_pcm_drop";
+    fn prepare(pcm: u64) -> i32 = "snd_pcm_prepare";
+    fn resume(pcm: u64) -> i32 = "snd_pcm_resume";
+    fn avail_update(pcm: u64) -> i64 = "snd_pcm_avail_update";
+    fn writei(pcm: u64, @ptr data: [u8], frames: u64) -> i64 = "snd_pcm_writei";
+    fn poll_count(pcm: u64) -> i32 = "snd_pcm_poll_descriptors_count";
+    fn poll_descriptors(pcm: u64, @ptr mut fds: [u64], space: u32) -> i32 = "snd_pcm_poll_descriptors";
+    fn poll_revents(pcm: u64, @ptr mut fds: [u64], count: u32, mut revents: u16) -> i32 = "snd_pcm_poll_descriptors_revents";
+    fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 = "poll";
+    fn hw_malloc(mut hw: u64) -> i32 = "snd_pcm_hw_params_malloc";
+    fn hw_free(hw: u64) = "snd_pcm_hw_params_free";
+    fn hw_any(pcm: u64, hw: u64) -> i32 = "snd_pcm_hw_params_any";
+    fn hw_access(pcm: u64, hw: u64, access: u32) -> i32 = "snd_pcm_hw_params_set_access";
+    fn hw_format(pcm: u64, hw: u64, format: i32) -> i32 = "snd_pcm_hw_params_set_format";
+    fn hw_channels_near(pcm: u64, hw: u64, mut channels: u32) -> i32 = "snd_pcm_hw_params_set_channels_near";
+    fn hw_rate(pcm: u64, hw: u64, rate: u32, dir: i32) -> i32 = "snd_pcm_hw_params_set_rate";
+    fn hw_period_near(pcm: u64, hw: u64, mut frames: u64, mut dir: i32) -> i32 = "snd_pcm_hw_params_set_period_size_near";
+    fn hw_buffer_near(pcm: u64, hw: u64, mut frames: u64) -> i32 = "snd_pcm_hw_params_set_buffer_size_near";
+    fn hw_apply(pcm: u64, hw: u64) -> i32 = "snd_pcm_hw_params";
+    fn sw_malloc(mut sw: u64) -> i32 = "snd_pcm_sw_params_malloc";
+    fn sw_free(sw: u64) = "snd_pcm_sw_params_free";
+    fn sw_current(pcm: u64, sw: u64) -> i32 = "snd_pcm_sw_params_current";
+    fn sw_start(pcm: u64, sw: u64, frames: u64) -> i32 = "snd_pcm_sw_params_set_start_threshold";
+    fn sw_avail_min(pcm: u64, sw: u64, frames: u64) -> i32 = "snd_pcm_sw_params_set_avail_min";
+    fn sw_apply(pcm: u64, sw: u64) -> i32 = "snd_pcm_sw_params";
+    fn hints(card: i32, @ptr iface: [u8], mut hints: u64) -> i32 = "snd_device_name_hint";
+    fn hints_free(hints: u64) -> i32 = "snd_device_name_free_hint";
+    fn hint_get(hint: u64, @ptr id: [u8]) -> u64 = "snd_device_name_get_hint";
+    fn free(addr: u64) = "free";
+    fn card_next(mut card: i32) -> i32 = "snd_card_next";
+    fn ctl_open(mut ctl: u64, @ptr name: [u8], mode: i32) -> i32 = "snd_ctl_open";
+    fn ctl_close(ctl: u64) -> i32 = "snd_ctl_close";
+    fn ctl_next_device(ctl: u64, mut dev: i32) -> i32 = "snd_ctl_pcm_next_device";
+    fn ctl_info(ctl: u64, info: u64) -> i32 = "snd_ctl_pcm_info";
+    fn info_malloc(mut info: u64) -> i32 = "snd_pcm_info_malloc";
+    fn info_free(info: u64) = "snd_pcm_info_free";
+    fn info_device(info: u64, dev: u32) = "snd_pcm_info_set_device";
+    fn info_subdevice(info: u64, sub: u32) = "snd_pcm_info_set_subdevice";
+    fn info_stream(info: u64, stream: i32) = "snd_pcm_info_set_stream";
+}
+
+const NONBLOCK: i32 = 1
+const PLAYBACK: i32 = 0
+const RW_INTERLEAVED: u32 = 3
+const MAX_CHANNELS: u32 = 8
+const EINTR: i64 = -4
+const EAGAIN: i64 = -11
+const EPIPE: i64 = -32
+const ESTRPIPE: i64 = -86
+const POLL_OUT: u16 = 4
+/// POLLERR, POLLHUP and POLLNVAL.
+const POLL_BROKEN: u16 = 56
+
+@derive(Copy, Eq, Show)
+enum Format { F32, S32, S16 }
+
+fn Format.bytes(f: Format) -> u64 { if f is .S16 { 2 } else { 4 } }
+
+@derive(Copy, Eq, Show)
+enum Polled { Ready, Timeout, Spurious, Broken }
+
+/// The device calls the wait and write loops make, so tests can fail them.
+shareable service Pcm {
+    fn avail(pcm: u64) -> i64;
+    fn wait(pcm: u64, timeout_ms: i32) -> Polled;
+    fn write(pcm: u64, data: [u8], frames: u64) -> i64;
+    fn recover(pcm: u64, err: i64) -> i64;
+    fn sleep_ns(ns: u64);
+}
+
+layer Pcm.Live: Pcm needs { Snd, std.sys.Clock } {
+    fn avail(pcm: u64) -> i64 { Snd.avail_update(pcm) }
+
+    fn wait(pcm: u64, timeout_ms: i32) -> Polled {
+        // Each u64 is one struct pollfd.
+        let fds: [u64; 16] = [0u64; 16]
+        let n = Snd.poll_count(pcm)
+        if n <= 0 || n > 16 { return .Spurious }
+        let count = Snd.poll_descriptors(pcm, mut fds, 16)
+        if count <= 0 { return .Spurious }
+        let got = Snd.poll(mut fds, count.to_u64(), timeout_ms)
+        if got == 0 { return .Timeout }
+        // Interrupted, or something the next avail names.
+        if got < 0 { return .Spurious }
+        let revents: u16 = 0
+        if Snd.poll_revents(pcm, mut fds, count.to_u32(), mut revents) < 0 || revents & POLL_BROKEN != 0 { return .Broken }
+        if revents & POLL_OUT != 0 { .Ready } else { .Spurious }
+    }
+
+    fn write(pcm: u64, data: [u8], frames: u64) -> i64 { Snd.writei(pcm, data, frames) }
+
+    fn recover(pcm: u64, err: i64) -> i64 {
+        if err == EINTR { return 0 }
+        if err == EPIPE { return Snd.prepare(pcm).to_i64() }
+        if err != ESTRPIPE { return err }
+        let r = Snd.resume(pcm).to_i64()
+        if r == EAGAIN { r } else if r < 0 { Snd.prepare(pcm).to_i64() } else { 0 }
+    }
+
+    fn sleep_ns(ns: u64) { std.sys.Clock.sleep(std.time.nanos(ns)) }
+}
+
+pub struct Out {
+    pcm: u64
+    format: Format
+    channels: u32
+    rate: u32
+    /// Frames; the device picks it near the requested size.
+    pub period: u64
+    /// From a write to when its first frame plays, with the device kept one period short of full.
+    pub lead_us: i64
+    spins: u32 = 0
+    /// One period in the device's own format.
+    scratch: Vec<u8>
+}
+
+@derive(Copy)
+struct Refused {}
+
+fn ok(code: i32) fails { Refused } { if code < 0 { fail Refused {} } }
+
+pub fn Out.open(name: str, rate: u32, frames: u64, period_max: u64) -> Option<Out> needs { Snd } {
+    let pcm: u64 = 0
+    // Non-blocking: blocking snd_pcm_writei enters libasound's unguarded poll loop, which spins past RLIMIT_RTTIME on ioplug devices.
+    if Snd.open(mut pcm, actuon_client.fs.c_bytes(name), PLAYBACK, NONBLOCK) < 0 { return .None }
+    let out = (try configure(pcm, rate, std.num.min(frames, period_max), period_max)).ok()
+    if out.is_none() { let _ = Snd.close(pcm) }
+    out
+}
+
+fn configure(pcm: u64, rate: u32, frames: u64, period_max: u64) -> Out needs { Snd } fails { Refused } {
+    let hw: u64 = 0
+    ok(Snd.hw_malloc(mut hw))?
+    defer Snd.hw_free(hw)
+    ok(Snd.hw_any(pcm, hw))?
+    ok(Snd.hw_access(pcm, hw, RW_INTERLEAVED))?
+    let format: Format = if Snd.hw_format(pcm, hw, 14) == 0 { .F32 } else if Snd.hw_format(pcm, hw, 10) == 0 { .S32 } else if Snd.hw_format(pcm, hw, 2) == 0 { .S16 } else { fail Refused {} }
+    let channels: u32 = 2
+    ok(Snd.hw_channels_near(pcm, hw, mut channels))?
+    if channels < 2 || channels > MAX_CHANNELS { fail Refused {} }
+    // Exact: the sounds were decoded at this rate, and a plugin resampler would add its own delay.
+    ok(Snd.hw_rate(pcm, hw, rate, 0))?
+    let period = frames
+    let dir: i32 = 0
+    ok(Snd.hw_period_near(pcm, hw, mut period, mut dir))?
+    if period == 0 || period > period_max { fail Refused {} }
+    let buffer = period
+    ok(Snd.hw_buffer_near(pcm, hw, mut buffer))?
+    ok(Snd.hw_apply(pcm, hw))?
+    let sw: u64 = 0
+    ok(Snd.sw_malloc(mut sw))?
+    defer Snd.sw_free(sw)
+    ok(Snd.sw_current(pcm, sw))?
+    // Starts on the first period written: no silence queued ahead of the game's sound.
+    ok(Snd.sw_start(pcm, sw, period))?
+    ok(Snd.sw_avail_min(pcm, sw, period))?
+    ok(Snd.sw_apply(pcm, sw))?
+    Out {
+        pcm,
+        format,
+        channels,
+        rate,
+        period,
+        lead_us: (buffer.saturating_sub(period) * 1_000_000 / rate.to_u64()).to_i64(),
+        scratch: Vec.zeroed_u8(period * channels.to_u64() * format.bytes()),
+    }
+}
+
+pub fn Out.close(o: Out) needs { Snd } {
+    let _ = Snd.drop(o.pcm)
+    let _ = Snd.close(o.pcm)
+}
+
+/// Yields the RT thread so the kernel resets RLIMIT_RTTIME whenever ALSA wakes without room or fails.
+fn backoff_ns(spins: u32, period: u64, rate: u32) -> u64 {
+    let base = std.num.clamp(period * 500_000_000 / rate.to_u64(), 250_000, 10_000_000)
+    std.num.min(base << std.num.min(spins.saturating_sub(1), 7).to_u64(), 100_000_000)
+}
+
+fn Out.back_off(mut o: Out) needs { Pcm } {
+    o.spins = o.spins.saturating_add(1)
+    Pcm.sleep_ns(backoff_ns(o.spins, o.period, o.rate))
+}
+
+fn Out.recover(mut o: Out, err: i64) -> bool needs { Pcm } {
+    o.spins = o.spins.saturating_add(1)
+    let rc = Pcm.recover(o.pcm, err)
+    let nap = backoff_ns(o.spins, o.period, o.rate)
+    if rc < 0 {
+        Pcm.sleep_ns(std.num.max(nap, if rc == EAGAIN { 10_000_000 } else { 50_000_000 }))
+        return false
+    }
+    if o.spins >= 2 { Pcm.sleep_ns(nap) }
+    true
+}
+
+/// True once a whole period fits. False means ask again.
+pub fn Out.wait_room(mut o: Out) -> bool needs { Pcm } {
+    let period = o.period.to_i64()
+    let avail = Pcm.avail(o.pcm)
+    if avail >= period { return true }
+    if avail < 0 {
+        let _ = o.recover(avail)
+        return false
+    }
+    match Pcm.wait(o.pcm, 100) {
+        .Timeout => (),
+        .Spurious => o.back_off(),
+        .Broken => {
+            let st = Pcm.avail(o.pcm)
+            let _ = o.recover(if st < 0 { st } else { EPIPE })
+        },
+        .Ready => {
+            let after = Pcm.avail(o.pcm)
+            if after >= period {
+                o.spins = 0
+                return true
+            }
+            // Some ioplug devices leave the poll fd ready without room; sleep so this never busy-spins.
+            if after < 0 { let _ = o.recover(after) } else { o.back_off() }
+        },
+    }
+    false
+}
+
+/// `stereo` is one period.
+pub fn Out.write(mut o: Out, stereo: [f32]) needs { Pcm } {
+    interleave(mut o.scratch, stereo, o.channels.to_u64(), o.format)
+    let frame_bytes = o.channels.to_u64() * o.format.bytes()
+    let off: u64 = 0
+    let tries: u32 = 0
+    while off < o.period {
+        let n = Pcm.write(o.pcm, o.scratch.view_of()[off * frame_bytes..], o.period - off)
+        if n > 0 {
+            off += n.to_u64()
+            o.spins = 0
+            tries = 0
+            continue
+        }
+        tries += 1
+        if n == 0 || n == EAGAIN || n == EINTR {
+            o.back_off()
+            if tries >= 4 { return }
+        } else if !o.recover(n) || tries >= 2 {
+            return
+        }
+    }
+}
+
+/// Channels past the second stay silent.
+fn interleave(mut dst: Vec<u8>, stereo: [f32], channels: u64, format: Format) {
+    let size = format.bytes()
+    for i in 0..stereo.len() {
+        let at = (i / 2 * channels + i % 2) * size
+        let x = stereo[i]
+        match format {
+            .F32 => dst.put_u32_le(at, x.to_bits()),
+            .S32 => dst.put_u32_le(at, (std.f32.clamp(x, -1.0, 1.0) * 2147483520.0).to_i32().to_u32()),
+            .S16 => dst.put_u16_le(at, (std.f32.clamp(x, -1.0, 1.0) * 32767.0).to_i16().to_u16()),
+        }
+    }
+}
+
+pub fn output_names() -> Vec<str> needs { Snd, actuon_client.fs.Libc } {
+    let names: Vec<str> = []
+    let hints: u64 = 0
+    if Snd.hints(-1, b"pcm\x00", mut hints) >= 0 {
+        defer { let _ = Snd.hints_free(hints) }
+        let at = hints
+        loop {
+            let hint = std.bytes.load_u64_le(actuon_client.fs.copy_bytes(at, 8), 0)
+            if hint == 0 { break }
+            at += 8
+            let io = hint_text(hint, b"IOID\x00")
+            let name = hint_text(hint, b"NAME\x00")
+            if name.is_empty() || name == "null" || !(io.is_empty() || io == "Output") { continue }
+            names.push(name)
+        }
+    }
+    hardware_names(mut names)
+    names
+}
+
+fn hint_text(hint: u64, id: [u8]) -> str needs { Snd, actuon_client.fs.Libc } {
+    let addr = Snd.hint_get(hint, id)
+    if addr == 0 { return "" }
+    defer Snd.free(addr)
+    actuon_client.fs.copy_c_str(addr)
+}
+
+/// The hints leave out raw hardware, the lowest-latency path where no sound server holds the card.
+fn hardware_names(mut names: Vec<str>) needs { Snd } {
+    let info: u64 = 0
+    if Snd.info_malloc(mut info) < 0 { return }
+    defer Snd.info_free(info)
+    let card: i32 = -1
+    while Snd.card_next(mut card) == 0 && card >= 0 {
+        let ctl: u64 = 0
+        if Snd.ctl_open(mut ctl, actuon_client.fs.c_bytes("hw:$card"), 0) < 0 { continue }
+        let dev: i32 = -1
+        while Snd.ctl_next_device(ctl, mut dev) == 0 && dev >= 0 {
+            Snd.info_device(info, dev.to_u32())
+            Snd.info_subdevice(info, 0)
+            Snd.info_stream(info, PLAYBACK)
+            if Snd.ctl_info(ctl, info) >= 0 { names.push("hw:$card,$dev") }
+        }
+        let _ = Snd.ctl_close(ctl)
+    }
+}
+
+/// PortAudio named hardware "Card: Device (hw:0,0)"; a config saved then still opens the same device.
+pub fn from_portaudio_name(name: str) -> str {
+    if !name.ends_with(")") { return name.clone() }
+    let at = name.rfind("(hw:") ?? return name.clone()
+    name[at + 1..name.len() - 1].clone()
+}

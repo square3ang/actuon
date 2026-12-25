@@ -1,0 +1,27 @@
+namespace actuon_client.editor
+
+test "editor command lines" {
+    let cmd = parse_args(["-P", "-N12", "a b.bms"])
+    assert cmd == .Some(Command { file: "a b.bms", measure: 12 })
+    assert parse_args(["-S"]) == .Some(Command { stop: true })
+    assert parse_args(["a.bms"]).is_none()
+}
+
+test "a command reaches the running instance once, and the heartbeat tells it is there" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("actuon-editor")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = "${dir.path()}/"
+        assert !other_instance_running(data, 0)
+        heartbeat(data)
+        let st = actuon_client.fs.stat("${data}instance") ?? return
+        let at = st.mtime
+        assert other_instance_running(data, at + 3)
+        assert !other_instance_running(data, at + 4)
+        clear_heartbeat(data)
+        assert !other_instance_running(data, at)
+        send(data, Command { file: "가.bms", measure: 3 })?
+        assert receive(data) == .Some(Command { file: "가.bms", measure: 3 })
+        assert receive(data).is_none()
+    }
+}

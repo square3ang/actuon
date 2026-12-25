@@ -1,0 +1,4 @@
+Package {
+    name: "actuon_core"
+    ffi: Ffi { symbols: ["actuon_verify"] }
+}

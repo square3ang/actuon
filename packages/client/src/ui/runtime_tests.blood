@@ -1,0 +1,149 @@
+namespace actuon_client.ui
+
+test "runtime saves a successful login and keeps the token on rename and refusal" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("actuon-ir-settings")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: dir.path().clone(), db }
+        let o = Online {}
+        a.sel.board_sha = "old"
+        a.apply_reply(mut o, .Account(a.ir(), "player", .Login, .Some(actuon_client.ir.AccountReply { status: 200, token: .Some("token") })))
+        assert a.sel.board_sha.is_empty() && a.signed_in()
+        assert actuon_client.config.load(a.data).cfg.ir_token == "token"
+        a.apply_reply(mut o, .Account(a.ir(), "renamed", .Rename, .Some(actuon_client.ir.AccountReply { status: 200 })))
+        a.apply_reply(mut o, .Account(a.ir(), "another", .Login, .Some(actuon_client.ir.AccountReply { status: 401 })))
+        assert a.cfg.ir_token == "token"
+        o.close()
+    }
+}
+
+test "IR replies belong to the requested server, selection, query and play" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        let j = Jobs.new()
+        let o = Online {}
+        a.sel.board_sha = "new"
+        a.dispatch(mut o, j, .Board("new"))
+        assert j.ranks.try_recv() is .Ok(.Board(_, "new"))
+        a.apply_reply(mut o, .Board(a.ir(), "old", actuon_client.ir.Board {}))
+        assert a.sel.board.is_none()
+        a.apply_reply(mut o, .Board(a.ir(), "new", actuon_client.ir.Board { ok: true, total: 3 }))
+        assert a.sel.board is .Some(b) && b.ok && b.total == 3
+        a.ask("scores", "/scores", .None)
+        a.apply_reply(mut o, .Query(0, .Some(["stale"])))
+        assert a.sel.query is .Some(q) && q.lines.is_none()
+        a.apply_reply(mut o, .Query(1, .Some(["current"])))
+        assert a.sel.query is .Some(q) && q.lines is .Some(lines) && lines[0] == "current"
+        a.res.sha256 = "new"
+        a.res.shown_at = 100
+        a.apply_reply(mut o, .Upload("new", 99, actuon_client.ir.Board {}))
+        assert a.res.board.is_none()
+        a.apply_reply(mut o, .Upload("new", 100, actuon_client.ir.Board { ok: true }))
+        assert a.res.board is .Some(b) && b.ok && a.sel.board.is_none()
+        a.dispatch(mut o, j, .Account { name: "user", action: .Login, secret: "secret" })
+        assert j.ranks.try_recv() is .Ok(.Account(_, "user", "secret", .Login))
+        let previous = a.ir()
+        a.cfg.ir_url = "https://another.example"
+        a.apply_reply(mut o, .Account(previous, "user", .Login, .Some(actuon_client.ir.AccountReply { status: 200, token: .Some("old") })))
+        assert !o.account && a.cfg.ir_token.is_empty()
+        o.close()
+        Jobs.close(move j)
+    }
+}
+
+test "runtime releases queued rooms and downloads on leave and shutdown" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        let j = Jobs.new()
+        let o = Online {}
+        a.dispatch(mut o, j, .JoinRoom("bad"))
+        assert a.versus.view.status == .NotFound
+        a.dispatch(mut o, j, .CreateRoom { sha256: "", title: "" })
+        a.dispatch(mut o, j, .StartRoom)
+        a.dispatch(mut o, j, .LeaveRoom)
+        assert o.room.is_none() && j.rooms.len() == 1
+        a.cfg.roots = ["library"]
+        a.dispatch(mut o, j, .Download { url: "https://example.com", own_url: "", id: "../bad" })
+        assert o.download.is_none()
+        a.dispatch(mut o, j, .Download { url: "https://example.com", own_url: "", id: "abc" })
+        assert o.download.is_some()
+        a.dispatch(mut o, j, .DropDownload)
+        assert o.download.is_none()
+        o.close()
+        Jobs.close(move j)
+    }
+}
+
+test "chart worker publishes skin state before sounds and joins on close" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
+        let j = Jobs.new()
+        scope {
+            let loader = fork { j.load_charts(48000) }
+            let _ = j.loads.try_send(LoadJob {
+                params: actuon_client.session.Params { path: "tests/charts/stop.bms" },
+                cfg: actuon_client.config.Config {}, gains: actuon_client.mixer.Gains {},
+            })
+            j.loads.close()
+            std.tasks.Task.join_ok(move loader)
+        }
+        assert j.answers.try_recv() is .Ok(.Parsed(_))
+        assert j.answers.try_recv() is .Ok(.Loaded(.Some(_)))
+        assert j.answers.try_recv() is .Err(.Empty)
+        Jobs.close(move j)
+    }
+}
+
+test "loading polls decoder counts and propagates cancellation" {
+    let p = actuon_client.keysounds.Progress.new()
+    let l = LoadState { busy: true }
+    p.total.store(47, .Release)
+    p.done.store(12, .Release)
+    l.poll(p)
+    assert l.total == 47 && l.done == 12 && !p.cancel.load(.Acquire)
+    l.canceled = true
+    l.poll(p)
+    assert p.cancel.load(.Acquire) && l.busy && !l.can_start(100, 0)
+}
+
+test "prepared song waits for decide fade and bounded skin minimum" {
+    let l = LoadState { at: 10, decide_at: 20, decide_fade_at: 50 }
+    assert !l.can_start(100, 0)
+    l.decide_at = 0
+    l.at = 100
+    assert !l.can_start(5099, 9000)
+    assert l.can_start(5100, 9000)
+    l.start.params.start_us = 1000
+    assert l.can_start(101, 500)
+}
+
+test "option and stop tones use built-in confirm and back without a skin" {
+    let player = actuon_client.skin_sound.Player.new()
+    let menu = MenuAudio {
+        paths: Vec.filled(10, .None),
+        effects: [.Some(0), .Some(1), .Some(2), .Some(3), .Some(4), .Some(5), .Some(6)],
+    }
+    assert menu.effect(player, .OptionOpen) == menu.effect(player, .Confirm)
+    assert menu.effect(player, .OptionClose) == menu.effect(player, .Back)
+    assert menu.effect(player, .PlayStop) == .Some(3u64)
+    assert menu.effect(player, .Fail) == .Some(6u64)
+    actuon_client.skin_sound.Player.close(move player)
+}
+
+test "menu loops rotate slots only when music changes" {
+    let e = actuon_client.engine.Engine.new(48000, "", actuon_client.engine.Device { silent: true })
+    let menu = MenuAudio {}
+    menu.switch_music(e, .Some(1), 1.0)
+    menu.switch_music(e, .Some(1), 1.0)
+    assert menu.slot == 1
+    menu.switch_music(e, .Some(2), 1.0)
+    assert menu.slot == 2
+    menu.switch_music(e, .None, 0.0)
+    assert menu.playing.is_none()
+    actuon_client.engine.Engine.close(move e)
+}

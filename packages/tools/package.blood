@@ -1,0 +1,6 @@
+Package {
+    name: "actuon_tools"
+    deps: [
+        Dep { name: "actuon_core" }
+    ]
+}

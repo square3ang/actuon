@@ -1,0 +1,61 @@
+namespace actuon_client.preview
+
+test "a preview waveform handles empty, clipped and nonfinite audio" {
+    assert waveform([]).all({ x => x == 0 })
+    let graph = waveform([std.f32.NAN, -2.0, 0.5])
+    assert graph.contains(65535)
+    assert graph[graph.len() - 1] == 32767
+}
+
+test "a folder's preview is known by its name and type" {
+    let exts = ["ogg", "wav"]
+    assert is_preview_file("preview_music.ogg", exts)
+    assert is_preview_file("_Preview.WAV", exts)
+    assert !is_preview_file("preview.png", exts)
+    assert !is_preview_file("kick.ogg", exts)
+    assert !is_preview_file("preview", exts)
+}
+
+test "leaving a chart cancels its decode, and what is ready is dropped" {
+    let stale = Atomic.new(false)
+    let s = State {}
+    set_want(mut s, .Some("a.bms"), true, stale)
+    assert take_next(mut s, stale).job is .Some(w) && w.path == "a.bms"
+    set_want(mut s, .Some("a.bms"), true, stale)
+    assert !stale.load(.Acquire)
+    s.ready = .Some(Ready { path: "a.bms", sound: 4, graph: [] })
+    assert take_next(mut s, stale).job.is_none()
+    set_want(mut s, .None, false, stale)
+    assert stale.load(.Acquire)
+    let next = take_next(mut s, stale)
+    assert next.drop == .Some(4u64)
+    assert next.job.is_none() && s.ready.is_none()
+}
+
+test "a wanted file is decoded and handed to the engine, and an unreadable one is silent" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
+        let e = actuon_client.engine.Engine.new(48000, "", actuon_client.engine.Device { silent: true })
+        let p = Preview.new()
+        let (tone, gone) = scope {
+            let worker = fork { p.run(e) }
+            let tone = wait_for(p, "tests/audio/short_tone.flac")
+            let gone = wait_for(p, "tests/audio/missing.flac")
+            p.stop()
+            std.tasks.Task.join_ok(move worker)
+            (tone, gone)
+        }
+        Preview.close(move p)
+        actuon_client.engine.Engine.close(move e)
+        assert tone is .Some(r) && r.graph.any({ x => x > 0 })
+        assert gone is .Some(r) && r.graph.is_empty()
+    }
+}
+
+priv fn wait_for(p: Preview, path: str) -> Option<Ready> needs { std.sys.Clock } {
+    p.want(.Some(path.clone()), false)
+    for _ in 0..1000 {
+        if p.ready() is .Some(r) { return .Some(r) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .None
+}

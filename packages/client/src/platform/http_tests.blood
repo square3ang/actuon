@@ -1,0 +1,216 @@
+namespace actuon_client.web
+
+fn read_head(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(head.view_of()).contains("\r\n\r\n") {
+        if std.sys.Net.recv(peer, mut head)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(head.view_of())
+}
+
+/// Answers `count` connections with what `reply_to` says, and returns the request heads.
+fn answer(listener: std.os.Fd, count: u64) -> Vec<str> needs { std.sys.Net } {
+    let heads: Vec<str> = []
+    for _ in 0..count {
+        let peer = std.sys.Net.accept(listener) ?? return heads
+        defer std.sys.Net.close_quiet(move peer)
+        let head = read_head(peer) ?? ""
+        std.sys.Net.send(peer, reply_to(head)) ?? ()
+        heads.push(head)
+    }
+    heads
+}
+
+fn reply_to(head: str) -> str {
+    let path = head.split(" ").get_cloned(1) ?? ""
+    if path == "/home" {
+        "HTTP/1.1 302 Found\r\nLocation: http://localhost:1/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    } else if path == "/same" {
+        "HTTP/1.1 302 Found\r\nLocation: /d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    } else if path == "/missing" {
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+    }
+}
+
+fn listen() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+fn result_of(res: Result<Vec<u8>, Error>) -> str {
+    match res {
+        .Ok(body) => std.text.from_utf8_lossy(body),
+        .Err(err) => "$err",
+    }
+}
+
+test "a public GET refuses a name or a redirect that lands on the home network" {
+    provide { std.sys.Host, actuon_client.web.Curl, actuon_client.fs.Libc, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let got: Vec<str> = scope {
+            let server = fork { answer(listener, 4) }
+            let out: Vec<str> = [
+                result_of(try get_public("$base/d", "https://example.com/t")),
+                result_of(try get_public("$base/home", base)),
+                result_of(try get_public("$base/same", base)),
+                result_of(try get_public("$base/missing", base)),
+            ]
+            let _ = std.tasks.Task.join_ok(move server)
+            out
+        }
+        assert got == ["${Error.PrivateAddress}", "${Error.PrivateAddress}", "0123456789", "HTTP 404"]
+    }
+}
+
+test "a download reports its size, and stops past the limit or when canceled" {
+    provide { std.sys.Host, actuon_client.web.Curl, actuon_client.fs.Libc, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("download")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("part")?
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/d"
+        let progress = Progress.new()
+        let stopped = Progress.new()
+        stopped.cancel.store(true, .Release)
+        let (whole, large, canceled) = scope {
+            let server = fork { answer(listener, 3) }
+            let whole = try download_capped(url, url, path, progress, 10)
+            let large = try download_capped(url, url, "$path-2", Progress.new(), 9)
+            let canceled = try download(url, url, "$path-3", stopped)
+            let _ = std.tasks.Task.join_ok(move server)
+            (whole, large, canceled)
+        }
+        assert whole.is_ok()
+        assert std.sys.Fs.read_text(path)? == "0123456789"
+        assert progress.done.load(.Acquire) == 10
+        assert progress.total.load(.Acquire) == 10
+        assert large is .Err(.TooLarge)
+        assert canceled is .Err(.Canceled)
+    }
+}
+
+test "a worker streams several curl buffers without losing bytes" {
+    provide { std.sys.Host, Curl, actuon_client.fs.Libc, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/large"
+        let body = "0123456789".repeat(32000)
+        let replies: Vec<Vec<u8>> = [actuon_client.loopback.ok(std.bytes.of_str(body))]
+        let got = scope {
+            let client = fork { result_of(try get_public(url, url)) }
+            let _ = actuon_client.loopback.serve(listener, replies)
+            std.tasks.Task.join_ok(move client)
+        }
+        assert got == body
+    }
+}
+
+test "a request sends its headers, keeps to its limit, and does not follow a redirect" {
+    provide { std.sys.Host, actuon_client.web.Curl, actuon_client.fs.Libc, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let (moved, large, heads) = scope {
+            let server = fork { answer(listener, 2) }
+            let moved = try send(http.ClientRequest.get("$base/same").with_bearer("t") ?? http.ClientRequest.get(""))
+            let large = try send_capped(http.ClientRequest.get("$base/d"), 9)
+            (moved, large, std.tasks.Task.join_ok(move server))
+        }
+        assert moved is .Ok(res) && res.status == 302
+        assert large is .Err(.TooLarge)
+        assert std.text.lower(heads[0]).contains("authorization: bearer t\r\n")
+    }
+}
+
+/// One WebSocket peer: it pings, echoes one message, and returns the opcodes it got.
+fn echo(listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let seen: Vec<u8> = []
+    let peer = std.sys.Net.accept(listener) ?? return seen
+    defer std.sys.Net.close_quiet(move peer)
+    let head = read_head(peer) ?? return seen
+    let key = ""
+    for line in head.split("\r\n") {
+        if std.text.lower(line).starts_with("sec-websocket-key:") { key = line[18..].trim() }
+    }
+    std.sys.Net.send(peer, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n") ?? return seen
+    std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_PING, "p", .None)) ?? return seen
+    let rx = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(peer, mut rx) ?? 0) > 0 {
+        // A client frame this short is two bytes, the mask, then the payload.
+        let at: u64 = 0
+        while at + 6 <= rx.len() {
+            let opcode = rx.view_of()[at] & 15
+            let len = (rx.view_of()[at + 1] & 127).to_u64()
+            seen.push(opcode)
+            if opcode == http.WS_OPCODE_TEXT {
+                std.sys.Net.send(peer, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "echo", .None)) ?? return seen
+            }
+            at += 6 + len
+        }
+        rx.clear()
+    }
+    seen
+}
+
+fn open_error(url: str) -> str needs { Net } {
+    try {
+        let ws = ws_open_within(url, "t", 50)?
+        ws_close(move ws)
+        "opened"
+    } catch { err => "$err" }
+}
+
+fn talk(url: str) -> str needs { Net } {
+    try {
+        let ws = ws_open(url, "t")?
+        defer ws_close(move ws)
+        ws_send(mut ws, "hello")?
+        let text = ws_receive(mut ws)?
+        let quiet = try { ws_receive_within(mut ws, 50)? } catch { err => "$err" }
+        "$text, then $quiet"
+    } catch { err => "$err" }
+}
+
+test "a WebSocket sends, receives, answers a ping, and times out when the server is silent" {
+    provide { std.sys.Host, actuon_client.web.Curl, actuon_client.fs.Libc, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/play"
+        let (said, seen) = scope {
+            let server = fork { echo(listener) }
+            let said = talk(url)
+            (said, std.tasks.Task.join_ok(move server))
+        }
+        assert said == "echo, then timed out"
+        assert seen.contains(http.WS_OPCODE_PONG)
+        // Never accepted: the kernel completes the connection, then nothing answers.
+        assert open_error(url) == "timed out"
+    }
+}
+
+test "only a host written as home network skips the address check" {
+    assert home_host("https://evil.example/t.html") == ""
+    assert home_host("http://192.168.0.5/t.html") == "192.168.0.5"
+    assert home_host("http://nas.local/t.html") == "nas.local"
+    for host in ["localhost", "a.localhost", "LOCALHOST.", "nas", "x.internal", "127.1", "0x7f.0.0.1", "0177.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.1.1", "172.16.0.1", "[::1]", "[fe80::1]", "[::ffff:8.8.8.8]", "[bad"] {
+        assert is_private_host(host)
+    }
+    for host in ["example.com", "8.8.8.8", "172.32.0.1", "[2606:4700::1111]"] { assert !is_private_host(host) }
+}
+
+test "url join" {
+    let cases = [
+        ("https://x.y/st/table.html", "head.json", "https://x.y/st/head.json"),
+        ("https://x.y/st/table.html", "./head.json", "https://x.y/st/head.json"),
+        ("https://x.y/st/table.html", "/head.json", "https://x.y/head.json"),
+        ("https://x.y/st/table.html?a=/b", "head.json", "https://x.y/st/head.json"),
+        ("https://x.y", "head.json", "https://x.y/head.json"),
+        ("https://x.y/a/", "https://z/d.json", "https://z/d.json"),
+    ]
+    for (base, ref, want) in cases { assert join(base, ref)? == want }
+    assert (try join("x", "y")) is .Err(.BadUrl)
+}

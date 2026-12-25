@@ -1,0 +1,296 @@
+// `run` mixes and plays from a forked task; the rest of Engine may be called from any other.
+namespace actuon_client.engine
+
+shareable extern service Thread {
+    fn id() -> i32 = "gettid";
+    fn set_realtime(tid: i64, priority: i32, policy: i32) -> bool = "SDL_SetLinuxThreadPriorityAndPolicy";
+    fn set_priority(priority: i32) -> bool = "SDL_SetCurrentThreadPriority";
+}
+
+pub bundle Access = { Thread, actuon_client.alsa.Snd, actuon_client.alsa.Pcm, actuon_client.portaudio.Pa, actuon_client.fs.Libc, std.sys.Clock, std.sys.Fs, std.Log }
+pub bundle Live = { Thread, actuon_client.alsa.Snd, actuon_client.alsa.Pcm.Live, actuon_client.portaudio.Pa, actuon_client.fs.Libc }
+
+const TIME_CRITICAL: i32 = 3
+const SCHED_RR: i32 = 2
+const NULL_FRAMES: u64 = 512
+/// More commands than this waiting means nothing is mixing.
+const MAX_WAITING: u64 = 65536
+
+/// `name` empty takes the system's default. `silent` keeps time without a device.
+@derive(Eq, Show)
+pub struct Device { pub name: str = "", pub frames: u32 = 256, pub silent: bool = false }
+
+struct Inbox { cmds: Vec<actuon_client.mixer.Cmd> = [], trash: actuon_client.mixer.Trash, free_ids: Vec<u64>, device: Device }
+
+pub struct Engine {
+    pub rate: u32
+    /// XDG_RUNTIME_DIR.
+    runtime_dir: str
+    /// The mixing side only ever tries this lock: a busy one leaves the commands for the next block.
+    inbox: std.sync.Mutex<Inbox>
+    /// Of `inbox.device`, so the mixing side sees a change without the lock.
+    device_seq: Atomic<u32>
+    quit: Atomic<bool>
+    /// f32 bits. The key and BGM gains are read when a voice starts, so a change is heard from the next sound.
+    gain: Atomic<u32>
+    key_gain: Atomic<u32>
+    bg_gain: Atomic<u32>
+    /// Counts the commands that move the song clock.
+    epoch: Atomic<u32>
+    /// The epoch the published clock was anchored in.
+    clock_epoch: Atomic<u32>
+    clock_offset_us: Atomic<i64>
+    song_frame: Atomic<i64>
+}
+
+pub fn Engine.new(rate: u32, runtime_dir: str, move device: Device) -> Engine {
+    let one: f32 = 1.0
+    let trash = actuon_client.mixer.Trash { songs: [], sounds: [], ids: [] }
+    // Popped from the end, so low ids go first.
+    let free_ids: Vec<u64> = Vec.from_fn(actuon_client.mixer.UI_SOUNDS, { i => actuon_client.mixer.UI_SOUNDS - 1 - i })
+    Engine {
+        rate,
+        runtime_dir: runtime_dir.clone(),
+        inbox: std.sync.Mutex.new(Inbox { trash, free_ids, device }),
+        device_seq: Atomic.new(0u32),
+        quit: Atomic.new(false),
+        gain: Atomic.new(one.to_bits()),
+        key_gain: Atomic.new(one.to_bits()),
+        bg_gain: Atomic.new(one.to_bits()),
+        epoch: Atomic.new(1u32),
+        clock_epoch: Atomic.new(0u32),
+        clock_offset_us: Atomic.new(0i64),
+        song_frame: Atomic.new(0i64),
+    }
+}
+
+/// `run` ends within a block.
+pub fn Engine.stop(e: Engine) { e.quit.store(true, .Release) }
+
+/// Once `run` has ended.
+pub fn Engine.close(move e: Engine) {
+    let Engine { inbox, .. } = move e
+    let _ = std.sync.Mutex.into_inner(move inbox)
+}
+
+/// Frees what the mixer is done with here, never on the audio task.
+fn Engine.push(e: Engine, move cmd: actuon_client.mixer.Cmd) -> bool {
+    e.inbox.with({ mut b => put(mut b, move cmd) })
+}
+
+fn put(mut b: Inbox, move cmd: actuon_client.mixer.Cmd) -> bool {
+    b.trash.songs.clear()
+    b.trash.sounds.clear()
+    b.free_ids.append_copy(b.trash.ids)
+    b.trash.ids.clear()
+    if b.cmds.len() >= MAX_WAITING { return false }
+    b.cmds.push(move cmd)
+    true
+}
+
+fn Engine.next_epoch(e: Engine) -> u32 { e.epoch.fetch_add(1, .AcqRel) + 1 }
+
+/// Paused at `start_us` until `start`.
+pub fn Engine.load(e: Engine, move song: actuon_client.mixer.Song, start_us: i64) {
+    let _ = e.push(.Load { song: move song, start_frame: actuon_client.mixer.us_to_frames(start_us, e.rate), epoch: e.next_epoch() })
+}
+
+pub fn Engine.start(e: Engine) { let _ = e.push(.Start { epoch: e.next_epoch() }) }
+
+pub fn Engine.pause(e: Engine) { let _ = e.push(.Pause) }
+
+pub fn Engine.seek(e: Engine, us: i64) { let _ = e.push(.Seek { frame: actuon_client.mixer.us_to_frames(us, e.rate), epoch: e.next_epoch() }) }
+
+/// Plays what a session step answered.
+pub fn Engine.cue(e: Engine, cue: actuon_client.session.Cue) {
+    match cue {
+        .Play(sound) => {
+            let s = actuon_client.mixer.Sched.of(sound, e.rate)
+            let _ = e.push(.Play { wav: s.wav, start: s.start, len: s.len })
+        },
+        .Stop(wav) => { let _ = e.push(.StopWav(wav)) },
+        .StopAll => { let _ = e.push(.StopAll) },
+        .Seek(us) => e.seek(us),
+    }
+}
+
+/// Holds a menu sound for `ui_play`. `.None` when every place is taken.
+pub fn Engine.add_sound(e: Engine, move data: Vec<f32>) -> Option<u64> {
+    let id = e.inbox.with({ mut b => (try b.free_ids.pop()).ok() })?
+    if e.push(.AddSound { id, data: move data }) { return .Some(id) }
+    e.inbox.with({ mut b => b.free_ids.push(id) })
+    .None
+}
+
+/// Freed once nothing plays it, so stop its slot first and let it fade.
+pub fn Engine.drop_sound(e: Engine, id: u64) { let _ = e.push(.DropSound(id)) }
+
+pub fn Engine.ui_play(e: Engine, slot: u64, id: u64, repeat: bool, gain: f32) { let _ = e.push(.UiPlay { slot, id, repeat, gain }) }
+
+pub fn Engine.ui_gain(e: Engine, slot: u64, gain: f32) { let _ = e.push(.UiGain { slot, gain }) }
+
+pub fn Engine.ui_stop(e: Engine, slot: u64) { let _ = e.push(.UiStop(slot)) }
+
+pub fn Engine.set_gains(e: Engine, g: actuon_client.mixer.Gains) {
+    e.gain.store(g.master.to_bits(), .Relaxed)
+    e.key_gain.store(g.key.to_bits(), .Relaxed)
+    e.bg_gain.store(g.bg.to_bits(), .Relaxed)
+}
+
+pub fn Engine.gains(e: Engine) -> actuon_client.mixer.Gains {
+    actuon_client.mixer.Gains {
+        master: std.f32.from_bits(e.gain.load(.Relaxed)),
+        key: std.f32.from_bits(e.key_gain.load(.Relaxed)),
+        bg: std.f32.from_bits(e.bg_gain.load(.Relaxed)),
+    }
+}
+
+/// Keeps the rate sounds were decoded at. Not during play: the song clock would jump.
+pub fn Engine.reopen(e: Engine, device: Device) {
+    if e.inbox.with({ mut b => change_device(mut b, device) }) { let _ = e.device_seq.fetch_add(1, .Release) }
+}
+
+fn change_device(mut b: Inbox, device: Device) -> bool {
+    if b.device == device { return false }
+    b.device = device.clone()
+    true
+}
+
+/// False from a load, start or seek until the song's time is known again.
+pub fn Engine.clock_ready(e: Engine) -> bool { e.clock_epoch.load(.Acquire) == e.epoch.load(.Acquire) }
+
+/// `mono_ns` is a std.sys.Clock reading.
+pub fn Engine.to_song_us(e: Engine, mono_ns: u64) -> i64 { (mono_ns / 1000).to_i64() + e.clock_offset_us.load(.Acquire) }
+
+/// The song time to show or judge at, from the mixer's place while the clock is not ready.
+pub fn Engine.song_us(e: Engine) -> i64 needs { std.sys.Clock } {
+    if e.clock_ready() { return e.to_song_us(std.sys.Clock.now()) }
+    e.song_frame.load(.Acquire).saturating_mul(1_000_000) / e.rate.to_i64()
+}
+
+/// The device names to offer. Not while `run` is opening one.
+pub fn output_names() -> Vec<str> needs { actuon_client.alsa.Snd, actuon_client.portaudio.Pa, actuon_client.fs.Libc } {
+    if std.os.target() is .Linux { return actuon_client.alsa.output_names() }
+    actuon_client.portaudio.output_names()
+}
+
+enum Out { Alsa(actuon_client.alsa.Out), Pa { out: actuon_client.portaudio.Out, frames: u64 }, Silent }
+
+/// The mixing task's own; `seq` is the device it plays on.
+struct Feed { m: actuon_client.mixer.Mixer, taken: Vec<actuon_client.mixer.Cmd>, buf: Vec<f32>, seq: u32 = 0 }
+
+/// Blocks until `stop`.
+pub fn Engine.run(e: Engine) needs { Access } {
+    let f = Feed { m: actuon_client.mixer.Mixer.new(e.rate), taken: Vec.with_capacity(4096), buf: Vec.filled(actuon_client.mixer.FEED_MAX * 2, 0.0f32) }
+    let pa_ready = false
+    raise_priority()
+    while !e.quit.load(.Acquire) {
+        f.seq = e.device_seq.load(.Acquire)
+        let device = e.inbox.with({ mut b => b.device.clone() })
+        if !device.silent && !pa_ready {
+            pa_ready = actuon_client.portaudio.Pa.initialize() == 0
+            if !pa_ready { std.Log.warn("PortAudio initialization failed") }
+        }
+        let allow_open = !device.silent && (pa_ready || std.os.target() is .Linux)
+        match move (if !allow_open { Out.Silent } else { e.open(device, pa_ready) }) {
+            .Alsa(o) => e.play_alsa(mut f, move o),
+            .Pa { out, frames } => {
+                while e.goes_on(f) {
+                    e.block(mut f, frames, out.lead_us)
+                    out.write(f.buf.view_of()[0..frames * 2])
+                }
+                out.close()
+            },
+            .Silent => e.play_silent(mut f),
+        }
+    }
+    if pa_ready { let _ = actuon_client.portaudio.Pa.terminate() }
+}
+
+fn Engine.goes_on(e: Engine, f: Feed) -> bool { !e.quit.load(.Acquire) && e.device_seq.load(.Acquire) == f.seq }
+
+/// Mixes each period only once the device has room for it: a block mixed early sits a period in the write.
+fn Engine.play_alsa(e: Engine, mut f: Feed, move opened: actuon_client.alsa.Out) needs { Access } {
+    let o = move opened
+    while e.goes_on(f) {
+        if !o.wait_room() { continue }
+        e.block(mut f, o.period, o.lead_us)
+        o.write(f.buf.view_of()[0..o.period * 2])
+    }
+    o.close()
+}
+
+fn Engine.play_silent(e: Engine, mut f: Feed) needs { std.sys.Clock } {
+    let next = std.sys.Clock.now()
+    while e.goes_on(f) {
+        let now = std.sys.Clock.now()
+        if now < next {
+            std.sys.Clock.sleep(std.time.nanos(next - now))
+            continue
+        }
+        e.block(mut f, NULL_FRAMES, 0)
+        next += NULL_FRAMES * 1_000_000_000 / e.rate.to_u64()
+    }
+}
+
+fn swap_inbox(mut b: Inbox, mut taken: Vec<actuon_client.mixer.Cmd>, mut trash: actuon_client.mixer.Trash) {
+    std.mem.swap(mut b.cmds, mut taken)
+    if b.trash.songs.is_empty() && b.trash.ids.is_empty() { std.mem.swap(mut b.trash, mut trash) }
+}
+
+/// Leaves the next `frames` in `f.buf`.
+fn Engine.block(e: Engine, mut f: Feed, frames: u64, lead_us: i64) needs { std.sys.Clock } {
+    let gains = e.gains()
+    f.m.sweep()
+    let _ = e.inbox.try_with({ mut b => swap_inbox(mut b, mut f.taken, mut f.m.trash) })
+    f.taken.reverse()
+    while (try f.taken.pop()).ok() is .Some(cmd) { f.m.apply(move cmd, gains) }
+    let out = f.buf.slice_mut(0, frames * 2)
+    f.m.mix(mut out, gains)
+    f.m.update_clock((std.sys.Clock.now() / 1000).to_i64(), lead_us, frames)
+    e.song_frame.store(f.m.frame, .Release)
+    e.clock_offset_us.store(f.m.clock_offset_us, .Release)
+    e.clock_epoch.store(if f.m.clock_valid { f.m.epoch } else { 0 }, .Release)
+}
+
+/// SDL's time-critical is only a nice level on Linux, so realtime comes via rtkit.
+fn raise_priority() needs { Thread, std.Log } {
+    if std.os.target() is .Linux {
+        if Thread.set_realtime(Thread.id().to_i64(), TIME_CRITICAL, SCHED_RR) { return }
+        std.Log.warn("audio thread stays non-realtime")
+    }
+    let _ = Thread.set_priority(TIME_CRITICAL)
+}
+
+fn Engine.open(e: Engine, d: Device, pa_ready: bool) -> Out needs { Access } {
+    let frames = std.num.clamp(d.frames, 1, actuon_client.mixer.FEED_MAX.to_u32())
+    if std.os.target() is .Linux { return e.open_linux(d.name, frames, pa_ready) }
+    if !pa_ready { return .Silent }
+    if !d.name.is_empty() {
+        if actuon_client.portaudio.open_named(d.name, e.rate, frames) is .Some(out) { return .Pa { out, frames: frames.to_u64() } }
+        std.Log.warn("audio device \"${d.name}\" did not open, using the default")
+    }
+    if actuon_client.portaudio.open_default(e.rate, frames) is .Some(out) { return .Pa { out, frames: frames.to_u64() } }
+    std.Log.warn("no audio device opened")
+    .Silent
+}
+
+fn Engine.open_linux(e: Engine, name: str, frames: u32, pa_ready: bool) -> Out needs { Access } {
+    let room = actuon_client.mixer.FEED_MAX
+    if !name.is_empty() {
+        if actuon_client.alsa.Out.open(actuon_client.alsa.from_portaudio_name(name), e.rate, frames.to_u64(), room) is .Some(o) { return .Alsa(move o) }
+        std.Log.warn("audio device \"$name\" did not open, using the default")
+    }
+    // PortAudio JACK links only physical ports, so on PipeWire a virtual default sink goes silent; ALSA follows it.
+    let pipewire = !e.runtime_dir.is_empty() && actuon_client.fs.exists(std.path.join(e.runtime_dir, "pipewire-0"))
+    if pa_ready && !pipewire && open_jack(e.rate, frames) is .Some(out) { return out }
+    if actuon_client.alsa.Out.open("default", e.rate, frames.to_u64(), room) is .Some(o) { return .Alsa(move o) }
+    if pa_ready && pipewire && open_jack(e.rate, frames) is .Some(out) { return out }
+    std.Log.warn("no audio device opened")
+    .Silent
+}
+
+fn open_jack(rate: u32, frames: u32) -> Option<Out> needs { actuon_client.portaudio.Pa } {
+    let out = actuon_client.portaudio.open_default_of(actuon_client.portaudio.JACK, rate, frames)?
+    .Some(Out.Pa { out, frames: frames.to_u64() })
+}

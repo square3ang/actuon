@@ -1,0 +1,824 @@
+// Song select: the lists, and what opening a row does.
+namespace actuon_client.ui
+
+@derive(Copy, Eq, Show)
+enum RowKind { Group, Folder, Song, Table, Level, Course, Missing }
+
+struct Row {
+    label: str
+    kind: RowKind = .Song
+    song: Option<actuon_client.db.Song> = .None
+    /// Folder, table and level rows: what to open. Missing rows: the chart's MD5.
+    target: str = ""
+    /// Folder rows: their picture. Missing rows: the table's download link.
+    extra: str = ""
+    id: i64 = 0
+}
+
+@derive(Eq, Show)
+struct Artwork { dir: str, name: str }
+
+fn Artwork.key(image: Artwork) -> str { "${image.dir}\n${image.name}" }
+
+fn Artwork.of(song: actuon_client.db.Song) -> Option<Artwork> {
+    let name = if song.stagefile.is_empty() { song.banner.clone() } else { song.stagefile.clone() }
+    if name.is_empty() { return .None }
+    .Some(Artwork { dir: std.path.parent(song.path) ?? return .None, name })
+}
+
+fn Row.artwork(row: Row) -> Option<Artwork> {
+    if row.song is .Some(song) { return Artwork.of(song) }
+    if row.kind is .Folder && !row.extra.is_empty() { .Some(Artwork { dir: row.target.clone(), name: row.extra.clone() }) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+enum Shelf { Root, Library, Folder, Table, Level, Courses, Favorites, All }
+
+@derive(Copy, Eq, Show)
+enum SelectDrop { None, Sort, Mode, Replay }
+
+/// What the main loop last saw of the running download.
+@derive(Copy)
+struct DownloadView { state: u8 = actuon_client.download.RUNNING, extracting: bool = false, done: u64 = 0, total: u64 = 0 }
+
+/// `lines` is `.None` until the server answers.
+struct Query { title: str, rivals: bool = false, lines: Option<Vec<str>> = .None, failed: bool = false }
+
+struct CardArt { key: str, tex: Option<Texture>, used: u64, at: u64 }
+
+@derive(Eq)
+struct PreviewFile { path: str, from_chart: bool }
+
+const STATUS_MS: u64 = 5000
+
+/// Times out a message line in one place, so none of its many setters has to.
+struct Fade { last: str = "", since: u64 = 0 }
+
+fn Fade.tick(mut f: Fade, mut text: str, now: u64) {
+    if text != f.last {
+        f.last = text.clone()
+        f.since = now
+    } else if !text.is_empty() && now - f.since >= STATUS_MS { text = "" }
+}
+
+struct SelectState {
+    rows: Vec<Row> = []
+    cursor: u64 = 0
+    shelf: Shelf = .Root
+    page_at: u64 = 0
+    page_direction: f32 = 0.0
+    favorites_tab: bool = false
+    tab_from: f32 = 0.0
+    tab_at: u64 = 0
+    table_url: str = ""
+    table_name: str = ""
+    level: str = ""
+    /// Empty means the root.
+    folder: str = ""
+    /// Empty lists every folder.
+    library_root: str = ""
+    search: str = ""
+    searching: bool = false
+    status: str = ""
+    status_fade: Fade = Fade {}
+    autoplay: bool = false
+    sort: u8 = 0
+    /// Charts read so far, while a scan runs.
+    scanning: Option<u32> = .None
+    /// A running scan may already have passed files added since it started.
+    scan_again: bool = false
+    last_scan_ms: u64 = 0
+    download: Option<DownloadView> = .None
+    download_seen: u64 = 0
+    download_moved_ms: u64 = 0
+    tables_busy: bool = false
+    scroll: f32 = 0.0
+    scroll_at_ns: u64 = 0
+    preview_key: str = ""
+    preview_since: u64 = 0
+    preview_checked: bool = true
+    preview: Option<PreviewFile> = .None
+    /// Of the preview last loaded, whose path is `graph_of`.
+    graph: Vec<u32> = []
+    graph_of: str = ""
+    jacket: Option<Texture> = .None
+    jacket_key: str = ""
+    jacket_since: u64 = 0
+    jacket_tried: bool = false
+    jacket_busy: bool = false
+    jacket_old: Option<Texture> = .None
+    jacket_fade_at: u64 = 0
+    logo: Option<Texture> = .None
+    card_art: Vec<CardArt> = []
+    card_busy: bool = false
+    highlight: u64 = 0
+    highlight_at: u64 = 0
+    sheet_at: u64 = 0
+    query: Option<Query> = .None
+    /// Answers to an older question carry an older number.
+    query_id: u64 = 0
+    board: Option<actuon_client.ir.Board> = .None
+    board_sha: str = ""
+    board_since_ms: u64 = 0
+    board_asked: bool = false
+    start_held: bool = false
+    select_held: bool = false
+    /// The 5 key: beatoraja's way to the detail panel from a keyboard.
+    detail_held: bool = false
+    exit_since_ms: u64 = 0
+    start_down_ms: u64 = 0
+    mode_filter: u8 = 0
+    /// Up to `MAX_REPLAYS` newest are offered per chart, as beatoraja's slots.
+    replay_slot: u8 = 0
+    replay_count: Option<(str, u8)> = .None
+    panel_seen: u8 = 0
+    pad_scroll: i32 = 0
+    pad_scroll_at_ms: u64 = 0
+    drop: Drop = Drop {}
+    drop_kind: SelectDrop = .None
+    actions_open: bool = false
+    actions_row: u64 = 0
+    options_open: bool = false
+    options_row: u64 = 0
+    quit_open: bool = false
+}
+
+// Option names in the order of their config values, which are beatoraja's but for HS FIX.
+const RANDOM_NAMES: [str; 10] = ["OFF", "MIRROR", "RANDOM", "R-RANDOM", "S-RANDOM", "SPIRAL", "H-RANDOM", "ALL-SCR", "RANDOM-EX", "S-RANDOM-EX"]
+const GAUGE_NAMES: [str; 6] = ["ASSIST EASY", "EASY", "NORMAL", "HARD", "EX HARD", "HAZARD"]
+const GAS_NAMES: [str; 5] = ["OFF", "CONTINUE", "HARD TO GROOVE", "BEST CLEAR", "SELECT TO UNDER"]
+const HS_NAMES: [str; 5] = ["START", "MAX", "MAIN", "OFF", "MIN"]
+const DOUBLE_NAMES: [str; 4] = ["OFF", "FLIP", "BATTLE", "BATTLE AS"]
+const ALGORITHM_NAMES: [str; 3] = ["COMBO", "DURATION", "LOWEST"]
+const LN_NAMES: [str; 3] = ["LN", "CN", "HCN"]
+// In beatoraja's order: its skins show the sort by this index.
+const SORT_COUNT: u64 = 8
+const SCAN_INTERVAL_MS: u64 = 30_000
+const PREVIEW_EXTS: [str; 4] = ["wav", "ogg", "flac", "mp3"]
+
+@derive(Copy)
+struct ModeFilter { mode: Option<actuon_core.Mode>, skin_index: i64 }
+
+/// In beatoraja's order; its skins number them differently.
+const MODE_FILTERS: [ModeFilter; 6] = [
+    ModeFilter { mode: .None, skin_index: 0 },
+    ModeFilter { mode: .Some(.Beat7), skin_index: 2 },
+    ModeFilter { mode: .Some(.Beat14), skin_index: 4 },
+    ModeFilter { mode: .Some(.Popn9), skin_index: 5 },
+    ModeFilter { mode: .Some(.Beat5), skin_index: 1 },
+    ModeFilter { mode: .Some(.Beat10), skin_index: 3 },
+]
+
+fn mode_label(mode: actuon_core.Mode) -> str {
+    match mode {
+        .Beat7 => "7K",
+        .Beat14 => "14K",
+        .Popn9 => "9K",
+        .Beat5 => "5K",
+        .Beat10 => "10K",
+        .Beat4 => "4K",
+        .Beat6 => "6K",
+    }
+}
+
+fn filter_name(at: u8) -> str { if MODE_FILTERS[at.to_u64()].mode is .Some(m) { mode_label(m) } else { "ALL" } }
+
+/// By index, as the library keeps them.
+const MODES: [actuon_core.Mode; 7] = [.Beat5, .Beat7, .Beat10, .Beat14, .Popn9, .Beat4, .Beat6]
+
+fn mode_name(mode: u8) -> str { if mode.to_u64() < MODES.len() { mode_label(MODES[mode.to_u64()]) } else { "" } }
+
+fn difficulty_name(d: i32) -> str {
+    match d {
+        1 => "Beginner",
+        2 => "Normal",
+        3 => "Hyper",
+        4 => "Another",
+        5 => "Insane",
+        _ => "",
+    }
+}
+
+fn cycle(v: u8, n: u64, dir: i32) -> u8 {
+    let m = n.to_i64()
+    let r = (v.to_i64() + dir.to_i64()) % m
+    (if r < 0 { r + m } else { r }).to_u8()
+}
+
+fn SelectState.song(s: SelectState) -> Option<actuon_client.db.Song> { if s.cursor < s.rows.len() { s.rows[s.cursor].song.clone() } else { .None } }
+
+fn SelectState.on_song(s: SelectState) -> bool { s.cursor < s.rows.len() && s.rows[s.cursor].song.is_some() }
+
+/// -1 shows every mode, as the folder and level counts bind it.
+fn SelectState.filtered_mode(s: SelectState) -> i64 { if MODE_FILTERS[s.mode_filter.to_u64()].mode is .Some(m) { m.index().to_i64() } else { -1 } }
+
+fn App.start_scan(mut a: App) needs { Ticks } {
+    if a.cfg.roots.is_empty() { return }
+    if a.sel.scanning.is_some() {
+        a.sel.scan_again = true
+        return
+    }
+    a.sel.scan_again = false
+    a.sel.scanning = .Some(0)
+    a.sel.last_scan_ms = Ticks.ms()
+    a.wishes.push(.Scan)
+}
+
+fn App.scan_done(mut a: App, changed: bool) needs { Ticks, actuon_client.db.Access, std.Log } {
+    a.sel.scanning = .None
+    a.sel.last_scan_ms = Ticks.ms()
+    if changed { a.reload() }
+    if a.sel.scan_again { a.start_scan() }
+}
+
+fn App.tick_scan(mut a: App) needs { Ticks } { if a.sel.scanning.is_none() && Ticks.ms() - a.sel.last_scan_ms > SCAN_INTERVAL_MS { a.start_scan() } }
+
+fn App.start_table_fetch(mut a: App, urls: Vec<str>) {
+    if a.sel.tables_busy { return }
+    if urls.is_empty() {
+        a.sel.status = a.g.tr("No tables yet. Add one in Settings, Tables.")
+        return
+    }
+    a.sel.tables_busy = true
+    a.sel.status = a.g.tr("Updating tables...")
+    a.wishes.push(.Tables(urls.clone()))
+}
+
+fn App.tables_done(mut a: App, failed: u64, total: u64) needs { actuon_client.db.Access, std.Log } {
+    a.sel.tables_busy = false
+    a.sel.status = if failed == 0 { a.g.tr("Tables updated") } else { a.g.fill("{d} of {d} tables failed to load", ["$failed", "$total"]) }
+    if a.scene is .Settings { a.set.message = a.sel.status.clone() }
+    a.reload()
+}
+
+fn App.reload(mut a: App) needs { actuon_client.db.Access, std.Log } {
+    // A rescan may have added or removed the room's chart.
+    a.versus.chart_checked = .None
+    a.sel.rows = match try a.build_rows() {
+        .Ok(rows) => rows,
+        .Err(err) => {
+            std.Log.error("list failed: $err")
+            []
+        },
+    }
+    a.sel.replay_count = .None
+    if a.sel.cursor >= a.sel.rows.len() { a.sel.cursor = a.sel.rows.len().saturating_sub(1) }
+}
+
+fn order_by(sort: u8) -> str {
+    match sort {
+        1 => " ORDER BY s.artist, s.title",
+        2 => " ORDER BY s.max_bpm, s.title",
+        3 => " ORDER BY s.length_ms, s.title",
+        4 => " ORDER BY CAST(s.level AS INTEGER), s.title",
+        5 => " ORDER BY ${actuon_client.db.LAMP} DESC, s.title",
+        6 => " ORDER BY COALESCE(c.ex,0) DESC, s.title",
+        // Charts never played have no miss count: they go last.
+        7 => " ORDER BY COALESCE(c.min_bp,-1)<0, c.min_bp, s.title",
+        _ => " ORDER BY s.title, s.difficulty",
+    }
+}
+
+/// U+3000 is how Japanese keyboards type a space.
+fn words_of(search: str) -> Vec<str> { search.replace("\u{3000}", " ").replace("\t", " ").split(" ").filter({ w => !w.is_empty() }) }
+
+fn like_pattern(word: str, anywhere: bool) -> str {
+    let inner = actuon_client.db.like_prefix(word)
+    if anywhere { "%$inner" } else { inner }
+}
+
+struct Search { sql: str, args: Vec<actuon_client.db.Arg> }
+
+/// `mode` -1 finds every mode.
+fn search_of(text: str, sort: u8, mode: i64) -> Search {
+    let words = words_of(text)
+    let args: Vec<actuon_client.db.Arg> = []
+    let tests: Vec<str> = []
+    for w in words {
+        args.push(.Text(like_pattern(w, true)))
+        let n = args.len()
+        let columns: Vec<str> = []
+        for col in ["title", "subtitle", "artist", "subartist", "genre"] { columns.push("(s.$col<>'' AND fold(s.$col) LIKE (SELECT fold(?$n)) ESCAPE '\\')") }
+        tests.push("(${std.text.join(columns, " OR ")})")
+    }
+    if mode >= 0 {
+        args.push(.Int(mode))
+        tests.push("s.mode=?${args.len()}")
+    }
+    let order = order_by(sort)
+    if sort == 0 {
+        // The whole query opening a title ranks first.
+        args.push(.Text(like_pattern(std.text.join(words, " "), false)))
+        order = " ORDER BY fold(s.title) LIKE (SELECT fold(?${args.len()})) ESCAPE '\\' DESC, s.title, s.difficulty"
+    }
+    Search { sql: "${actuon_client.db.SONG_SELECT} WHERE ${std.text.join(tests, " AND ")}$order LIMIT 2000", args }
+}
+
+fn read_rows(db: actuon_client.db.Db, sql: str, args: Vec<actuon_client.db.Arg>) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    let rows: Vec<Row> = []
+    while st.next()? {
+        let song = actuon_client.db.read_song(st)
+        rows.push(Row { label: song.title.clone(), song: .Some(song) })
+    }
+    rows
+}
+
+fn find_song(db: actuon_client.db.Db, column: str, hash: str) -> Option<actuon_client.db.Song> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    if hash.is_empty() { return .None }
+    let st = db.prepare("${actuon_client.db.SONG_SELECT} WHERE s.$column=?1 LIMIT 1", [.Text(hash.clone())])?
+    defer st.finalize()
+    if st.next()? { .Some(actuon_client.db.read_song(st)) } else { .None }
+}
+
+fn root_name(root: str) -> str { std.path.file_name(root) ?? root }
+
+fn App.root_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let rows: Vec<Row> = []
+    let roots = actuon_client.db.outer_roots(a.cfg.roots)
+    // Without folders, scores imported or left from removed folders still have a place.
+    if roots.is_empty() { rows.push(Row { label: a.g.tr("Library"), kind: .Group }) }
+    for r in roots { rows.push(Row { label: root_name(r), kind: .Group, target: r.clone() }) }
+    rows.push(Row { label: a.g.tr("All songs"), kind: .Group, id: 3 })
+    rows.push(Row { label: a.g.tr("Favorites"), kind: .Group, id: 2 })
+    let st = a.db.prepare("SELECT url,name FROM bms_table ORDER BY name")?
+    defer st.finalize()
+    while st.next()? { rows.push(Row { label: st.text(1), kind: .Table, target: st.text(0) }) }
+    rows.push(Row { label: a.g.tr("Courses"), kind: .Group, id: 1 })
+    rows
+}
+
+fn App.library_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let root = a.sel.library_root.clone()
+    // The separator keeps /mnt/bms from also listing /mnt/bms2.
+    let under = if !root.is_empty() && actuon_client.fs.is_sep(root.byte(root.len() - 1)) { root.clone() } else { "$root${if std.os.windows() { "\\" } else { "/" }}" }
+    let st = a.db.prepare("SELECT folder, MIN(title), COUNT(*), COALESCE(MAX(NULLIF(stagefile,'')),MAX(banner)) FROM song WHERE (?1='' OR folder=?1 OR folder LIKE ?2 ESCAPE '\\') AND (?3<0 OR mode=?3) GROUP BY folder ORDER BY MIN(title)",
+        [.Text(root), .Text(actuon_client.db.like_prefix(under)), .Int(a.sel.filtered_mode())])?
+    defer st.finalize()
+    let rows: Vec<Row> = []
+    while st.next()? { rows.push(Row { label: "${st.text(1)}  (${st.int(2)})", kind: .Folder, target: st.text(0), extra: st.text(3) }) }
+    rows
+}
+
+fn App.song_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let want = a.sel.filtered_mode()
+    let args: Vec<actuon_client.db.Arg> = [.Int(want)]
+    let filter = match a.sel.shelf {
+        .Folder => {
+            args.push(.Text(a.sel.folder.clone()))
+            " AND s.folder=?2"
+        },
+        .Favorites => " AND s.sha256 IN (SELECT sha256 FROM favorite) GROUP BY s.sha256",
+        _ => "",
+    }
+    read_rows(a.db, "${actuon_client.db.SONG_SELECT} WHERE (?1<0 OR s.mode=?1)$filter${order_by(a.sel.sort)}", args)?
+}
+
+fn App.table_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    // A chart missing from the library has no mode, and the level list shows it under every filter.
+    let st = a.db.prepare(r#"
+SELECT t.level, COUNT(*) FROM table_song t WHERE t.url=?1 AND (?2<0 OR COALESCE(
+ (SELECT s.mode FROM song s WHERE t.md5<>'' AND s.md5=t.md5 LIMIT 1),
+ (SELECT s.mode FROM song s WHERE t.sha256<>'' AND s.sha256=t.sha256 LIMIT 1),
+ ?2)=?2)
+ GROUP BY t.level ORDER BY MIN(t.ord)
+"#, [.Text(a.sel.table_url.clone()), .Int(a.sel.filtered_mode())])?
+    defer st.finalize()
+    let rows: Vec<Row> = []
+    while st.next()? { rows.push(Row { label: a.g.fill("Level {s}  ({d})", [st.text(0), "${st.int(1)}"]), kind: .Level, target: st.text(0) }) }
+    rows
+}
+
+fn App.level_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let symbol = a.db.find_text("SELECT COALESCE(symbol,'') FROM bms_table WHERE url=?1", [.Text(a.sel.table_url.clone())])? ?? ""
+    let want = a.sel.filtered_mode()
+    let st = a.db.prepare("SELECT md5,sha256,title,zip_url FROM table_song WHERE url=?1 AND level=?2 ORDER BY ord", [.Text(a.sel.table_url.clone()), .Text(a.sel.level.clone())])?
+    defer st.finalize()
+    let rows: Vec<Row> = []
+    while st.next()? {
+        let found = find_song(a.db, "md5", st.text(0))?
+        if found is .None { found = find_song(a.db, "sha256", st.text(1))? }
+        let .Some(song) = found else {
+            rows.push(Row { label: st.text(2), kind: .Missing, target: st.text(0), extra: st.text(3) })
+            continue
+        }
+        if want >= 0 && song.mode.to_i64() != want { continue }
+        // Inside a table, show that table's level even when another table lists the chart too.
+        rows.push(Row { label: song.title.clone(), song: .Some(actuon_client.db.Song { table_level: "$symbol${a.sel.level}", ..song }) })
+    }
+    rows
+}
+
+fn App.course_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let st = a.db.prepare("SELECT c.id,c.name,t.name FROM course c LEFT JOIN bms_table t ON t.url=c.table_url ORDER BY t.name,c.id")?
+    defer st.finalize()
+    let rows: Vec<Row> = []
+    while st.next()? { rows.push(Row { label: "${st.text(2)}: ${st.text(1)}", kind: .Course, id: st.int(0) }) }
+    rows
+}
+
+fn App.build_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    if !words_of(a.sel.search).is_empty() {
+        let q = search_of(a.sel.search, a.sel.sort, a.sel.filtered_mode())
+        return read_rows(a.db, q.sql, q.args)?
+    }
+    match a.sel.shelf {
+        .Root => a.root_rows()?,
+        .Library => a.library_rows()?,
+        .Folder | .All | .Favorites => a.song_rows()?,
+        .Table => a.table_rows()?,
+        .Level => a.level_rows()?,
+        .Courses => a.course_rows()?,
+    }
+}
+
+fn App.go(mut a: App, shelf: Shelf) needs { Ticks, actuon_client.db.Access, std.Log } {
+    if a.sel.shelf != shelf {
+        a.sel.page_at = Ticks.ms()
+        a.sel.page_direction = 1.0
+    }
+    a.sel.shelf = shelf
+    a.sel.cursor = 0
+    a.reload()
+}
+
+fn App.back_to(mut a: App, shelf: Shelf) needs { Ticks, actuon_client.db.Access, std.Log } {
+    let from = a.sel.shelf
+    a.go(shelf)
+    a.sel.page_direction = -1.0
+    for i in 0..a.sel.rows.len() {
+        if a.sel.opened(a.sel.rows[i], from) {
+            a.sel.cursor = i
+            return
+        }
+    }
+}
+
+/// Whether `row` is the one that led to `shelf`.
+fn SelectState.opened(s: SelectState, row: Row, shelf: Shelf) -> bool {
+    match shelf {
+        .Root => false,
+        .Favorites => row.kind is .Group && row.id == 2,
+        .All => row.kind is .Group && row.id == 3,
+        .Library => row.kind is .Group && row.id == 0 && row.target == s.library_root,
+        .Courses => row.kind is .Group && row.id == 1,
+        .Folder => row.kind is .Folder && row.target == s.folder,
+        .Table => row.kind is .Table && row.target == s.table_url,
+        .Level => row.kind is .Level && row.target == s.level,
+    }
+}
+
+fn App.open_song_folder(mut a: App, folder: str) needs { Ticks, actuon_client.db.Access, std.Log } {
+    // A folder opened from a chart: going back must land in the library folder that holds it.
+    if !a.sel.library_root.is_empty() && !actuon_client.db.holds(a.sel.library_root, folder) {
+        // Only the roots that have a row: a root inside another has none to go back to.
+        a.sel.library_root = ""
+        for r in actuon_client.db.outer_roots(a.cfg.roots) { if actuon_client.db.holds(r, folder) { a.sel.library_root = r.clone() } }
+    }
+    a.sel.folder = folder.clone()
+    // A search would keep listing its matches in place of the folder that was asked for.
+    a.sel.search = ""
+    a.go(.Folder)
+}
+
+fn App.start_search(mut a: App) needs { Window } {
+    a.sel.searching = true
+    a.start_text(a.sel.search.clone())
+}
+
+fn App.clear_search(mut a: App) needs { Window, actuon_client.db.Access, std.Log } {
+    a.sel.searching = false
+    a.stop_text()
+    a.text = ""
+    a.sel.search = ""
+    a.reload()
+}
+
+fn App.open_row(mut a: App) needs { Ui } {
+    if a.sel.cursor >= a.sel.rows.len() { return }
+    let row = a.sel.rows[a.sel.cursor].clone()
+    if row.song is .Some(song) { return if a.versus.picking { a.pick_chart(song) } else { a.start_song(song) } }
+    match row.kind {
+        .Folder => a.open_song_folder(row.target),
+        .Group => {
+            if row.id == 0 { a.sel.library_root = row.target.clone() }
+            a.go(if row.id == 1 { .Courses } else if row.id == 2 { .Favorites } else if row.id == 3 { .All } else { .Library })
+        },
+        .Table => {
+            a.sel.table_url = row.target.clone()
+            a.sel.table_name = row.label.clone()
+            a.go(.Table)
+        },
+        .Level => {
+            a.sel.level = row.target.clone()
+            a.go(.Level)
+        },
+        .Course => if !a.versus.picking { a.start_course(row.id) },
+        .Missing => a.start_download(row),
+        .Song => {},
+    }
+}
+
+fn App.go_back(mut a: App) needs { Ticks, actuon_client.db.Access, std.Log } {
+    if !a.sel.search.is_empty() {
+        a.sel.search = ""
+        return a.reload()
+    }
+    match a.sel.shelf {
+        .Root => if a.versus.picking { a.stop_picking() } else {
+            a.sel.quit_open = true
+            a.sel.pad_scroll = 0
+        },
+        .Library | .Courses | .Table | .Favorites | .All => a.back_to(.Root),
+        .Folder => a.back_to(.Library),
+        .Level => a.back_to(.Table),
+    }
+}
+
+fn App.start_download(mut a: App, row: Row) needs { Ticks } {
+    if a.sel.download.is_some() {
+        a.sel.status = a.g.tr("A download is already running")
+        return
+    }
+    // A finished download stays a missing row until the scan lists it; this would fetch it again.
+    if a.sel.scanning.is_some() {
+        a.sel.status = a.g.tr("Wait for the library scan to finish")
+        return
+    }
+    if a.cfg.roots.is_empty() {
+        a.sel.status = a.g.tr("Add a library folder first")
+        return
+    }
+    let from_config = !a.cfg.download_url.is_empty() && !row.target.is_empty()
+    let url = if from_config { actuon_client.download.expand(a.cfg.download_url, row.target) } else { row.extra.clone() }
+    if url.is_empty() {
+        a.sel.status = a.g.tr("No download source for this chart")
+        return
+    }
+    a.sel.status = a.g.tr("Downloading...")
+    a.sel.download = .Some(DownloadView {})
+    a.sel.download_seen = 0
+    a.sel.download_moved_ms = Ticks.ms()
+    // A table's song link counts as chosen only on the host of the table the player added.
+    a.wishes.push(.Download { own_url: if from_config { url.clone() } else { a.sel.table_url.clone() }, url, id: row.target.clone() })
+}
+
+const DOWNLOAD_STALL_MS: u64 = 30_000
+
+fn App.tick_download(mut a: App) needs { Ticks } {
+    let .Some(d) = a.sel.download else { return }
+    if d.state != actuon_client.download.RUNNING {
+        a.sel.download = .None
+        let done = d.state == actuon_client.download.DONE
+        a.sel.status = if done { a.g.tr("Download finished") } else { a.g.tr("Download failed") }
+        if done { a.start_scan() }
+        return
+    }
+    if d.extracting {
+        a.sel.status = a.g.tr("Extracting...")
+        return
+    }
+    let now = Ticks.ms()
+    if d.done != a.sel.download_seen {
+        a.sel.download_seen = d.done
+        a.sel.download_moved_ms = now
+    } else if now - a.sel.download_moved_ms > DOWNLOAD_STALL_MS {
+        a.sel.status = a.g.tr("Download stalled: the server stopped sending")
+        a.sel.download = .None
+        a.wishes.push(.DropDownload)
+        return
+    }
+    a.sel.status = actuon_client.download.progress_text(d.done, d.total)
+}
+
+/// The table a level row was opened from, as `level_rows` gives its level; otherwise the first, as `SONG_SELECT` does.
+fn App.table_name_of(a: App, song: actuon_client.db.Song) -> str needs { actuon_client.db.Access } {
+    let open = if a.sel.shelf is .Level && a.sel.search.is_empty() { a.sel.table_url.clone() } else { "" }
+    let found = try a.db.find_text("SELECT b.name FROM table_song t JOIN bms_table b ON b.url=t.url WHERE (t.md5=?1 AND t.md5<>'') OR (t.sha256=?2 AND t.sha256<>'') ORDER BY b.url=?3 DESC, b.name LIMIT 1", [.Text(song.md5.clone()), .Text(song.sha256.clone()), .Text(open)])
+    if found is .Ok(value) { value ?? "" } else { "" }
+}
+
+fn replay_slot(slot: u8, replays: u8) -> u8 { std.num.min(slot, std.num.max(replays, 1) - 1) }
+
+const REPLAY_MODE: str = "ln_mode=CASE WHEN EXISTS(SELECT 1 FROM song WHERE sha256=?1 AND has_open_ln) THEN (SELECT ln_mode FROM temp.play_setting) ELSE 0 END"
+
+/// Cached: this runs every frame, and replays only arrive through a play, after which rows reload.
+fn App.replays_of(mut a: App, sha256: str) -> u8 needs { actuon_client.db.Access, std.Log } {
+    if a.sel.replay_count is .Some(known) && known.0 == sha256 { return known.1 }
+    let n = match try a.db.find_int("SELECT COUNT(*) FROM replay WHERE sha256=?1 AND $REPLAY_MODE", [.Text(sha256.clone())]) {
+        .Ok(count) => std.num.min(count ?? 0, actuon_client.db.MAX_REPLAYS.to_i64()).to_u8(),
+        .Err(err) => {
+            std.Log.error("replay count failed: $err")
+            0
+        },
+    }
+    a.sel.replay_count = .Some((sha256.clone(), n))
+    a.sel.replay_slot = replay_slot(a.sel.replay_slot, n)
+    n
+}
+
+@derive(Copy, Eq, Show)
+struct NoReplay {}
+
+/// Slot 0 is the newest.
+fn App.load_replay(a: App, sha256: str, slot: u8) -> actuon_core.Replay needs { actuon_client.db.Access } fails { NoReplay, actuon_client.db.DbError, actuon_core.ReplayError } {
+    let st = a.db.prepare("SELECT data FROM replay WHERE sha256=?1 AND $REPLAY_MODE ORDER BY date DESC, id DESC LIMIT 1 OFFSET ?2", [.Text(sha256.clone()), .Int(slot.to_i64())])?
+    defer st.finalize()
+    if !st.next()? { fail NoReplay {} }
+    actuon_core.decode_replay(st.blob(0))?
+}
+
+fn App.next_replay(mut a: App) needs { actuon_client.db.Access, std.Log } {
+    let .Some(song) = a.sel.song() else { return }
+    a.step_replay(song.sha256, 1)
+    a.sfx(.Adjust)
+}
+
+fn App.step_replay(mut a: App, sha256: str, dir: i32) needs { actuon_client.db.Access, std.Log } {
+    let replays = a.replays_of(sha256)
+    a.sel.replay_slot = if replays == 0 { 0 } else { cycle(a.sel.replay_slot, replays.to_u64(), dir) }
+}
+
+fn App.play_replay(mut a: App, song: actuon_client.db.Song) needs { Ui } {
+    if a.load.busy { return }
+    let replays = a.replays_of(song.sha256)
+    if replays == 0 {
+        a.sel.status = a.g.tr("No replay in this slot")
+        return
+    }
+    a.sel.replay_slot = replay_slot(a.sel.replay_slot, replays)
+    let r = a.load_replay(song.sha256, a.sel.replay_slot) ?? {
+            std.Log.error("replay load failed")
+            a.sel.status = a.g.tr("Could not read this replay")
+            return
+    }
+    let start = a.song_start(song)
+    start.params.rec = r.clone()
+    start.params.replay = .Some(r)
+    start.params.assist = actuon_client.config.Assist {}
+    start.params.autoplay = false
+    start.params.judge_offset_us = 0
+    start.decide = true
+    a.start_play(start)
+}
+
+fn App.start_song(mut a: App, song: actuon_client.db.Song) needs { Ui } { a.start_play(Start { decide: true, ..a.song_start(song) }) }
+
+/// Everyone's seed is the same, only LN mode ranks, and no decide screen holds up the shared clock.
+fn App.start_versus(mut a: App, song: actuon_client.db.Song, seed: u64) needs { Ui } {
+    let start = a.song_start(song)
+    start.params.rec.seed = seed
+    start.params.autoplay = false
+    start.params.rec.ln_mode = .Ln
+    // Every player's round is ranked, so none of it may go unsaved.
+    start.params.assist = actuon_client.config.Assist {}
+    a.start_play(start)
+}
+
+fn App.start_practice(mut a: App, section: actuon_client.session.Practice) needs { Ui } {
+    let .Some(song) = a.sel.song() else { return }
+    // A section's times only mean something on the chart they were set for.
+    if song.sha256 != a.practice.sha256 { return }
+    let start = a.song_start(song)
+    start.params.practice = .Some(section)
+    start.params.autoplay = false
+    start.record = false
+    a.start_play(start)
+}
+
+fn App.song_start(a: App, song: actuon_client.db.Song) -> Start needs { Ticks, actuon_client.db.Access } {
+    Start {
+        params: actuon_client.session.Params {
+            path: song.path.clone(),
+            rec: a.cfg.play_options(Ticks.ns()),
+            assist: a.cfg.assist_of(),
+            autoplay: a.sel.autoplay,
+            judge_offset_us: a.cfg.judge_offset_ms.to_i64() * 1000,
+        },
+        table_name: a.table_name_of(song),
+        table_level: song.table_level.clone(),
+    }
+}
+
+fn App.toggle_favorite(mut a: App, song: actuon_client.db.Song) needs { actuon_client.db.Access, std.Log } {
+    a.sel.status = match try actuon_client.db.toggle_favorite(a.db, song.sha256) {
+        .Ok(on) => if on { a.g.tr("Added to favorites") } else { a.g.tr("Removed from favorites") },
+        .Err(err) => {
+            std.Log.error("favorite not saved: $err")
+            a.g.tr("Could not save the favorite")
+        },
+    }
+    a.reload()
+}
+
+fn chart_page_url(ir_url: str, sha256: str) -> str { "$ir_url/charts/$sha256" }
+
+fn App.open_chart_page(mut a: App) needs { Ui } {
+    let .Some(song) = a.sel.song() else { return a.open_ranking() }
+    if a.cfg.ir_url.is_empty() { return a.open_ranking() }
+    if !App.open_url(chart_page_url(a.cfg.ir_url, song.sha256)) { a.sel.status = a.g.tr("Could not open the browser") }
+}
+
+fn App.ask(mut a: App, title: str, path: str, body: Option<str> = .None, rivals: bool = false) {
+    a.sel.query_id += 1
+    a.sel.query = .Some(Query { title: title.clone(), rivals })
+    a.wishes.push(.Query { id: a.sel.query_id, path: path.clone(), body: body.clone() })
+}
+
+fn App.open_ranking(mut a: App) needs { actuon_client.db.Access, std.Log } {
+    if a.cfg.ir_url.is_empty() || a.sel.cursor >= a.sel.rows.len() {
+        a.sel.status = a.g.tr("Set an IR server in settings first")
+        return
+    }
+    let row = a.sel.rows[a.sel.cursor].clone()
+    // With a token the list narrows to rivals only when asked: full ranking is the default view.
+    if row.song is .Some(song) { return a.ask(a.g.tr("Ranking"), "/scores/${song.sha256}?limit=50") }
+    if !(row.kind is .Level | .Table) { return }
+    match try a.table_charts(row) {
+        .Ok(hashes) => a.ask(a.g.tr("Table standings"), "/table-ranking", .Some("{\"sha256\":${std.json.encode(hashes)}}")),
+        .Err(err) => std.Log.error("table charts not read: $err"),
+    }
+}
+
+fn App.table_charts(a: App, row: Row) -> Vec<str> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let args: Vec<actuon_client.db.Arg> = if row.kind is .Level { [.Text(a.sel.table_url.clone()), .Text(row.target.clone())] } else { [.Text(row.target.clone())] }
+    let level = if row.kind is .Level { " AND t.level=?2" } else { "" }
+    let st = a.db.prepare("SELECT DISTINCT s.sha256 FROM table_song t JOIN song s ON (s.md5=t.md5 AND t.md5<>'') OR (s.sha256=t.sha256 AND t.sha256<>'') WHERE t.url=?1$level", args)?
+    defer st.finalize()
+    let out: Vec<str> = []
+    while st.next()? { out.push(st.text(0)) }
+    out
+}
+
+/// A play or a sign-in changes the ranking.
+fn App.drop_board(mut a: App) {
+    a.sel.board = .None
+    a.select_state.board = .None
+    a.sel.board_sha = ""
+    a.sel.board_asked = false
+}
+
+/// The ranking waits for the cursor to rest, so scrolling past charts asks the server nothing.
+const BOARD_DELAY_MS: u64 = 400
+
+/// Only when signed in, so browsing tells no server what is in the library before that.
+fn App.tick_board(mut a: App, now_ms: u64) {
+    let sha = if !a.signed_in() { "" } else if a.sel.song() is .Some(song) { song.sha256 } else { "" }
+    if sha != a.sel.board_sha {
+        a.drop_board()
+        a.sel.board_sha = sha
+        a.sel.board_since_ms = now_ms
+        return
+    }
+    if std.mem.take(mut a.sel.board) is .Some(b) {
+        if b.page_wanted() is .Some(offset) { a.wishes.push(.BoardPage { sha256: sha.clone(), offset, result: false }) }
+        a.sel.board = .Some(b)
+    }
+    if sha.is_empty() || a.sel.board_asked || now_ms - a.sel.board_since_ms < BOARD_DELAY_MS { return }
+    a.sel.board_asked = true
+    a.wishes.push(.Board(sha))
+}
+
+fn find_preview(song: actuon_client.db.Song) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(song.path) ?? return .None
+    if !song.preview.is_empty() && actuon_client.fs.resolve_asset(dir, song.preview, PREVIEW_EXTS) is .Some(p) { return .Some(p) }
+    let entries = (try actuon_client.fs.list(dir)).ok()?
+    for e in entries { if !e.is_dir && actuon_client.preview.is_preview_file(e.name, PREVIEW_EXTS) { return .Some(std.path.join(dir, e.name)) } }
+    .None
+}
+
+fn App.update_preview(mut a: App) needs { Ticks, std.sys.Fs } {
+    let now = Ticks.ms()
+    let song = a.sel.song()
+    let chart = if song is .Some(s) { s.path.clone() } else { "" }
+    if chart != a.sel.preview_key {
+        a.sel.preview_key = chart
+        a.sel.preview_since = now
+        a.sel.preview_checked = false
+    }
+    // Longer than a held key's repeat, so scrolling still never touches the disk.
+    if a.sel.preview_checked || now - a.sel.preview_since < 150 { return }
+    a.sel.preview_checked = true
+    a.sel.preview = .None
+    if song is .Some(s) {
+        // A chart with no preview of its own gets one mixed from its sounds.
+        a.sel.preview = .Some(if find_preview(s) is .Some(path) { PreviewFile { path, from_chart: false } } else { PreviewFile { path: s.path.clone(), from_chart: true } })
+    }
+}
+
+/// Scores are kept per LN mode, so the list shows the new mode's.
+fn App.set_ln_mode(mut a: App, mode: u8) needs { actuon_client.db.Access, std.Log } {
+    a.cfg.ln_mode = mode
+    if (try actuon_client.db.set_ln_mode(a.db, mode)) is .Err(err) { std.Log.error("LN mode not applied to scores: $err") }
+    a.sel.replay_slot = 0
+    a.reload()
+}
+
+/// The BGA setting's three states, as beatoraja's ON, AUTO, OFF.
+fn cycle_bga(mut cfg: actuon_client.config.Config, dir: i32) {
+    let now: u8 = if !cfg.bga { 2 } else if cfg.bga_auto { 1 } else { 0 }
+    let next = cycle(now, 3, dir)
+    cfg.bga = next != 2
+    cfg.bga_auto = next == 1
+}

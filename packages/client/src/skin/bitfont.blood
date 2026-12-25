@@ -1,0 +1,259 @@
+// LR2 fonts and AngelCode BMFonts, text and binary.
+namespace actuon_client.bitfont
+
+const MAX_FILE: u64 = 16_777_216
+const MAX_PAGES: u64 = 256
+/// A skin file can name the same big font over and over.
+pub const MAX_FONTS: u32 = 64
+const MAX_CODE: i64 = 0x10ffff
+
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub page: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub x_offset: f32 = 0.0
+    pub y_offset: f32 = 0.0
+    pub advance: f32 = 0.0
+}
+
+pub struct BitmapFont {
+    pub size: f32 = 0.0
+    /// .lr2font only, in skin pixels.
+    pub margin: f32 = 0.0
+    /// LR2 stretches each glyph to the text's height and squeezes the line into its width.
+    pub lr2: bool = false
+    pub pages: Vec<Option<str>> = []
+    /// Where `pages` start among the skin's images.
+    pub first_tex: i32 = 0
+    glyphs: Map<u32, Glyph> = Map.new()
+    /// BMFont only: first code point << 32 | second.
+    kerning: Map<u64, f32> = Map.new()
+}
+
+pub fn BitmapFont.glyph(f: BitmapFont, code: u32) -> Option<Glyph> { f.glyphs.lookup(code) }
+
+pub fn BitmapFont.kern(f: BitmapFont, prev: Option<u32>, code: u32) -> f32 {
+    if prev is .Some(p) { f.kerning.lookup(p.to_u64() << 32 | code.to_u64()) ?? 0.0 } else { 0.0 }
+}
+
+pub fn BitmapFont.measure(f: BitmapFont, s: str, scale: f32) -> f32 {
+    let w: f32 = 0.0
+    let prev: Option<u32> = .None
+    for c in s.chars() {
+        let .Some(g) = f.glyph(c) else { continue }
+        w += (f.kern(prev, c) + g.advance) * scale + f.margin
+        prev = .Some(c)
+    }
+    w
+}
+
+fn BitmapFont.has_page(f: BitmapFont, id: i64) -> bool { id >= 0 && id < f.pages.len().to_i64() && f.pages[id.to_u64()].is_some() }
+
+fn BitmapFont.set_page(mut f: BitmapFont, mut walk: actuon_client.skin_files.Walk, id: i64, name: str) needs { std.sys.Fs } {
+    if id < 0 || id >= MAX_PAGES.to_i64() { return }
+    while f.pages.len() <= id.to_u64() { f.pages.push(.None) }
+    let rel = actuon_client.skin_files.slashes(name)
+    f.pages[id.to_u64()] = if actuon_client.skin_files.outside(rel) { .None } else { walk.find(rel) }
+}
+
+fn BitmapFont.checked(move f: BitmapFont) -> Option<BitmapFont> { if f.size <= 0.0 || f.glyphs.is_empty() { .None } else { .Some(f) } }
+
+/// LR2 numbers a glyph by its Shift-JIS code with the gaps closed.
+fn lr2_code(code: i64) -> Option<u32> {
+    if code < 0 || code > 0xffff { return .None }
+    let v = if code >= 256 { (code + (if code >= 8127 { 49281 } else { 32832 })).to_u64() & 0xffff } else { code.to_u64() }
+    let sjis: Vec<u8> = if code >= 256 { [(v >> 8).to_u8(), (v & 0xff).to_u8()] } else { [v.to_u8()] }
+    for c in actuon_core.decode_text(sjis, .Sjis).chars() { return .Some(c) }
+    .None
+}
+
+fn int(s: str) -> i64 { std.num.parse_i64(s.trim()) ?? 0 }
+
+fn field(f: [str], i: u64) -> f32 { (if i < f.len() { int(f[i]) } else { 0 }).to_f32() }
+
+fn parse_lr2(text: str, dir: str) -> Option<BitmapFont> needs { std.sys.Fs } {
+    let font = BitmapFont { lr2: true }
+    let walk = actuon_client.skin_files.Walk.new(dir)
+    for line in text.lines() {
+        if !line.starts_with("#") { continue }
+        let f = line.trim().split(",")
+        if f[0] == "#S" { font.size = field(f, 1) }
+        if f[0] == "#M" { font.margin = field(f, 1) }
+        if f[0] == "#T" && f.len() > 2 { font.set_page(mut walk, int(f[1]), f[2]) }
+        if f[0] != "#R" || f.len() < 7 || !font.has_page(int(f[2])) { continue }
+        let glyph = Glyph { page: int(f[2]).to_u64(), x: field(f, 3), y: field(f, 4), w: field(f, 5), h: field(f, 6), advance: field(f, 5) }
+        // LR2's wave dash stands for both of the characters it is confused with.
+        if int(f[1]) == 288 {
+            font.glyphs.insert(0x301c, glyph)
+            font.glyphs.insert(0xff5e, glyph)
+        } else if lr2_code(int(f[1])) is .Some(c) {
+            font.glyphs.insert(c, glyph)
+        }
+    }
+    BitmapFont.checked(font)
+}
+
+/// The key=value pairs of a BMFont line; a quoted value may hold spaces.
+fn pairs(line: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && line.byte(i) == ' ' { i += 1 }
+        let start = i
+        while i < line.len() && line.byte(i) != ' ' && line.byte(i) != '=' { i += 1 }
+        if i >= line.len() || line.byte(i) != '=' { continue }
+        let key = line[start..i].clone()
+        i += 1
+        let quoted = i < line.len() && line.byte(i) == '"'
+        if quoted { i += 1 }
+        let from = i
+        while i < line.len() && line.byte(i) != (if quoted { '"' } else { ' ' }) { i += 1 }
+        out.insert(key, line[from..i].clone())
+        if quoted && i < line.len() { i += 1 }
+    }
+    out
+}
+
+fn num(p: Map<str, str>, key: str) -> i64 { int(p.lookup(key) ?? "") }
+
+fn BitmapFont.add_kerning(mut f: BitmapFont, first: i64, second: i64, amount: i64) {
+    if first < 0 || first > MAX_CODE || second < 0 || second > MAX_CODE { return }
+    f.kerning.insert(first.to_u64() << 32 | second.to_u64(), amount.to_f32())
+}
+
+fn parse_bm(text: str, dir: str) -> Option<BitmapFont> needs { std.sys.Fs } {
+    let font = BitmapFont {}
+    let walk = actuon_client.skin_files.Walk.new(dir)
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("info ") {
+            font.size = num(pairs(line[5..]), "size").to_f32().abs()
+        } else if line.starts_with("page ") {
+            let p = pairs(line[5..])
+            if p.lookup("file") is .Some(file) { font.set_page(mut walk, num(p, "id"), file) }
+        } else if line.starts_with("char ") {
+            let p = pairs(line[5..])
+            let id = num(p, "id")
+            let page = num(p, "page")
+            if !font.has_page(page) || id < 0 || id > MAX_CODE { continue }
+            font.glyphs.insert(id.to_u32(), Glyph {
+                page: page.to_u64(),
+                x: num(p, "x").to_f32(),
+                y: num(p, "y").to_f32(),
+                w: num(p, "width").to_f32(),
+                h: num(p, "height").to_f32(),
+                x_offset: num(p, "xoffset").to_f32(),
+                y_offset: num(p, "yoffset").to_f32(),
+                advance: num(p, "xadvance").to_f32(),
+            })
+        } else if line.starts_with("kerning ") {
+            let p = pairs(line[8..])
+            font.add_kerning(num(p, "first"), num(p, "second"), num(p, "amount"))
+        }
+    }
+    BitmapFont.checked(font)
+}
+
+fn i16_at(b: [u8], at: u64) -> i64 {
+    let v = std.bytes.load_u16_le(b, at).to_i64()
+    if v >= 0x8000 { v - 0x10000 } else { v }
+}
+
+fn u16_at(b: [u8], at: u64) -> f32 { std.bytes.load_u16_le(b, at).to_f32() }
+
+/// AngelCode's binary layout, version 3: blocks of a type byte and a little-endian length.
+fn parse_bm_binary(bytes: [u8], dir: str) -> Option<BitmapFont> needs { std.sys.Fs } {
+    if bytes.len() < 4 || bytes[0..4] != b"BMF\x03" { return .None }
+    let font = BitmapFont {}
+    let walk = actuon_client.skin_files.Walk.new(dir)
+    let chars: Vec<u8> = []
+    let at: u64 = 4
+    while bytes.len() - at >= 5 {
+        let kind = bytes[at]
+        let len = std.bytes.load_u32_le(bytes, at + 1).to_u64()
+        at += 5
+        if len > bytes.len() - at { return .None }
+        let block = bytes[at..at + len]
+        at += len
+        if kind == 1 && len >= 2 { font.size = i16_at(block, 0).to_f32().abs() }
+        // Pages may come later, so glyphs are read after the loop.
+        if kind == 4 { chars = block.to_vec() }
+        if kind == 3 {
+            let names = std.text.from_utf8_lossy(block).split("\x00")
+            for id in 0..names.len() { if !names[id].is_empty() { font.set_page(mut walk, id.to_i64(), names[id]) } }
+        }
+        if kind == 5 {
+            for k in 0..len / 10 {
+                font.add_kerning(std.bytes.load_u32_le(block, k * 10).to_i64(), std.bytes.load_u32_le(block, k * 10 + 4).to_i64(), i16_at(block, k * 10 + 8))
+            }
+        }
+    }
+    for k in 0..chars.len() / 20 {
+        let ch = chars[k * 20..k * 20 + 20]
+        let id = std.bytes.load_u32_le(ch, 0)
+        if !font.has_page(ch[18].to_i64()) || id.to_i64() > MAX_CODE { continue }
+        font.glyphs.insert(id, Glyph {
+            page: ch[18].to_u64(),
+            x: u16_at(ch, 4),
+            y: u16_at(ch, 6),
+            w: u16_at(ch, 8),
+            h: u16_at(ch, 10),
+            x_offset: i16_at(ch, 12).to_f32(),
+            y_offset: i16_at(ch, 14).to_f32(),
+            advance: i16_at(ch, 16).to_f32(),
+        })
+    }
+    BitmapFont.checked(font)
+}
+
+/// `cache` is a folder for unpacked archives.
+pub fn load(path: str, cache: str) -> Option<BitmapFont> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_FILE)).ok()?.view_of().to_vec()
+    if actuon_client.skin_files.ends_with_ci(path, ".dxa") { return load_dxa(bytes, cache) }
+    let dir = std.path.parent(path) ?? "."
+    if actuon_client.skin_files.ends_with_ci(path, ".lr2font") { return parse_lr2(actuon_client.dxa.legacy_text(bytes), dir) }
+    if bytes.len() > 3 && bytes[0..3] == b"BMF" { return parse_bm_binary(bytes, dir) }
+    parse_bm(std.text.from_utf8_lossy(bytes), dir)
+}
+
+/// Pages load by path, so the archive is unpacked to disk, once per content.
+fn load_dxa(move bytes: Vec<u8>, cache: str) -> Option<BitmapFont> needs { std.sys.Fs, std.sys.Stdio } {
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    let digest = hash.finish()
+    let dir = std.path.join(cache, std.text.to_hex(digest[0..16].to_vec()))
+    if !actuon_client.fs.exists(dir) {
+        try { unpack(move bytes, dir)? } catch {
+            actuon_client.dxa.BadArchive { .. } => { std.sys.Stdio.eprintln("font archive unreadable"); return .None },
+            std.sys.IoError { path, kind, .. } => { std.sys.Stdio.eprintln("font archive not unpacked to $path: $kind"); return .None },
+        }
+    }
+    for e in actuon_client.fs.list(dir) ?? [] {
+        if actuon_client.skin_files.ends_with_ci(e.name, ".lr2font") {
+            let text = (try std.sys.Fs.read_regular_bounded(std.path.join(dir, e.name), MAX_FILE)).ok()?
+            return parse_lr2(actuon_client.dxa.legacy_text(text), dir)
+        }
+    }
+    .None
+}
+
+fn unpack(move bytes: Vec<u8>, dir: str) needs { std.sys.Fs } fails { actuon_client.dxa.BadArchive, std.sys.IoError } {
+    let files = actuon_client.dxa.members(move bytes)?
+    // Written aside and renamed, so a half unpacked archive never passes for a whole one.
+    let part = "$dir.part"
+    actuon_client.fs.remove_tree(part)
+    errdefer actuon_client.fs.remove_tree(part)
+    std.sys.Fs.make_dir_all(part)?
+    for f in files { std.sys.Fs.write(std.path.join(part, f.name), f.data)? }
+    std.sys.Fs.rename(part, dir)?
+}
+
+/// `loaded` counts every try: a failing one reads its file too.
+pub fn load_capped(path: str, cache: str, mut loaded: u32) -> Option<BitmapFont> needs { std.sys.Fs, std.sys.Stdio } {
+    if loaded >= MAX_FONTS { return .None }
+    loaded += 1
+    load(path, cache)
+}

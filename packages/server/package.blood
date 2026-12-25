@@ -1,0 +1,12 @@
+Package {
+    name: "actuon_server"
+    entry: "actuon_server.main"
+    deps: [
+        Dep { name: "actuon_core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "setrlimit", "setsockopt"]
+        common: Link { libs: ["sqlite3"] }
+    }
+}

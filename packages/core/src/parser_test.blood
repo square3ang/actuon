@@ -1,0 +1,207 @@
+namespace actuon_core
+
+fn bms_with(src: str, selected: Vec<i32>) -> Chart fails { ParseError } {
+    parse_bms(src, false, ParseOptions { selected_random: selected.clone() })?
+}
+
+fn chart_error(format: Format, src: [u8]) -> Option<ParseError> {
+    let c = try parse_chart(format, src, ParseOptions {})
+    if c is .Err(e) { .Some(e) } else { .None }
+}
+
+test "basic chart" {
+    let c = bms("#PLAYER 1\n#TITLE test\n#BPM 120\n#TOTAL 200\n#RANK 3\n#WAV01 a.wav\n#00111:01010101\n#00116:0100")?
+    assert c.total_notes == 5 && c.mode == .Beat5 && c.judgerank == 100
+    // Measure 1 at 120 BPM starts at 2 s; the second note is a quarter later.
+    assert c.notes[0].time_us == 2000000 && c.notes[2].time_us == 2500000
+}
+
+test "nested random with fixed selection" {
+    let src = "#BPM 120\n#WAV01 a.wav\n#RANDOM 2\n#IF 1\n#00111:01\n#RANDOM 2\n#IF 2\n#00112:01\n#ENDIF\n#ENDRANDOM\n#ELSE\n#00113:01\n#ENDIF\n#ENDRANDOM"
+    assert bms_with(src, [1, 2])?.total_notes == 2
+    let b = bms_with(src, [2, 2])?
+    assert b.total_notes == 1 && b.notes[0].lane == 2
+    for bad in [99i32, 0i32] {
+        let c = try bms_with(src, [bad])
+        assert c is .Err(.BadRandom)
+    }
+}
+
+test "#RANDOM 0 takes branch 1, as beatoraja" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#RANDOM 0\n#IF 1\n#00111:01\n#ENDIF\n#IF 2\n#00112:01\n#ENDIF\n#ENDRANDOM\n")?
+    assert c.notes[0].lane == 0
+}
+
+test "overlapping and touching LNs cover their union and nothing past it" {
+    let spans: SortedMap<f64, f64> = SortedMap.new()
+    for s in [(2.0f64, 3.0f64), (6.0, 7.0), (0.0, 1.0), (0.5, 2.5), (3.0, 4.0), (9.0, 8.0)] { cover(mut spans, s.0, s.1) }
+    for inside in [0.0f64, 1.5, 3.0, 4.0, 6.5] { assert is_covered(spans, inside) }
+    for outside in [-1.0f64, 4.5, 5.0, 7.5, 8.5] { assert !is_covered(spans, outside) }
+}
+
+test "a sorted map keeps order through splits and removals" {
+    let m: SortedMap<f64, u32> = SortedMap.new()
+    let n: u32 = 3000
+    for i in 0..n { m.set((i * 7919 % n).to_f64(), i) }
+    m.set(5.0, 77)
+    assert m.len == n.to_u64() && m.get(5.0) == .Some(77)
+    let at = Pos { chunk: 0, at: 0 }
+    let seen: u32 = 0
+    while m.at(at) is .Some(e) {
+        assert e.0 == seen.to_f64()
+        at = if seen % 3 == 0 { m.remove(at) } else { m.after(at) }
+        seen += 1
+    }
+    assert seen == n && m.len == 2000 && m.get(3.0).is_none() && m.get(4.0).is_some()
+}
+
+test "a measure crowded with LNs parses, and notes inside any LN are dropped" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00151:${"010100".repeat(5000)}\n")?
+    assert c.total_notes == 5000
+    // LNs 0-1/8 and 1/2-5/8 on lane 1; the mines at 1/16 and 9/16 fall inside, the one at 3/4 does not.
+    let mines = bms("#BPM 120\n#WAV01 a.wav\n#00151:0101000001010000\n#001D1:00010000000000000001000001000000\n")?
+    assert mines.notes.len() == 5 && mines.notes[4].kind == .Mine
+}
+
+test "deep #IF nesting keeps a live inner branch dead under a dead outer one" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#SETRANDOM 1\n${"#IF 1\n".repeat(200)}#IF 2\n#IF 1\n#00111:01\n#ENDIF\n#ELSE\n#00112:01\n#ENDIF\n${"#ENDIF\n".repeat(200)}#00113:01\n")?
+    assert c.total_notes == 2 && c.notes[0].lane == 1
+}
+
+test "the later of two BPM changes at one position wins" {
+    let c = bms("#BPM 60\n#WAV01 a.wav\n#00103:3C\n#00103:78\n#00211:01")?
+    // Measure 0 at 60 BPM is 4 s, measure 1 at 0x78 = 120 BPM is 2 s.
+    assert c.notes[0].time_us == 6000000
+}
+
+test "a chart that would fill the memory cap is refused, unless unlimited" {
+    let points = MAX_BYTES / 64
+    let src = "#BPM 120\n#WAV01 a.wav\n#00101:${"11".repeat(points)}"
+    assert chart_error(.Bms, src) == .Some(.TooBig)
+    let c = parse_bms(src, false, ParseOptions { unlimited: true })?
+    assert c.timelines.len() >= points
+    // Each line reuses the same two points and slots but still makes an LN and its span.
+    assert chart_error(.Bms, "#BPM 120\n#LNOBJ ZZ\n#WAV01 a.wav\n${"#00111:01ZZ\n".repeat(points)}") == .Some(.TooBig)
+}
+
+test "lnobj and channel 5x LN" {
+    let c = bms("#BPM 120\n#LNOBJ ZZ\n#WAV01 a.wav\n#00111:01ZZ\n#00152:0101")?
+    assert c.total_notes == 2 && c.has_ln
+}
+
+test "LN mode changes only LNs the chart leaves open, and CN ends count as notes" {
+    let open = "#BPM 120\n#WAV01 a.wav\n#00152:0101"
+    let c = bms(open)?
+    assert c.total_notes == 1 && !apply_ln_mode(mut c, .Ln) && apply_ln_mode(mut c, .Hcn)
+    assert c.total_notes == 2 && c.notes[0].ln_type == .Hcn && c.total == default_total(2)
+    let fixed = bms("#LNMODE 1\n${open}")?
+    assert !apply_ln_mode(mut fixed, .Cn) && fixed.notes[0].ln_type == .Ln
+}
+
+test "a UTF-16 chart reads like its UTF-8 copy" {
+    let src = "#TITLE 고추참치\r\n#BPM 154\r\n#WAV01 a.wav\r\n#00111:01\r\n"
+    let plain = bms(src)?
+    let wide: Vec<u8> = [0xFF, 0xFE]
+    for ch in src.chars() {
+        let u: u32 = ch
+        wide.push(u.to_u8())
+        wide.push((u >> 8).to_u8())
+    }
+    let c = parse_bms(wide, false, ParseOptions {})?
+    assert c.title == plain.title && c.title == "고추참치" && c.bpm == 154.0 && c.total_notes == 1
+    // Hashed as stored.
+    assert c.md5 != plain.md5
+}
+
+test "hashes are of the raw bytes, in lowercase hex" {
+    let c = bms("#BPM 120\n")?
+    assert c.md5 == std.enc.hex_str(std.crypto.md5("#BPM 120\n")) && c.md5.len() == 32
+    assert std.enc.hex_str(std.crypto.md5("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert std.enc.hex_str(std.crypto.sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "no bpm is an error" { assert chart_error(.Bms, "#00111:01") == .Some(.NoBpm) }
+
+test "numbers past what timing can hold are ignored" {
+    let notes = "#WAV01 a.wav\n#00111:01\n"
+    assert bms("#BPM 120\n#DEFEXRANK 2147483647\n${notes}")?.judgerank == 75
+    for line in ["#BPM 1e300\n", "#BPM 1e-300\n", "#BPM nan\n", "#BPM inf\n"] { assert bms("${notes}#BPM 120\n${line}")?.bpm == 120.0 }
+    assert bms("#BPM 120\n#BPM01 1e300\n#WAV01 a.wav\n#00108:01\n#00111:01\n")?.max_bpm == 120.0
+}
+
+test "digit separators and hex are not numbers, as in beatoraja" {
+    for line in ["#BPM 1_20\n", "#BPM 0x78\n"] { assert bms("#BPM 150\n${line}")?.bpm == 150.0 }
+    assert bms("#BPM 120\n#RANK 0_3\n")?.judgerank == 75
+}
+
+test "only Qwilight's #4K and #6K headers make those modes" {
+    let notes = "#BPM 120\n#WAV01 a.wav\n#00111:01\n#00113:01\n#00116:01\n#00119:01\n#00121:01\n"
+    let four = bms("#4K\n${notes}")?
+    // 13, 16, 19 and 2P have no lane.
+    assert four.mode == .Beat4 && four.total_notes == 1
+    let six = bms("#6K\r\n${notes}")?
+    assert six.mode == .Beat6 && six.total_notes == 3 && six.notes[2].lane == 5
+    assert bms("#BPM 120\n#WAV01 a.wav\n#00111:01\n#00112:01\n#00114:01\n#00115:01\n")?.mode == .Beat5
+}
+
+test "UTF-8 BOM keeps line 1 directives intact" {
+    assert bms("\u{FEFF}#TITLE BOM Song\n#BPM 120\n#WAV01 a.wav\n#00111:01\n")?.title == "BOM Song"
+    assert bms("\u{FEFF}#BPM 140\n#WAV01 a.wav\n#00111:01\n")?.bpm == 140.0
+    assert bms("\u{FEFF}#BASE 62\n#BPM 120\n#WAVzz a.wav\n#00111:zz\n")?.notes[0].wav == 0
+}
+
+test "initial BPM from channel 03 populates bpm and min_bpm" {
+    let c = bms("#WAV01 a.wav\n#00003:78\n#00111:01\n")?
+    assert c.bpm == 120.0 && c.min_bpm == 120.0 && c.bpm_at(-1000) == 120.0
+}
+
+test "LNOBJ closing an unpaired channel-5x LN inherits LNMODE" {
+    let c = bms("#BPM 120\n#LNMODE 2\n#LNOBJ ZZ\n#WAV01 a.wav\n#00151:0100\n#00111:00ZZ\n")?
+    assert c.total_notes == 2 && c.notes[0].ln_type == .Cn && !c.notes[0].ln_open
+}
+
+fn one_object(slots: u64, at: u64) -> str { "${"00".repeat(at)}01${"00".repeat(slots - at - 1)}" }
+
+test "concentric LNs around dense BGM move covered notes to bg" {
+    let src = "#BPM 120\n#WAV01 a.wav\n#WAV02 b.wav\n#00001:${"01".repeat(4000)}\n#00011:00020000\n"
+    // Pairs expanding around the middle of bar 0, so each endpoint falls outside the prior span.
+    for k in 0..200u64 { src.push("#00051:${"00".repeat(200 - k)}01${"00".repeat(2 * k)}01${"00".repeat(200 - k)}\n") }
+    let c = bms(src)?
+    assert c.total_notes == 1 && c.bg.len() == 4001
+}
+
+test "reversed positions in a measure keep exact order" {
+    let src = "#BPM 120\n#WAV01 a.wav\n"
+    for k in 0..300u64 { src.push("#00101:${one_object(301, 299 - k)}\n") }
+    for k in 0..80u64 { src.push("#00111:${one_object(81, 79 - k)}\n") }
+    let c = bms(src)?
+    assert c.total_notes == 80 && c.bg.len() == 300
+    for i in 1..c.notes.len() { assert c.notes[i].time_us >= c.notes[i - 1].time_us }
+    for i in 1..c.timelines.len() { assert c.timelines[i].section > c.timelines[i - 1].section }
+}
+
+test "a chart's name picks its format" {
+    assert Format.of("a/B.BMSON") == .Bmson && Format.of("x.pms") == .Pms && Format.of("x.bme") == .Bms && Format.of("s") == .Bms
+}
+
+test "a chart longer than the cap is refused" {
+    assert chart_error(.Bms, "#BPM 120\n#WAV01 a.wav\n#00002:10000000000\n#00111:01\n") == .Some(.TooLong)
+    assert chart_error(.Bms, "#BPM 120\n#WAV01 a.wav\n#00102:10000\n#00211:01\n#00302:10000000000000\n#00411:01\n") == .Some(.TooLong)
+    assert chart_error(.Bms, "#BPM 0.001\n#WAV01 a.wav\n#99901:01\n") == .Some(.TooLong)
+    assert chart_error(.Bmson, "{\"info\":{\"init_bpm\":0.001,\"resolution\":1},\"sound_channels\":[{\"name\":\"a\",\"notes\":[{\"x\":1,\"y\":100000000000}]}]}") == .Some(.TooLong)
+}
+
+test "encodings are detected and decoded" {
+    let sjis: [u8; 6] = b"\x83\x65\x83\x58\x83\x67"
+    assert detect_encoding(sjis) == .Sjis && decode_text(sjis, .Sjis) == "テスト"
+    let euc: [u8; 4] = b"\xC7\xD1\xB1\xDB"
+    assert detect_encoding(euc) == .EucKr && decode_text(euc, .EucKr) == "한글"
+    assert detect_encoding("한글 テスト") == .Utf8
+    // A single trailing half-width katakana byte is Shift-JIS, not EUC-KR.
+    let half: [u8; 12] = b"#TITLE TEST\xB1"
+    assert detect_encoding(half) == .Sjis && decode_text(half, .Sjis) == "#TITLE TESTｱ"
+    let line = "#00111:0102030405060708090A0B0C0D0E0F10\r\n"
+    for enc in [Encoding.Utf8, Encoding.Sjis, Encoding.EucKr] { assert decode_text(line, enc) == line }
+    let bad: [u8; 26] = b"0123456789abcdef\xFFvalid\x80end"
+    assert decode_text(bad, .Utf8) == "0123456789abcdef\u{FFFD}valid\u{FFFD}end"
+}

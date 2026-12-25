@@ -1,0 +1,429 @@
+// What every screen shares: the game's state, and what the screens ask the main loop for.
+namespace actuon_client.ui
+
+pub bundle Ui = { std.sys.Clock, Access, Assets,  Videos, Ticks, Window, actuon_client.db.Access, actuon_client.fs.Sdl, actuon_client.skins.Access, actuon_client.alsa.Snd, actuon_client.portaudio.Pa, std.Log }
+
+@derive(Copy, Eq, Show)
+enum Scene { Select, Loading, Play, Result, Settings, Versus }
+
+/// A sound a screen makes. The main loop finds the skin's own, or the built-in one.
+@derive(Copy, Eq, Show)
+enum Tone { Move, Adjust, Confirm, Back, Start, Clear, Fail, OptionOpen, OptionClose, PlayStop }
+
+/// Work the screens cannot do themselves, because it needs the audio engine, the judging task or a task of its own.
+enum Wish {
+    Load,
+    Pause(bool),
+    Seek(i64),
+    Scan,
+    Tables(Vec<str>),
+    Download { url: str, own_url: str, id: str },
+    DropDownload,
+    Picture { key: str, dir: str, name: str, max_w: i32, card: bool },
+    Board(str),
+    BoardPage { sha256: str, offset: u64, result: bool },
+    Upload(actuon_client.ir.Play),
+    Query { id: u64, path: str, body: Option<str> },
+    CreateRoom { sha256: str, title: str },
+    JoinRoom(str),
+    LeaveRoom,
+    StartRoom,
+    RoomChart { sha256: str, title: str },
+    Report(actuon_client.room.Report),
+    Preview { path: Option<str>, from_chart: bool },
+    Gains,
+    SkinSound { path: str, op: actuon_client.skin_sound.Op, gain: f32 },
+    MenuGain,
+    ReopenAudio,
+    FindSounds,
+    ListSkins,
+    StopListing,
+    Account { name: str, secret: str, action: actuon_client.ir.AccountAction },
+    Sync { upload: bool },
+    CheckUpdate,
+    InstallUpdate,
+}
+
+/// How a play starts, kept so it can start again.
+struct Start {
+    params: actuon_client.session.Params = actuon_client.session.Params { path: "" }
+    table_name: str = ""
+    table_level: str = ""
+    record: bool = true
+    /// Shows the skin's decide screen first.
+    decide: bool = false
+}
+
+struct LoadState {
+    start: Start = Start {}
+    /// Until the loader's answer is in, even after the player backed out.
+    busy: bool = false
+    canceled: bool = false
+    at: u64 = 0
+    /// 0 until the chart is parsed.
+    skin_at: u64 = 0
+    done: u32 = 0
+    total: u32 = 0
+    decide_at: u64 = 0
+    decide_fade_at: u64 = 0
+    decide_cancel: bool = false
+}
+
+struct App {
+    /// The data folder, with its trailing separator.
+    data: str
+    db: actuon_client.db.Db
+    cfg: actuon_client.config.Config = actuon_client.config.Config {}
+    cfg_file: actuon_client.config.File = .Read
+    g: Gfx = Gfx {}
+    scene: Scene = .Select
+    running: bool = true
+    sel: SelectState = SelectState {}
+    res: ResultState = ResultState {}
+    pause: PauseState = PauseState {}
+    set: SettingsState = SettingsState {}
+    skinconf: SkinConfState = SkinConfState {}
+    skinslots: SkinSlotsState = SkinSlotsState {}
+    practice: PracticeState = PracticeState {}
+    versus: VersusState = VersusState {}
+    course: Option<CourseRun> = .None
+    load: LoadState = LoadState {}
+    /// The play on screen, and what it looked like when this frame began.
+    view: Option<PlayView> = .None
+    now: Moment = Moment { snap: actuon_client.session.Snapshot {}, states: [] }
+    was_paused: bool = false
+    /// The play ends after this frame: true when it was left as finished.
+    ending: Option<bool> = .None
+    retrying: bool = false
+    exit_after_play: bool = false
+    wishes: Vec<Wish> = []
+    tones: Vec<Tone> = []
+    /// Applied after drawing, because keys can replace what is being drawn.
+    click_key: Option<u32> = .None
+    text: str = ""
+    text_active: bool = false
+    search_escape_held: bool = false
+    /// Keys come straight from the kernel or the OS, past the window.
+    direct_keys: bool = false
+    notice: str = ""
+    notice_until: u64 = 0
+    shot_wanted: bool = false
+    scene_shown_at: u64 = 0
+    last_scene: Option<Scene> = .None
+    skin_art: Map<str, Media> = Map.new()
+    play_skin: Option<ShownSkin> = .None
+    decide_skin: Option<ShownSkin> = .None
+    result_skin: Option<ShownSkin> = .None
+    select_skin: Option<ShownSkin> = .None
+    /// The setting `select_skin` was loaded from; `.None` loads it again.
+    select_skin_root: Option<str> = .None
+    skin_mode: actuon_core.Mode = .Beat7
+    skin_state: actuon_client.skin.State = actuon_client.skin.State {}
+    select_state: actuon_client.skin.State = actuon_client.skin.State {}
+    /// The chart's own images: stagefile, backbmp, banner.
+    chart_art: [Option<Texture>; 3] = [.None, .None, .None]
+    select_at: u64 = 0
+    select_seen: u64 = 0
+    select_row: u64 = 0
+    version: str = ""
+}
+
+fn App.sfx(mut a: App, tone: Tone) { a.tones.push(tone) }
+
+fn App.start_text(mut a: App, initial: str) needs { Window } {
+    a.text = initial.clone()
+    a.text_active = true
+    let _ = Window.start_text(a.g.win)
+}
+
+fn App.stop_text(mut a: App) needs { Window } {
+    a.text_active = false
+    let _ = Window.stop_text(a.g.win)
+}
+
+fn App.backspace(mut a: App) {
+    let end = a.text.len()
+    while end > 0 {
+        end -= 1
+        if a.text.byte(end) & 0xc0 != 0x80 { break }
+    }
+    a.text = a.text[..end].clone()
+}
+
+fn App.save_config(a: App) needs { std.sys.Fs, std.Log } {
+    actuon_client.config.save(a.data, a.cfg_file, a.cfg) ?? { std.Log.error("config save failed") }
+}
+
+fn App.show_notice(mut a: App, text: str) needs { Ticks } {
+    a.notice = text.clone()
+    a.notice_until = Ticks.ms() + 2000
+}
+
+/// On the settings screen's message line.
+fn App.say(mut a: App, en: str, args: Vec<str> = []) { a.set.message = a.g.fill(en, args) }
+
+fn App.signed_in(a: App) -> bool { !a.cfg.ir_url.is_empty() && !a.cfg.ir_token.is_empty() }
+
+fn App.ir(a: App) -> actuon_client.ir.Server { actuon_client.ir.Server { base: a.cfg.ir_url.clone(), token: a.cfg.ir_token.clone() } }
+
+fn App.open_url(url: str) -> bool needs { actuon_client.fs.Sdl } { actuon_client.fs.Sdl.open_url(actuon_client.fs.c_bytes(url)) }
+
+/// Under HS auto adjust the green number then refers to the BPM playing now.
+fn App.move_cover(mut a: App, by: f32) {
+    a.cfg.set_cover(a.cfg.lane_cover + by)
+    if !a.cfg.hs_auto_adjust || a.cfg.hs_fix == 3 { return }
+    if std.mem.take(mut a.view) is .Some(v) {
+        v.notes.ref_bpm = v.chart.bpm_at(a.now.snap.time_us)
+        a.view = .Some(move v)
+    }
+}
+
+fn App.is_autoplay(a: App) -> bool { if a.view is .Some(v) { v.params.autoplay } else { false } }
+
+/// Past the last note there is nothing left to play for, and leaving keeps the clear.
+fn App.can_skip(a: App) -> bool {
+    if a.view is .Some(v) { v.params.practice is .None && a.now.snap.time_us > v.chart.last_note_us + 1_000_000 } else { false }
+}
+
+fn App.start_play(mut a: App, move start: Start) needs { Ui } {
+    if a.load.busy { return }
+    if a.scene is .Select | .Versus { a.sfx(.Start) }
+    start.record = start.record && !start.params.autoplay && start.params.replay is .None
+    a.load = LoadState { start, busy: true, at: Ticks.ms() }
+    // Held until now: the skin draws the chart's images through play and the result.
+    a.drop_chart_art()
+    a.skin_state = actuon_client.skin.State {}
+    a.scene = .Loading
+    a.wishes.push(.Load)
+}
+
+fn App.drop_chart_art(mut a: App) {
+    for i in 0..3u64 {
+        if a.chart_art[i] is .Some(t) { a.g.destroy(t) }
+        a.chart_art[i] = .None
+    }
+    a.skin_state.stagefile = .None
+    a.skin_state.backbmp = .None
+    a.skin_state.banner = .None
+}
+
+/// The loader runs on until it sees the cancel; its answer is then thrown away.
+fn App.cancel_load(mut a: App) {
+    a.load.canceled = true
+    a.load.decide_at = 0
+    a.drop_chart_art()
+    a.scene = .Select
+}
+
+fn App.load_failed(mut a: App) {
+    if a.exit_after_play { a.running = false }
+    a.scene = .Select
+    a.sel.status = a.g.tr("Could not load that chart")
+    // A course without this stage is over, or the next play would count as its next stage.
+    a.course = .None
+    a.drop_chart_art()
+}
+
+fn App.drop_view(mut a: App) needs { Videos } {
+    if std.mem.take(mut a.view) is .Some(v) { if v.bga is .Some(b) { b.close(mut a.g) } }
+}
+
+/// `natural` is false when the player quit: quitting never counts as a clear, but the play still counts.
+fn App.finish_play(mut a: App, s: actuon_client.session.Session, natural: bool) needs { Ui } {
+    a.pause = PauseState {}
+    a.ending = .None
+    if !natural || s.snap.failed { a.sfx(.PlayStop) }
+    let practised = s.params.practice.is_some()
+    let continues = a.course.is_some() && a.stage_done(s, natural)
+    if !continues && !practised { a.capture(s, natural) }
+    a.drop_view()
+    if a.exit_after_play {
+        if !continues && !practised && a.course.is_some() { a.finish_course() }
+        a.running = false
+        a.scene = .Select
+        return
+    }
+    if continues { return a.launch_stage() }
+    if practised {
+        a.practice.open = true
+        a.scene = .Select
+        return
+    }
+    if a.course.is_some() { a.finish_course() }
+    a.scene = .Result
+    a.reload()
+}
+
+fn App.begin_scene(mut a: App) -> Option<Slide> needs { Ticks } {
+    let now = Ticks.ms()
+    if a.last_scene != .Some(a.scene) {
+        a.scene_shown_at = now
+        a.last_scene = .Some(a.scene)
+    }
+    let travel = (1.0 - slow_space(now - a.scene_shown_at)) * a.g.unit()
+    match a.scene {
+        .Select => if a.select_skin.is_none() { .Some(a.g.slide(-48.0 * travel, 0.0)) } else { .None },
+        .Settings | .Versus => .Some(a.g.slide(48.0 * travel, 0.0)),
+        .Result => if a.result_skin.is_none() { .Some(a.g.slide(0.0, 36.0 * travel)) } else { .None },
+        .Loading | .Play => .None,
+    }
+}
+
+fn App.end_scene(mut a: App, motion: Option<Slide>) needs { Ticks } {
+    if motion is .Some(s) {
+        a.g.end_slide(s)
+        a.g.fade_in(0.0, 0.0, a.g.w, a.g.h, Ticks.ms() - a.scene_shown_at, 255.0)
+    }
+}
+
+fn LoadState.fraction(l: LoadState) -> f32 {
+    if l.total == 0 { 0.0 } else { std.f32.min(1.0, l.done.to_f32() / l.total.to_f32()) }
+}
+
+fn App.paint_loading(mut a: App, mut sk: ShownSkin, elapsed: i64) needs { Ui } {
+    let drawn = actuon_client.skin.draw_loading(sk.skin, mut a.skin_state, elapsed, a.g.w, a.g.h, a.g.mouse())
+    a.paint(mut sk, drawn, elapsed)
+}
+
+fn App.draw_loading(mut a: App) needs { Ui } {
+    let now = Ticks.ms()
+    if a.load.decide_at != 0 && std.mem.take(mut a.decide_skin) is .Some(sk) {
+        let shown = now - a.load.decide_at
+        if shown >= std.num.clamp(sk.skin.scene_ms, 0, 20000).to_u64() { a.decide_leave(false) }
+        let over = a.load.decide_fade_at != 0 && now.saturating_sub(a.load.decide_fade_at) >= std.num.clamp(sk.skin.fadeout_ms, 0, 5000).to_u64()
+        if !over { a.paint_loading(mut sk, shown.to_i64()) }
+        a.decide_skin = .Some(move sk)
+        if !over { return }
+        a.load.decide_at = 0
+        if a.load.decide_cancel { return a.cancel_load() }
+        a.load.at = now
+        for i in 0..a.skin_state.timers.len() { a.skin_state.timers[i] = -1 }
+    }
+    let elapsed = now - a.load.at
+    let frac = a.load.fraction()
+    if a.load.skin_at != 0 && std.mem.take(mut a.play_skin) is .Some(sk) {
+        let plain = sk.skin.plain_loading
+        if !plain {
+            a.skin_state.load_frac = frac
+            a.paint_loading(mut sk, elapsed.to_i64())
+        }
+        a.play_skin = .Some(move sk)
+        if !plain { return }
+    }
+    let u = a.g.unit()
+    let x = a.g.w * 0.3
+    let y = a.g.h / 2.0 + 20.0 * u
+    let w = a.g.w * 0.4
+    a.g.text_centered(a.g.tr("LOADING"), a.g.w / 2.0, a.g.h / 2.0 - 32.0 * u, a.g.scaled(24.0), WHITE)
+    a.g.round(x, y, w, 6.0 * u, 3.0 * u, RULE)
+    if a.load.total > 0 {
+        a.g.round(x, y, w * frac, 6.0 * u, 3.0 * u, ACCENT)
+    } else {
+        let phase = (elapsed % 1600).to_f32() / 800.0
+        a.g.round(x + w * 0.8 * (1.0 - (phase - 1.0).abs()), y, w * 0.2, 6.0 * u, 3.0 * u, ACCENT)
+    }
+    a.g.fade_in(0.0, 0.0, a.g.w, a.g.h, elapsed, 255.0)
+}
+
+fn App.decide_leave(mut a: App, cancel: bool) needs { Ticks } {
+    if a.load.decide_fade_at != 0 { return }
+    a.load.decide_fade_at = Ticks.ms()
+    a.load.decide_cancel = cancel
+    a.skin_state.timers[2] = (a.load.decide_fade_at - a.load.decide_at).to_i64()
+}
+
+fn App.decide_key(mut a: App, sc: u32) needs { Ticks } {
+    if a.load.decide_at == 0 {
+        if sc == KEY_ESCAPE { a.cancel_load() }
+        return
+    }
+    let input_ms = if a.decide_skin is .Some(s) { std.num.max(s.skin.input_ms, 0).to_u64() } else { return }
+    if sc == KEY_ESCAPE { return a.decide_leave(true) }
+    if Ticks.ms() - a.load.decide_at >= input_ms { a.decide_leave(false) }
+}
+
+fn App.key_play(mut a: App, sc: u32) needs { Ui } {
+    match sc {
+        KEY_ESCAPE => if a.can_skip() { a.ending = .Some(true) } else { a.open_pause() },
+        KEY_RETURN => if a.can_skip() { a.ending = .Some(true) },
+        // Section search: autoplay only, because a seek judges again from the start.
+        KEY_LEFT => a.seek_by(-5_000_000),
+        KEY_RIGHT => a.seek_by(5_000_000),
+        KEY_UP => a.cfg.green_ms += 25,
+        KEY_DOWN => a.cfg.green_ms = std.num.max(a.cfg.green_ms, 75) - 25,
+        KEY_PAGEUP => a.move_cover(0.02),
+        KEY_PAGEDOWN => a.move_cover(-0.02),
+        KEY_HOME => a.cfg.set_lift(a.cfg.lift + 0.02),
+        KEY_END => a.cfg.set_lift(a.cfg.lift - 0.02),
+        KEY_INSERT => a.cfg.set_hidden(a.cfg.hidden + 0.02),
+        KEY_DELETE => a.cfg.set_hidden(a.cfg.hidden - 0.02),
+        _ => {},
+    }
+}
+
+fn App.seek_by(mut a: App, us: i64) { if a.is_autoplay() { a.wishes.push(.Seek(std.num.max(a.now.snap.time_us + us, 0))) } }
+
+fn App.click_seek(mut a: App, x: f32) {
+    if !a.is_autoplay() || a.g.w <= 0.0 { return }
+    if a.view is .Some(v) { a.wishes.push(.Seek((x.to_f64() / a.g.w.to_f64() * v.chart.last_time_us.to_f64()).to_i64())) }
+}
+
+/// Every key but the ones being bound. `ns` is 0 for what the mouse and `--shot-keys` press.
+fn App.key(mut a: App, sc: u32, ns: u64, down: bool, repeat: bool) needs { Ui } {
+    if sc == KEY_ESCAPE {
+        if a.search_escape_held {
+            if !down { a.search_escape_held = false }
+            return
+        }
+        if repeat { return }
+        // The mouse and scripted keys have no matching release.
+        if down && ns != 0 && a.scene is .Select && a.sel.searching { a.search_escape_held = true }
+    }
+    if sc == KEY_F12 {
+        if down && !repeat { a.shot_wanted = true }
+        return
+    }
+    if a.pad(sc.to_u16(), down, repeat) { return }
+    if a.scene is .Play {
+        if !down || repeat { return }
+        return if a.pause.open { a.key_pause(sc) } else { a.key_play(sc) }
+    }
+    if !down || (a.sel.quit_open && repeat) { return }
+    match a.scene {
+        .Select => a.key_select(sc),
+        .Result => a.key_result(sc),
+        .Settings => a.key_settings(sc),
+        .Versus => a.key_versus(sc),
+        .Loading => if !repeat { a.decide_key(sc) },
+        .Play => {},
+    }
+}
+
+fn App.press(mut a: App, sc: u32) needs { Ui } { a.key(sc, 0, true, false) }
+
+fn App.apply_mouse(mut a: App) needs { Ui } {
+    let clicked = a.g.clicked
+    let right_clicked = a.g.right_clicked
+    let wheel = a.g.wheel.round()
+    let key = std.mem.take(mut a.click_key)
+    a.g.clicked = false
+    a.g.right_clicked = false
+    a.g.wheel = 0.0
+    if a.scene is .Play | .Loading { return }
+    if a.scene is .Result && clicked { key = .Some(KEY_RETURN) }
+    if right_clicked { if a.is_binding() { a.captured(KEY_ESCAPE.to_u16()) } else { a.press(KEY_ESCAPE) } }
+    if key is .Some(k) { a.press(k) }
+    if a.is_binding() { return }
+    for _ in 0..wheel.abs().to_u32() { a.press(if wheel > 0.0 { KEY_UP } else { KEY_DOWN }) }
+}
+
+fn App.is_binding(a: App) -> bool { a.scene is .Settings && a.set.capture_slot.is_some() }
+
+fn App.draw_notice(mut a: App) needs { Ui } {
+    if Ticks.ms() >= a.notice_until { return }
+    let u = a.g.unit()
+    let size = a.g.scaled(14.0)
+    let w = a.g.measure(a.notice, size) + 24.0 * u
+    a.g.panel(a.g.w - w - 12.0 * u, 12.0 * u, w, 32.0 * u, "")
+    a.g.text_right(a.notice, a.g.w - 24.0 * u, 19.0 * u, size, SKY)
+}

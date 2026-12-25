@@ -1,0 +1,23 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_19 [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 m_13 [[user(locn0)]];
+    float4 m_16 [[user(locn1)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> _8 [[texture(0)]], sampler _10 [[sampler(1)]])
+{
+    main0_out out = {};
+    out.m_19 = select(_8.sample(_10, in.m_13) * in.m_16, in.m_16, bool4(in.m_13.x < (-0.5)));
+    return out;
+}
+

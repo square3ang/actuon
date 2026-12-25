@@ -1,0 +1,384 @@
+// The audio task owns a Mixer and nothing else touches it. `mix` never allocates, frees, locks or does I/O.
+namespace actuon_client.mixer
+
+pub const MAX_VOICES: u64 = 256
+pub const FEED_MAX: u64 = 4096
+/// Slew at most one frame per this many: 0.4%, about 7 cents.
+const SLEW_PERIOD: i64 = 256
+/// FEED_MAX and the most one buffer of it can slew.
+const SONG_MAX: u64 = 4113
+const SYNC_DEADBAND_US: i64 = 2_000
+const SYNC_SKIP_US: i64 = 50_000
+pub const UI_SLOTS: u64 = 11
+/// Menu music alternates slots to crossfade; three since a new track can start mid-fade.
+pub const MENU_SLOTS: u64 = 3
+pub const DECIDE_SLOT: u64 = 3
+pub const FIRST_ONESHOT_SLOT: u64 = 4
+/// Menu sounds, previews and every sound a skin names.
+pub const UI_SOUNDS: u64 = 512
+const NO_SOUND: u64 = 0xffff_ffff
+
+/// Rounds down and saturates: a chart's times are untrusted.
+pub fn us_to_frames(us: i64, rate: u32) -> i64 {
+    let r = rate.to_i64()
+    std.i64.div_floor(us, 1_000_000).saturating_mul(r).saturating_add(std.i64.rem_floor(us, 1_000_000) * r / 1_000_000)
+}
+
+fn frames_u32(us: i64, rate: u32) -> u32 { std.num.clamp(us_to_frames(us, rate), 0, 0xffff_ffff).to_u32() }
+
+/// `premixed` sounds already carry their key and BGM volume.
+@derive(Copy, Eq, Show)
+pub struct Sched { pub frame: i64, pub wav: i32, pub start: u32 = 0, pub len: u32 = 0, pub key: bool = false, pub premixed: bool = false }
+
+pub fn Sched.of(s: actuon_client.session.Sound, rate: u32) -> Sched {
+    Sched { frame: us_to_frames(s.at_us, rate), wav: s.wav, start: frames_u32(s.start_us, rate), len: frames_u32(s.len_us, rate), key: s.key }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Gains { pub master: f32 = 1.0, pub key: f32 = 1.0, pub bg: f32 = 1.0 }
+
+/// The sounds of one play, by WAV number, and when the scheduled ones start.
+pub struct Song { pub samples: Vec<actuon_client.decode.Sample> = [], pub schedule: Vec<Sched> = [] }
+
+/// `epoch` tells a clock anchored after this command from one left over.
+pub enum Cmd {
+    Load { song: Song, start_frame: i64, epoch: u32 }
+    Start { epoch: u32 }
+    Pause
+    Seek { frame: i64, epoch: u32 }
+    Play { wav: i32, start: u32, len: u32 }
+    StopWav(i32)
+    StopAll
+    /// `id` is a free place below UI_SOUNDS, which the sender hands out.
+    AddSound { id: u64, data: Vec<f32> }
+    /// Freed once no voice plays it.
+    DropSound(u64)
+    UiPlay { slot: u64, id: u64, repeat: bool, gain: f32 }
+    UiGain { slot: u64, gain: f32 }
+    UiStop(u64)
+}
+
+/// What the audio task is done with, freed by whoever collects it.
+pub struct Trash { pub songs: Vec<Song> = [], pub sounds: Vec<Vec<f32>> = [], pub ids: Vec<u64> = [] }
+
+fn Trash.new() -> Trash { Trash { songs: Vec.with_capacity(16), sounds: Vec.with_capacity(UI_SOUNDS), ids: Vec.with_capacity(UI_SOUNDS) } }
+
+/// Positions are frames.
+@derive(Copy)
+struct Voice { wav: i32 = -1, pos: u64 = 0, end: u64 = 0, delay: u64 = 0, gain: f32 = 1.0 }
+
+/// Keeps playing while the song is paused, and never touches the song clock.
+@derive(Copy)
+struct UiVoice { id: u64 = NO_SOUND, pos: u64 = 0, repeat: bool = false, stopping: bool = false, gain: f32 = 0.0, target: f32 = 0.0 }
+
+pub struct Mixer {
+    rate: u32
+    song: Song = Song {}
+    sched_pos: u64 = 0
+    /// The live ones, in no order.
+    voices: Vec<Voice>
+    ui_sounds: Vec<Vec<f32>>
+    ui_dropped: Vec<bool>
+    ui_voices: [UiVoice; 11] = [UiVoice {}; 11]
+    pub trash: Trash
+    pub frame: i64 = 0
+    pub paused: bool = true
+    /// Song µs - monotonic µs, fixed once settled.
+    pub clock_offset_us: i64 = 0
+    pub clock_valid: bool = false
+    pub epoch: u32 = 0
+    settle_frames: i64 = 0
+    audio_err_us: i64 = 0
+    slew: i64 = 0
+    slew_carry: i64 = 0
+    skip_frames: i64 = 0
+    hold_frames: i64 = 0
+    song_buf: Vec<f32>
+}
+
+pub fn Mixer.new(rate: u32) -> Mixer {
+    Mixer {
+        rate,
+        voices: Vec.with_capacity(MAX_VOICES),
+        ui_sounds: Vec.from_fn(UI_SOUNDS, { _ => [] }),
+        ui_dropped: Vec.filled(UI_SOUNDS, false),
+        trash: Trash.new(),
+        song_buf: Vec.filled(SONG_MAX * 2, 0.0f32),
+    }
+}
+
+pub fn Mixer.apply(mut m: Mixer, move cmd: Cmd, gains: Gains) {
+    match move cmd {
+        .Load { song, start_frame, epoch } => {
+            m.trash.songs.push(std.mem.replace(mut m.song, move song))
+            m.paused = true
+            m.jump(start_frame, epoch)
+        },
+        .Start { epoch } => {
+            m.paused = false
+            // The offset ties song time to the wall clock, which kept running: anchor it again.
+            m.clock_valid = false
+            m.epoch = epoch
+        },
+        .Pause => m.paused = true,
+        .Seek { frame, epoch } => m.jump(frame, epoch),
+        .Play { wav, start, len } => if !m.paused { m.start_voice(wav, start, len, 0, gains.key) },
+        .StopWav(wav) => m.voices.retain({ v => v.wav != wav }),
+        .StopAll => m.voices.clear(),
+        .AddSound { id, data } => {
+            m.ui_sounds[id] = move data
+            m.ui_dropped[id] = false
+        },
+        .DropSound(id) => m.ui_dropped[id] = true,
+        .UiPlay { slot, id, repeat, gain } => m.ui_voices[slot] = UiVoice { id, repeat, gain: if repeat { 0.0 } else { gain }, target: gain },
+        .UiGain { slot, gain } => m.ui_voices[slot].target = gain,
+        .UiStop(slot) => {
+            m.ui_voices[slot].target = 0.0
+            m.ui_voices[slot].stopping = true
+        },
+    }
+}
+
+fn Mixer.jump(mut m: Mixer, frame: i64, epoch: u32) {
+    m.voices.clear()
+    m.frame = frame
+    m.sched_pos = std.slice.partition_point(m.song.schedule, { s => s.frame < frame })
+    m.clock_valid = false
+    m.epoch = epoch
+}
+
+/// Moves dropped sounds no voice plays into `trash`.
+pub fn Mixer.sweep(mut m: Mixer) {
+    for id in 0..UI_SOUNDS {
+        if !m.ui_dropped[id] || m.ui_voices.any({ v => v.id == id }) { continue }
+        m.ui_dropped[id] = false
+        m.trash.sounds.push(std.mem.replace(mut m.ui_sounds[id], []))
+        m.trash.ids.push(id)
+    }
+}
+
+fn Mixer.start_voice(mut m: Mixer, wav: i32, start: u32, len: u32, delay: u64, gain: f32) {
+    if wav < 0 || wav.to_u64() >= m.song.samples.len() { return }
+    let total = m.song.samples[wav.to_u64()].frames()
+    let pos = std.num.min(start.to_u64(), total)
+    let end = if len > 0 { std.num.min(pos + len.to_u64(), total) } else { total }
+    if pos >= end { return }
+    let v = Voice { wav, pos, end, delay, gain }
+    // Retrigger of the same keysound replaces its voice, as in LR2/beatoraja.
+    if m.voices.find_index({ x => x.wav == wav }) is .Some(i) {
+        m.voices[i] = v
+    } else if m.voices.len() < MAX_VOICES {
+        m.voices.push(v)
+    } else {
+        let oldest: u64 = 0
+        for i in 1..MAX_VOICES { if m.voices[i].pos > m.voices[oldest].pos { oldest = i } }
+        m.voices[oldest] = v
+    }
+}
+
+/// Fills `out`, at most FEED_MAX stereo frames.
+pub fn Mixer.mix(mut m: Mixer, mut out: [f32], gains: Gains) {
+    let frames = out.len() / 2
+    std.slice.fill(mut out, 0.0f32)
+    m.mix_ui(mut out, gains.master)
+    if m.paused { return }
+    while m.skip_frames > 0 {
+        let n = std.num.min(m.skip_frames, FEED_MAX.to_i64())
+        m.mix_song(n.to_u64(), gains)
+        m.skip_frames -= n
+    }
+    let hold = std.num.min(m.hold_frames, frames.to_i64())
+    m.hold_frames -= hold
+    let heard = frames - hold.to_u64()
+    if heard > 0 {
+        // `steer` keeps slew at 0 while holding, so a short tail never stretches.
+        let n = std.num.clamp(heard.to_i64() + m.slew, 0, SONG_MAX.to_i64()).to_u64()
+        m.mix_song(n, gains)
+        add_song(mut out[hold.to_u64() * 2..], m.song_buf.view_of()[0..n * 2])
+    }
+    soft_clip(mut out)
+}
+
+fn Mixer.mix_song(mut m: Mixer, frames: u64, gains: Gains) {
+    let buf = std.mem.replace(mut m.song_buf, [])
+    let dst = buf.slice_mut(0, frames * 2)
+    std.slice.fill(mut dst, 0.0f32)
+    m.mix_song_into(mut dst, gains)
+    m.song_buf = move buf
+}
+
+/// Adds the song's next frames to `dst` and moves past them.
+fn Mixer.mix_song_into(mut m: Mixer, mut dst: [f32], gains: Gains) {
+    let frames = dst.len() / 2
+    let end = m.frame + frames.to_i64()
+    while m.sched_pos < m.song.schedule.len() && m.song.schedule[m.sched_pos].frame < end {
+        let s = m.song.schedule[m.sched_pos]
+        m.start_voice(s.wav, s.start, s.len, std.num.max(s.frame - m.frame, 0).to_u64(), if s.premixed { 1.0 } else if s.key { gains.key } else { gains.bg })
+        m.sched_pos += 1
+    }
+    let i: u64 = 0
+    while i < m.voices.len() {
+        let v = m.voices[i]
+        let skip = std.num.min(v.delay, frames)
+        let n = std.num.min(frames - skip, v.end - v.pos)
+        if n > 0 { mix_add(mut dst[skip * 2..(skip + n) * 2], m.song.samples[v.wav.to_u64()].data.view_of()[v.pos * 2..(v.pos + n) * 2], v.gain * gains.master) }
+        if v.pos + n >= v.end {
+            let last = m.voices.len() - 1
+            m.voices[i] = m.voices[last]
+            m.voices.truncate(last)
+        } else {
+            m.voices[i].pos = v.pos + n
+            m.voices[i].delay = v.delay - skip
+            i += 1
+        }
+    }
+    m.frame = end
+}
+
+fn Mixer.mix_ui(mut m: Mixer, mut out: [f32], master: f32) {
+    let step = 1.0 / m.rate.to_f32()
+    let frames = out.len() / 2
+    for slot in 0..UI_SLOTS {
+        let v = m.ui_voices[slot]
+        if v.id == NO_SOUND { continue }
+        let total = m.ui_sounds[v.id].len() / 2
+        for i in 0..frames {
+            if v.pos >= total {
+                if !v.repeat || total == 0 {
+                    v = UiVoice {}
+                    break
+                }
+                v.pos = 0
+            }
+            v.gain += std.f32.clamp(v.target - v.gain, -step, step)
+            if v.stopping && v.gain <= 0.0 {
+                v = UiVoice {}
+                break
+            }
+            out[i * 2] += m.ui_sounds[v.id][v.pos * 2] * v.gain * master
+            out[i * 2 + 1] += m.ui_sounds[v.id][v.pos * 2 + 1] * v.gain * master
+            v.pos += 1
+        }
+        m.ui_voices[slot] = v
+    }
+}
+
+/// `lead_us` is how long after now the buffer just mixed is heard.
+pub fn Mixer.update_clock(mut m: Mixer, now_us: i64, lead_us: i64, frames: u64) {
+    if m.paused { return }
+    let r = m.rate.to_i64()
+    let raw = m.frame / r * 1_000_000 + m.frame % r * 1_000_000 / r - lead_us - now_us
+    if !m.clock_valid {
+        m.clock_offset_us = raw
+        m.clock_valid = true
+        m.settle_frames = r
+        m.audio_err_us = 0
+        m.slew = 0
+        m.skip_frames = 0
+        m.hold_frames = 0
+    } else if m.settle_frames > 0 {
+        // A fresh stream fills its queue faster than real time, so the first readings run early.
+        m.settle_frames -= frames.to_i64()
+        m.clock_offset_us += (raw - m.clock_offset_us) / 8
+    } else {
+        m.steer(raw - m.clock_offset_us, frames)
+    }
+}
+
+/// The tick clock stays fixed after settling, and the audio follows it.
+fn Mixer.steer(mut m: Mixer, err_us: i64, frames: u64) {
+    // Readings taken mid-hold drift by design, as the song stands still while the clock runs.
+    if m.hold_frames > 0 { return }
+    m.audio_err_us += (err_us - m.audio_err_us) / 32
+    let off = us_to_frames(m.audio_err_us.abs(), m.rate)
+    if m.audio_err_us.abs() > SYNC_SKIP_US {
+        // Sized from the smoothed error, so one glitched reading cannot skip or hold for seconds.
+        if m.audio_err_us < 0 { m.skip_frames = off } else { m.hold_frames = off }
+        m.audio_err_us = 0
+        m.slew = 0
+    } else if m.audio_err_us.abs() <= SYNC_DEADBAND_US {
+        m.slew = 0
+    } else {
+        m.slew_carry += frames.to_i64()
+        let most = std.num.min(off, m.slew_carry / SLEW_PERIOD)
+        m.slew_carry = m.slew_carry % SLEW_PERIOD
+        m.slew = if m.audio_err_us > 0 { -most } else { most }
+    }
+}
+
+/// About 23 minutes of stereo at 48 kHz.
+const MAX_PREMIX_FRAMES: i64 = 67_108_864
+const POST_US: i64 = 3_000_000
+
+/// For autoplay: a dense chart overruns the live mixer, so every sound is rendered up front into one extra sample, replayed in chunks that each restart its voice where the last left off.
+/// False when the song is too long to hold mixed, which leaves `song` to the live mixer. Start the session with `premixed` as answered.
+pub fn premix(mut song: Song, rate: u32, last_time_us: i64, key_gain: f32, bg_gain: f32) -> bool {
+    let frames = std.num.max(us_to_frames(last_time_us.saturating_add(POST_US), rate), 1)
+    if frames > MAX_PREMIX_FRAMES { return false }
+    let m = Mixer.new(rate)
+    m.song = std.mem.replace(mut song, Song {})
+    let out: Vec<f32> = Vec.filled(frames.to_u64() * 2, 0.0f32)
+    while m.frame < frames {
+        // A sound retriggered within one call would overwrite its earlier start, so each call stops at the next sound.
+        let to = std.num.min(m.frame + FEED_MAX.to_i64(), frames)
+        let k = m.sched_pos
+        while k < m.song.schedule.len() && m.song.schedule[k].frame <= m.frame { k += 1 }
+        if k < m.song.schedule.len() { to = std.num.min(to, m.song.schedule[k].frame) }
+        let part = out.slice_mut(m.frame.to_u64() * 2, to.to_u64() * 2)
+        m.mix_song_into(mut part, Gains { key: key_gain, bg: bg_gain })
+    }
+    song.samples = std.mem.replace(mut m.song.samples, [])
+    let wav = song.samples.len().to_i32()
+    song.samples.push(actuon_client.decode.Sample { data: move out })
+    // A seek lands at most this late into the sound.
+    let chunk = std.num.max(rate / 20, 1)
+    let at: i64 = 0
+    while at < frames {
+        song.schedule.push(Sched { frame: at, wav, start: at.to_u32(), len: chunk, premixed: true })
+        at += chunk.to_i64()
+    }
+    true
+}
+
+/// Stretches `song` over `out` with ends aligned, so buffers join without resampler state.
+fn add_song(mut out: [f32], song: [f32]) {
+    let frames = out.len() / 2
+    let n = song.len() / 2
+    if n == frames || frames < 2 || n < 2 {
+        let m = std.num.min(frames, n) * 2
+        return mix_add(mut out[0..m], song[0..m], 1.0)
+    }
+    let step = (n - 1).to_f64() / (frames - 1).to_f64()
+    for i in 0..frames {
+        let pos = i.to_f64() * step
+        let j = std.num.min(pos.to_u64(), n - 1)
+        let k = std.num.min(j + 1, n - 1)
+        let t = (pos - j.to_f64()).to_f32()
+        out[i * 2] += std.f32.lerp(song[j * 2], song[k * 2], t)
+        out[i * 2 + 1] += std.f32.lerp(song[j * 2 + 1], song[k * 2 + 1], t)
+    }
+}
+
+/// `src` is as long as `dst`.
+pub fn mix_add(mut dst: [f32], src: [f32], gain: f32) {
+    let g = std.simd.f32x4.splat(gain)
+    let i: u64 = 0
+    while i + 4 <= dst.len() {
+        let sum = std.simd.f32x4.load_slice(dst, i).add(std.simd.f32x4.load_slice(src, i).mul(g))
+        sum.store_slice(mut dst, i)
+        i += 4
+    }
+    while i < dst.len() {
+        dst[i] += src[i] * gain
+        i += 1
+    }
+}
+
+fn soft_clip(mut buf: [f32]) {
+    for x in mut buf {
+        if x > 1.0 || x < -1.0 {
+            let c = std.f32.clamp(x, -1.5, 1.5)
+            x = c * (1.0 - c * c / 6.75)
+        }
+    }
+}

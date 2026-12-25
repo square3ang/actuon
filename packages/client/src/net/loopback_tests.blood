@@ -1,0 +1,90 @@
+// A one-machine server and archives for the tests in this folder.
+namespace actuon_client.loopback
+
+pub fn listen() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+pub fn ok(body: [u8]) -> Vec<u8> { reply("200 OK", body) }
+
+pub fn reply(status: str, body: [u8]) -> Vec<u8> {
+    let out = std.slice.to_vec(std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"))
+    out.push_bytes(body)
+    out
+}
+
+@derive(Eq, Show)
+pub struct Seen { pub line: str, pub body_len: u64 }
+
+/// One connection per reply; answers what each request was.
+pub fn serve(listener: std.os.Fd, replies: Vec<Vec<u8>>) -> Vec<Seen> needs { std.sys.Net } {
+    let seen: Vec<Seen> = []
+    for one in replies {
+        let peer = std.sys.Net.accept(listener) ?? return seen
+        defer std.sys.Net.close_quiet(move peer)
+        seen.push(read_request(peer) ?? Seen { line: "", body_len: 0 })
+        std.sys.Net.send(peer, one) ?? ()
+    }
+    seen
+}
+
+fn read_request(peer: std.os.Fd) -> Seen needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let end: Option<u64> = try text.find("\r\n\r\n")
+        if end is .Some(at) {
+            let want: u64 = 0
+            let head = text[..at].clone()
+            let lines = head.split("\r\n")
+            for line in lines {
+                if std.text.lower(line).starts_with("content-length:") { want = std.num.parse_u64(line[15..].trim()) ?? 0 }
+            }
+            if got.len() >= at + 4 + want { return Seen { line: text.split("\r\n")[0].clone(), body_len: got.len() - at - 4 } }
+        }
+        if std.sys.Net.recv(peer, mut got)? == 0 { return Seen { line: "cut short", body_len: got.len() } }
+    }
+}
+
+fn octal(n: u64, width: u64) -> str {
+    let out = ""
+    let left = n
+    for _ in 0..width {
+        out = "${left % 8}$out"
+        left = left / 8
+    }
+    out
+}
+
+fn put_text(mut head: Vec<u8>, at: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { head[at + i] = bytes[i] }
+}
+
+pub struct TarEntry { pub name: str, pub kind: str = "0", pub body: str = "" }
+
+pub fn tar_of(entries: Vec<TarEntry>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for e in entries {
+        let head = Vec.zeroed_u8(512)
+        put_text(mut head, 0, e.name)
+        put_text(mut head, 100, "0000644")
+        put_text(mut head, 108, "0000000")
+        put_text(mut head, 116, "0000000")
+        put_text(mut head, 124, octal(e.body.len(), 11))
+        put_text(mut head, 136, "00000000000")
+        put_text(mut head, 148, "        ")
+        put_text(mut head, 156, e.kind)
+        put_text(mut head, 257, "ustar")
+        put_text(mut head, 263, "00")
+        let sum: u64 = 0
+        for b in head { sum += b.to_u64() }
+        put_text(mut head, 148, octal(sum, 6))
+        head[154] = 0
+        out.push_bytes(head)
+        out.push_bytes(std.bytes.of_str(e.body))
+        out.push_bytes(Vec.zeroed_u8((512 - e.body.len() % 512) % 512))
+    }
+    out.push_bytes(Vec.zeroed_u8(1024))
+    out
+}

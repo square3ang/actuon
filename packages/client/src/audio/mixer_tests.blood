@@ -1,0 +1,186 @@
+namespace actuon_client.mixer
+
+priv fn sound(data: Vec<f32>) -> actuon_client.decode.Sample { actuon_client.decode.Sample { data: data.clone() } }
+
+priv fn playing(rate: u32, samples: Vec<actuon_client.decode.Sample>, schedule: Vec<Sched>) -> Mixer {
+    let m = Mixer.new(rate)
+    m.song = Song { samples: samples.clone(), schedule: schedule.clone() }
+    m.paused = false
+    m
+}
+
+priv fn mixed(mut m: Mixer, frames: u64, gains: Gains = Gains {}) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2, 9.0f32)
+    m.mix(mut out, gains)
+    out
+}
+
+test "times become frames, rounded down, and saturate" {
+    assert us_to_frames(1000000, 48000) == 48000
+    assert us_to_frames(-1, 48000) == -1
+    assert us_to_frames(std.i64.MAX, 2000000) == std.i64.MAX
+    assert us_to_frames(std.i64.MIN, 2000000) < -9000000000000000000
+    let hostile = Sched.of(actuon_client.session.Sound { at_us: std.i64.MAX, wav: 0, start_us: -5, len_us: std.i64.MAX }, 48000)
+    assert hostile.start == 0
+    assert hostile.len == 0xffff_ffff
+}
+
+test "a scheduled sound starts at its exact frame" {
+    let m = playing(48000, [sound([1.0, 1.0, 0.5, 0.5])], [Sched { frame: 10, wav: 0 }])
+    assert mixed(mut m, 8).all({ x => x == 0.0 })
+    let out = mixed(mut m, 8)
+    assert out[2] == 0.0
+    assert out[4] == 1.0
+    assert out[6] == 0.5
+    assert out[8] == 0.0
+}
+
+test "key sounds and background sounds take their own gain" {
+    let one = sound([1.0, 1.0])
+    let m = playing(48000, [one.clone(), one], [Sched { frame: 0, wav: 0 }, Sched { frame: 1, wav: 1, key: true }])
+    let out = mixed(mut m, 2, Gains { key: 0.5, bg: 0.25 })
+    assert out[0] == 0.25
+    assert out[2] == 0.5
+}
+
+test "the clock stays fixed after settling and the audio follows it" {
+    let m = playing(48000, [sound(Vec.filled(96000, 0.25f32))], [])
+    m.clock_valid = true
+    m.clock_offset_us = 123
+    m.update_clock(0, 0, 128)
+    assert m.clock_offset_us == 123
+    m.audio_err_us = 0
+    m.steer(SYNC_DEADBAND_US, 128)
+    assert m.slew == 0
+    m.audio_err_us = 10000
+    m.steer(10000, 512)
+    assert m.slew == -2
+    m.audio_err_us = -10000
+    m.steer(-10000, 512)
+    assert m.slew == 2
+    let from = m.frame
+    let _ = mixed(mut m, 512)
+    assert m.frame == from + 514
+
+    m.start_voice(0, 0, 0, 0, 1.0)
+    m.slew = 0
+    m.audio_err_us = -100000
+    m.steer(-100000, 128)
+    assert m.skip_frames == 4800
+    let _ = mixed(mut m, 128)
+    assert m.frame == from + 514 + 4928
+    assert m.voices[0].pos == 4928
+}
+
+test "audio far ahead holds the song until the clock catches up" {
+    let m = playing(48000, [sound(Vec.filled(96000, 0.25f32))], [])
+    m.start_voice(0, 0, 0, 0, 1.0)
+    m.audio_err_us = 60000
+    m.steer(60000, 128)
+    assert m.hold_frames == 2880
+    m.steer(-100000, 128)
+    assert m.skip_frames == 0
+    m.hold_frames = 0
+    m.audio_err_us = 49000
+    m.steer(5000000, 128)
+    assert m.hold_frames == 9778
+    m.hold_frames = 240
+    assert mixed(mut m, 128)[255] == 0.0
+    assert m.frame == 0
+    let out = mixed(mut m, 128)
+    assert m.frame == 16
+    assert out[2 * 111] == 0.0
+    assert out[2 * 112] == 0.25
+}
+
+test "slew stretches without clicks at the buffer ends" {
+    let song: Vec<f32> = []
+    for i in 0..9 {
+        let i: u64 = i
+        song.push(i.to_f32())
+        song.push(i.to_f32())
+    }
+    let out: Vec<f32> = Vec.filled(16, 0.0f32)
+    add_song(mut out, song)
+    assert out[0] == 0.0
+    assert out[14] == 8.0
+    assert out[2] > 1.0 && out[2] < 1.2
+}
+
+test "menu sounds play while paused, fade, and are freed only when silent" {
+    let m = Mixer.new(2)
+    let data: Vec<f32> = [1.0, 1.0, 0.5, 0.5]
+    m.apply(.AddSound { id: 0, data: data.clone() }, Gains {})
+    m.apply(.AddSound { id: 1, data }, Gains {})
+    m.apply(.UiPlay { slot: 1, id: 0, repeat: false, gain: 1.0 }, Gains {})
+    let out = mixed(mut m, 4)
+    assert out[0] == 1.0
+    assert out[2] == 0.5
+    assert out[4] == 0.0
+    assert m.frame == 0
+    // Volume 0 mutes a loop without ending it.
+    m.apply(.UiPlay { slot: 0, id: 1, repeat: true, gain: 0.0 }, Gains {})
+    let _ = mixed(mut m, 4)
+    m.apply(.UiGain { slot: 0, gain: 1.0 }, Gains {})
+    assert mixed(mut m, 4)[0] > 0.0
+    m.apply(.DropSound(1), Gains {})
+    m.sweep()
+    assert m.trash.ids.is_empty()
+    m.apply(.UiStop(0), Gains {})
+    let _ = mixed(mut m, 4)
+    m.sweep()
+    assert m.trash.ids.view_of() == [1u64]
+    assert m.trash.sounds[0].len() == 4
+}
+
+test "loading pauses, jumps and hands back the old song" {
+    let m = playing(48000, [sound([1.0, 1.0])], [Sched { frame: 0, wav: 0 }])
+    m.clock_valid = true
+    m.apply(.Load { song: Song { samples: [], schedule: [Sched { frame: 1, wav: 0 }, Sched { frame: 9, wav: 0 }] }, start_frame: 5, epoch: 7 }, Gains {})
+    assert m.paused && !m.clock_valid
+    assert m.frame == 5 && m.sched_pos == 1 && m.epoch == 7
+    assert m.trash.songs[0].samples.len() == 1
+    // Paused, a key makes no sound.
+    m.apply(.Play { wav: 0, start: 0, len: 0 }, Gains {})
+    assert m.voices.is_empty()
+}
+
+test "stopping a sound leaves the others, and loud mixes are clipped softly" {
+    let one = sound([1.0, 1.0, 1.0, 1.0])
+    let m = playing(48000, [one.clone(), one.clone(), one], [])
+    for wav in 0i32..3 { m.start_voice(wav, 0, 0, 0, 1.0) }
+    m.start_voice(2, 0, 0, 0, 1.0)
+    assert m.voices.len() == 3
+    m.apply(.StopWav(0), Gains {})
+    assert m.voices.len() == 2
+    let loud = mixed(mut m, 1)[0]
+    assert loud > 0.999 && loud <= 1.0
+    let quiet: Vec<f32> = [0.5, -1.25]
+    soft_clip(mut quiet)
+    assert quiet[0] == 0.5
+    assert quiet[1] > -1.0 && quiet[1] < -0.9
+}
+
+test "autoplay is premixed at exact frames with live retrigger rules, unless the song is too long" {
+    let b: Vec<f32> = []
+    for i in 0..2000 {
+        let i: u64 = i
+        b.push((i / 2 + 1).to_f32())
+    }
+    // At 1000 Hz: BGM at 2000, a key at 2000 and again at 2125, inside one live buffer.
+    let song = Song {
+        samples: [sound(Vec.filled(2000, 0.25f32)), sound(b)],
+        schedule: [Sched { frame: 2000, wav: 0 }, Sched { frame: 2000, wav: 1, key: true }, Sched { frame: 2125, wav: 1, key: true }],
+    }
+    assert !premix(mut song, 1000, 100000000000, 1.0, 1.0)
+    assert song.samples.len() == 2 && song.schedule.len() == 3
+    assert premix(mut song, 1000, 2500000, 1.0, 1.0)
+    assert song.samples.len() == 3
+    assert song.schedule[3] == Sched { frame: 150, wav: 2, start: 150, len: 50, premixed: true }
+    let mix = song.samples[2].data.clone()
+    assert mix[1999 * 2] == 0.0
+    assert mix[2000 * 2] == 1.25
+    assert mix[2124 * 2] == 125.25
+    // The second key cuts the first, as live play does.
+    assert mix[2125 * 2] == 1.25
+}

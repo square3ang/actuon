@@ -1,0 +1,63 @@
+namespace actuon_client.i18n
+
+fn placeholders(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    loop (at: u64 = 0) {
+        let open = text.find_from("{", at) ?? text.len()
+        if open == text.len() { break }
+        let close = text.find_from("}", open) ?? text.len()
+        out.push(text[close - 1..close].clone())
+        continue(close)
+    }
+    out.sort()
+    out
+}
+
+test "every string has text in every language, with the same placeholders" {
+    for r in ROWS {
+        let want = placeholders(r[0])
+        for text in r {
+            assert !text.is_empty()
+            assert placeholders(text) == want
+        }
+    }
+}
+
+test "rows are sorted and unique, or the lookup misses them" {
+    for i in 1..ROWS.len() { assert ROWS[i - 1][0] < ROWS[i][0] }
+}
+
+test "lookups follow the language and reorder numbers" {
+    let args: Vec<str> = ["3".clone(), "12".clone()]
+    assert Lang.En.fill("IR: #{d} of {d}", args) == "IR: #3 of 12"
+    assert Lang.Ko.fill("IR: #{d} of {d}", args) == "IR: 12명 중 3위"
+    assert Lang.Ko.tr("Settings") == "설정"
+    assert Lang.Zh.tr("Settings") == "设置"
+}
+
+test "an unknown saved language is not trusted" {
+    assert from_code("ja") == .Some(.Ja)
+    assert from_code("xx").is_none()
+    assert from_code("").is_none()
+}
+
+test "every literal the screens look up has a row" {
+    provide { std.sys.Host } {
+        for file in std.sys.Fs.list("packages/client/src/ui")? {
+            if !file.name.ends_with(".blood") || file.name.ends_with("_tests.blood") { continue }
+            let source = std.sys.Fs.read_text("packages/client/src/ui/${file.name}")?
+            for call in [".tr(\"", ".fill(\""] {
+                loop (at: u64 = 0) {
+                    let from = source.find_from(call, at) ?? source.len()
+                    if from == source.len() { break }
+                    let start = from + call.len()
+                    let end = source.find_from("\"", start) ?? source.len()
+                    let key = source[start..end].clone()
+                    if row(key).is_none() { std.sys.Stdio.eprintln("${file.name}: $key") }
+                    assert row(key).is_some()
+                    continue(end)
+                }
+            }
+        }
+    }
+}

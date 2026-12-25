@@ -1,0 +1,329 @@
+namespace actuon_client.db
+
+pub const CHART_EXTS: [str; 5] = [".bms", ".bme", ".bml", ".pms", ".bmson"]
+
+fn is_chart(name: str) -> bool {
+    let low = std.text.lower(name)
+    CHART_EXTS.any({ e => low.ends_with(e) })
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScanStats { pub parsed: u32 = 0, pub removed: u32 = 0, pub failed: u32 = 0 }
+
+/// Read by the UI while a scan runs. `cancel` stops it between folders and charts, so quitting does not wait out a whole library.
+pub struct ScanControl { pub progress: Atomic<u32>, pub cancel: Atomic<bool> }
+
+pub fn ScanControl.new() -> ScanControl { ScanControl { progress: Atomic.new(0u32), cancel: Atomic.new(false) } }
+
+@derive(Copy)
+pub struct Canceled {}
+
+/// Bounds memory, as parsed chart summaries wait in memory for their insert.
+const SCAN_BATCH: u64 = 1024
+
+struct ScanJob { path: str, folder: str, mtime: i64, size: i64 }
+
+struct ChartFacts { chart: actuon_core.Chart, has_open_ln: bool }
+
+/// The scan parses one #RANDOM branch, and LN in another counts too: a CN play there must not land in the LN row.
+fn may_open_ln(chart: actuon_core.Chart, bytes: [u8]) -> bool {
+    if chart.notes.any({ n => n.ln_open }) { return true }
+    if !chart.has_random { return false }
+    // Erring towards open only keeps more plays apart by LN mode.
+    let start: u64 = 0
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] != '\n' && bytes[i] != '\r' { continue }
+        if opens_ln(bytes[start..i]) { return true }
+        start = i + 1
+    }
+    false
+}
+
+fn opens_ln(line: [u8]) -> bool {
+    if line.len() <= 6 || line[0] != '#' { return false }
+    if std.text.lower(std.text.from_utf8_lossy(line[..6])) == "#lnobj" { return true }
+    std.text.is_ascii_digit(line[1]) && std.text.is_ascii_digit(line[2]) && std.text.is_ascii_digit(line[3]) && (line[4] == '5' || line[4] == '6')
+}
+
+fn read_facts(path: str) -> Option<ChartFacts> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(path)).ok()?
+    let chart = (try actuon_core.parse_chart(actuon_core.Format.of(path), bytes, actuon_core.ParseOptions { unlimited: true })).ok()?
+    let has_open_ln = may_open_ln(chart, bytes)
+    // The rest of a chart is far larger than its facts, and a batch keeps a thousand.
+    chart.notes = []
+    chart.bg = []
+    chart.bga = []
+    chart.timelines = []
+    chart.hidden = []
+    chart.wavs = []
+    chart.bmps = []
+    .Some(ChartFacts { chart, has_open_ln })
+}
+
+fn read_job(path: str, control: ScanControl) -> Option<ChartFacts> needs { std.sys.Fs } {
+    if control.cancel.load(.Acquire) { return .None }
+    let facts = read_facts(path)
+    let _ = control.progress.fetch_add(1u32, .Relaxed)
+    facts
+}
+
+const INSERT_SONG: str = "INSERT OR REPLACE INTO song(path,folder,sha256,md5,title,subtitle,artist,subartist,genre,level,difficulty,mode,notes,min_bpm,max_bpm,length_ms,has_ln,stagefile,banner,preview,mtime,size,has_open_ln) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)"
+
+fn song_args(job: ScanJob, facts: ChartFacts) -> Vec<Arg> {
+    let c = facts.chart
+    [
+        .Text(job.path.clone()), .Text(job.folder.clone()), .Text(c.sha256.clone()), .Text(c.md5.clone()),
+        .Text(c.title.clone()), .Text(c.subtitle.clone()), .Text(c.artist.clone()), .Text(c.subartist.clone()),
+        .Text(c.genre.clone()), .Text(c.playlevel.clone()), .Int(c.difficulty.to_i64()), .Int(c.mode.index().to_i64()),
+        .Int(c.total_notes.to_i64()), .Float(c.min_bpm), .Float(c.max_bpm), .Int(c.last_time_us / 1000),
+        .Int(if c.has_ln { 1 } else { 0 }), .Text(c.stagefile.clone()), .Text(c.banner.clone()), .Text(c.preview.clone()),
+        .Int(job.mtime), .Int(job.size), .Int(if facts.has_open_ln { 1 } else { 0 }),
+    ]
+}
+
+/// Parses on every core; the inserts stay on this task, which owns the connection.
+fn insert_batch(db: Db, jobs: Vec<ScanJob>, control: ScanControl, mut stats: ScanStats) needs { ScanAccess } fails { DbError, Canceled } {
+    if jobs.is_empty() { return }
+    let parsed = std.tasks.par_map_dynamic(jobs, 1) { job => read_job(job.path, control) }
+    // Charts skipped for the cancel are not unreadable ones.
+    if control.cancel.load(.Acquire) { fail Canceled {} }
+    let ins = db.prepare(INSERT_SONG)?
+    defer ins.finalize()
+    let unparsed = db.prepare("INSERT OR REPLACE INTO unparsed(path,mtime,size) VALUES(?1,?2,?3)")?
+    defer unparsed.finalize()
+    // Held only for the inserts: a score saved during a long scan must not wait for the scan.
+    db.begin()?
+    errdefer db.rollback()
+    for i in 0..jobs.len() {
+        if parsed[i] is .Some(facts) {
+            ins.run(song_args(jobs[i], facts))?
+            stats.parsed += 1
+        } else {
+            std.sys.Stdio.eprintln("not a chart this player can read: ${jobs[i].path}")
+            unparsed.run([.Text(jobs[i].path.clone()), .Int(jobs[i].mtime), .Int(jobs[i].size)])?
+            stats.failed += 1
+        }
+    }
+    db.commit()?
+}
+
+pub bundle ScanAccess = { Access, Mounts, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+
+@derive(Copy, Eq)
+struct Known { mtime: i64, size: i64, unparsed: bool }
+
+fn load_known(db: Db) -> Map<str, Known> needs { Access } fails { DbError } {
+    let out: Map<str, Known> = Map.new()
+    let st = db.prepare("SELECT path, mtime, size, 0 FROM song UNION ALL SELECT path, mtime, size, 1 FROM unparsed")?
+    defer st.finalize()
+    while st.next()? {
+        let _ = out.ensure(st.text(0), Known { mtime: st.int(1), size: st.int(2), unparsed: st.int(3) != 0 })
+    }
+    out
+}
+
+struct Walk { dir: str, deep: bool }
+
+struct Scan {
+    stats: ScanStats = ScanStats {}
+    seen: Set<str> = Set.new()
+    batch: Vec<ScanJob> = []
+    stack: Vec<Walk> = []
+    /// A folder that could not be read keeps its rows, so an unplugged library does not vanish.
+    unread: Vec<str> = []
+    /// Charts not seen lose their rows: every one under a tree, and those directly in a flat folder.
+    trees: Vec<str> = []
+    flat: Vec<str> = []
+    /// Real paths of listed folders: links like `a -> .` would otherwise branch until ELOOP.
+    visited: Set<str> = Set.new()
+}
+
+pub fn scan(db: Db, roots: Vec<str>, control: ScanControl, mut watch: Watch) -> ScanStats needs { ScanAccess } fails { DbError, Canceled } {
+    // The watch has handed over its changes, and a scan that stops short would lose them.
+    errdefer { watch.lost = true }
+    run_scan(db, roots, control, mut watch)?
+}
+
+fn run_scan(db: Db, roots: Vec<str>, control: ScanControl, mut watch: Watch) -> ScanStats needs { ScanAccess } fails { DbError, Canceled } {
+    let s = Scan {}
+    let outer = outer_roots(roots)
+    let changed = watch.changed(outer)
+    let incremental = changed.is_some()
+    if changed is .Some(dirs) {
+        // Before any walk: a folder now under the same name, or moved into another watched one, must be walked afresh.
+        for (dir, gone) in dirs.entries() {
+            if !gone {
+                s.stack.push(Walk { dir: dir.clone(), deep: false })
+            } else if watch.watched(dir) {
+                watch.drop_tree(dir)
+                s.trees.push(dir.clone())
+            }
+        }
+    } else {
+        for r in outer {
+            s.stack.push(Walk { dir: r.clone(), deep: true })
+            s.trees.push(r.clone())
+        }
+    }
+    let known: Map<str, Known> = if incremental { Map.new() } else { load_known(db)? }
+    let look = db.prepare("SELECT mtime, size FROM song WHERE path=?1 UNION ALL SELECT mtime, size FROM unparsed WHERE path=?1 LIMIT 1")?
+    defer look.finalize()
+    loop {
+        let job = s.stack.pop() ?? break
+        if control.cancel.load(.Acquire) { fail Canceled {} }
+        let files = s.walk(job, mut watch)
+        for file in files {
+            let st = actuon_client.fs.stat(file) ?? continue
+            let size = st.size.to_i64()
+            let same = if incremental {
+                look.bind([.Text(file.clone())])?
+                let hit = look.next()? && look.int(0) == st.mtime && look.int(1) == size
+                look.reset()
+                hit
+            } else if known.lookup(file) is .Some(k) {
+                k.mtime == st.mtime && k.size == size
+            } else {
+                false
+            }
+            if same { continue }
+            s.batch.push(ScanJob { path: file.clone(), folder: job.dir.clone(), mtime: st.mtime, size })
+            if s.batch.len() == SCAN_BATCH {
+                insert_batch(db, s.batch, control, mut s.stats)?
+                s.batch = []
+            }
+        }
+    }
+    insert_batch(db, s.batch, control, mut s.stats)?
+    s.drop_unseen(db, known, incremental)?
+    s.stats
+}
+
+/// The folder's charts not seen before; its subfolders go on the stack.
+fn Scan.walk(mut s: Scan, job: Walk, mut watch: Watch) -> Vec<str> needs { ScanAccess } {
+    let dir = job.dir.clone()
+    if job.deep {
+        let real = std.path.resolve(dir) ?? dir.clone()
+        if !s.visited.insert(real.clone()) || watch.has(real) { return [] }
+        watch.add(dir, real)
+    }
+    let entries = try { actuon_client.fs.list(dir)? } catch {
+        err => {
+            // A changed folder that is gone shows as missing from its parent's listing.
+            if job.deep || !(err.kind is .NotFound) { std.sys.Stdio.eprintln("cannot read $dir: $err") }
+            if job.deep { s.unread.push(dir) }
+            return []
+        },
+    }
+    if !job.deep {
+        s.flat.push(dir.clone())
+        for child in watch.children(dir) {
+            let name = std.path.file_name(child) ?? continue
+            if entries.any({ e => e.is_dir && e.name == name }) { continue }
+            watch.drop_tree(child)
+            s.trees.push(child.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.is_dir {
+            if e.name.starts_with(".") || (!job.deep && watch.watched(full)) { continue }
+            if !job.deep { s.trees.push(full.clone()) }
+            s.stack.push(Walk { dir: full, deep: true })
+        } else if is_chart(e.name) && s.seen.insert(full.clone()) {
+            // A changed folder may also be walked from its parent's listing, so only the first sight counts.
+            out.push(full)
+        }
+    }
+    out
+}
+
+fn Scan.drop_unseen(mut s: Scan, db: Db, known: Map<str, Known>, incremental: bool) needs { Access } fails { DbError } {
+    let gone: Vec<(str, bool)> = []
+    if incremental {
+        for i in 0..s.trees.len() {
+            // A tree inside another adds nothing, and deleting a pack reports every folder in it.
+            if s.trees.any({ outer => is_under(s.trees[i], outer) }) { continue }
+            s.find_unseen(db, s.trees[i], mut gone)?
+        }
+        for dir in s.flat {
+            let all: Vec<(str, bool)> = []
+            s.find_unseen(db, dir, mut all)?
+            for (path, unparsed) in all { if is_directly_in(path, dir) { gone.push((path.clone(), unparsed)) } }
+        }
+    } else {
+        // The full scan already loaded every row.
+        for (path, row) in known.entries() {
+            if !s.trees.any({ dir => is_under(path, dir) }) || !s.is_unseen(path) { continue }
+            gone.push((path.clone(), row.unparsed))
+        }
+    }
+    if gone.is_empty() { return }
+    let del = db.prepare("DELETE FROM song WHERE path=?1")?
+    defer del.finalize()
+    let forget = db.prepare("DELETE FROM unparsed WHERE path=?1")?
+    defer forget.finalize()
+    db.begin()?
+    errdefer db.rollback()
+    for (path, unparsed) in gone {
+        if unparsed {
+            forget.run([.Text(path.clone())])?
+            continue
+        }
+        del.run([.Text(path.clone())])?
+        // A tree and a flat folder may both name a chart.
+        s.stats.removed += db.changes().to_u32()
+    }
+    db.commit()?
+}
+
+fn Scan.is_unseen(s: Scan, path: str) -> bool {
+    !s.seen.contains(path) && !s.unread.any({ u => is_under(path, u) })
+}
+
+/// The bounds are a byte range, which uses the index; SQLite's case-insensitive LIKE cannot.
+const UNDER: str = "SELECT path, 0 FROM song WHERE path>=?1 AND path<?2 UNION ALL SELECT path, 1 FROM unparsed WHERE path>=?1 AND path<?2"
+
+fn Scan.find_unseen(s: Scan, db: Db, dir: str, mut gone: Vec<(str, bool)>) needs { Access } fails { DbError } {
+    let st = db.prepare(UNDER, [.Text(dir.clone()), .Text(prefix_end(dir))])?
+    defer st.finalize()
+    while st.next()? {
+        let path = st.text(0)
+        if is_under(path, dir) && s.is_unseen(path) { gone.push((path, st.int(1) != 0)) }
+    }
+}
+
+/// Sorts after every path that starts with `prefix`, as U+10FFFF is the last character of all.
+fn prefix_end(prefix: str) -> str { "$prefix\u{10FFFF}" }
+
+/// Else a folder added inside another root would be scanned and listed twice.
+pub fn outer_roots(roots: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in roots {
+        if !roots.any({ o => is_under(r, o) }) && !out.contains(r) { out.push(r.clone()) }
+    }
+    out
+}
+
+pub fn holds(dir: str, path: str) -> bool { dir == path || is_under(path, dir) }
+
+/// A whole folder name must match: /mnt/bms does not hold /mnt/bms2/a.bms.
+pub fn is_under(path: str, dir: str) -> bool {
+    if dir.is_empty() || path.len() <= dir.len() || !path.starts_with(dir) { return false }
+    std.path.is_sep_in(std.path.host_flavor(), dir.byte(dir.len() - 1)) || std.path.is_sep_in(std.path.host_flavor(), path.byte(dir.len()))
+}
+
+/// Right inside `dir`, not deeper; a root may end in a separator, so a parent path would not match it.
+pub fn is_directly_in(path: str, dir: str) -> bool {
+    if !is_under(path, dir) { return false }
+    let at = dir.len()
+    let flavor = std.path.host_flavor()
+    while at < path.len() && std.path.is_sep_in(flavor, path.byte(at)) { at += 1 }
+    for i in at..path.len() { if std.path.is_sep_in(flavor, path.byte(i)) { return false } }
+    true
+}
+
+/// A LIKE pattern, escaped with a backslash, for text that starts with `prefix`.
+pub fn like_prefix(prefix: str) -> str {
+    "${prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+}

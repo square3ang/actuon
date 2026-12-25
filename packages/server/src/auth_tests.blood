@@ -1,0 +1,121 @@
+namespace actuon_server
+
+fn code_of<T>(r: Result<T, ApiError>) -> u16 {
+    match r {
+        .Ok(_) => 200,
+        .Err(e) => e.code,
+    }
+}
+
+fn test_db() -> Db needs { Sqlite } fails { DbError } {
+    let db = Db.open(":memory:")?
+    initialize(db)?
+    db
+}
+
+fn login_code(db: Db, ip64: str, ip48: str, name: str) -> u16 needs { Sqlite, std.sys.Clock } fails { DbError } {
+    try { login_throttle(db, ip64, ip48, name)?; 200 } catch { ApiError { code, .. } => code, _ => ? }
+}
+
+fn register_code(db: Db, ip64: str, ip48: str) -> u16 needs { Sqlite, std.sys.Clock } fails { DbError } {
+    try { register_throttle(db, ip64, ip48)?; 200 } catch { ApiError { code, .. } => code, _ => ? }
+}
+
+fn throttle_code(db: Db, key: str, window_secs: i64, limit: i64) -> u16 needs { Sqlite, std.sys.Clock } fails { DbError } {
+    try { throttle(db, key, window_secs, limit)?; 200 } catch { ApiError { code, .. } => code, _ => ? }
+}
+
+fn key_of(ip: str, v6_segments: u64) -> str {
+    client_key(.Some(ip.clone()), .None, v6_segments)
+}
+
+test "hash validation rejects paths" {
+    assert valid_sha("a".repeat(64))
+    assert !valid_sha("../../etc/passwd")
+    assert !valid_sha("A".repeat(64))
+}
+
+test "a name cannot hide characters" {
+    assert valid_name("square3ang")
+    assert valid_name("한글 a_b-c.d/e")
+    assert !valid_name("square3ang\u{200B}")
+    assert !valid_name("\u{202E}gna3erauqs")
+    assert !valid_name("square3ang ")
+    assert !valid_name("")
+    assert !valid_name("x".repeat(33))
+    assert valid_name("\u{3042}\u{30A2}\u{30FC}\u{6F22}")
+    assert !valid_name("squ\u{0430}re")
+    assert !valid_name("\u{1112}\u{1161}\u{11AB}")
+    assert !valid_name("\u{FF53}quare")
+}
+
+test "passwords verify against the old server's hashes" {
+    // Written by libargon2 with the Rust crate's default costs.
+    let old = r#"$argon2id$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$rk2Mi3E4dgRMg0fHaYaptWVZRKqs//6b6k3/nntqGJk"#
+    assert hash_password("correct horse", b"0123456789abcdef")? == old
+    assert password_matches("correct horse", old)?
+    assert !password_matches("wrong horse", old)?
+    assert (try password_matches("x", "")) is .Err(_)
+    assert (try password_matches("x", r#"$argon2id$v=19$m=a,t=2,p=1$AAAAAAAAAAA$AAAA"#)) is .Err(_)
+}
+
+test "throttling sees the client behind the proxy" {
+    let proxy = try std.sys.IpAddr.parse("127.0.0.1")
+    let proxy = proxy.ok()
+    assert client_key(.Some("198.51.100.7"), proxy, 4) == "198.51.100.7"
+    assert client_key(.Some("not an address"), proxy, 4) == "127.0.0.1"
+    assert client_key(.None, proxy, 4) == "127.0.0.1"
+    assert client_key(.None, .None, 4) == "unknown"
+    assert key_of("2001:db8:1:2::a", 4) == key_of("2001:db8:1:2::b", 4)
+    assert key_of("2001:db8:1:2::a", 4) != key_of("2001:db8:1:3::a", 4)
+    assert key_of("2001:db8:1:2::a", 3) == key_of("2001:db8:1:3::a", 3)
+    assert key_of("::ffff:198.51.100.1", 4) == "198.51.100.1"
+}
+
+test "a throttle counts per key within its window across restarts" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.r#test.TempDir.with_prefix("actuon-throttle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("ir.db")?
+        let db = Db.open(path)?
+        initialize(db)?
+        assert throttle_code(db, "a", 60, 1)? == 200
+        assert throttle_code(db, "a", 60, 1)? == 429
+        assert throttle_code(db, "b", 60, 1)? == 200
+        // An expired window starts over.
+        assert throttle_code(db, "c", 0, 1)? == 200
+        assert throttle_code(db, "c", 0, 1)? == 200
+        db.close()
+        let other = Db.open(path)?
+        assert throttle_code(other, "a", 60, 1)? == 429
+        assert valid_sha(other.find_text("SELECT key FROM attempt LIMIT 1", [])? ?? "")
+        other.close()
+    }
+}
+
+test "a login flood adds no rows once banned and a /48 shares one cap" {
+    provide { std.sys.Host, Sqlite } {
+        let db = test_db()?
+        defer db.close()
+        let ip = "198.51.100.9"
+        for i in 0..30 { assert login_code(db, ip, ip, "u$i")? == 200 }
+        let rows = db.count("SELECT COUNT(*) FROM attempt", [])?
+        for i in 0..20 { assert login_code(db, ip, ip, "flood$i")? == 429 }
+        assert db.count("SELECT COUNT(*) FROM attempt", [])? == rows
+        let ip48 = key_of("2001:db8:abcd::1", 3)
+        for i in 0..60 { assert login_code(db, key_of("2001:db8:abcd:$i::1", 4), ip48, "target")? == 200 }
+        assert login_code(db, key_of("2001:db8:abcd:ffff::1", 4), ip48, "target")? == 429
+    }
+}
+
+test "signups from one /48 share a cap" {
+    provide { std.sys.Host, Sqlite } {
+        let db = test_db()?
+        defer db.close()
+        let ip48 = key_of("2001:db8:abcd::1", 3)
+        for i in 0..40 { assert register_code(db, key_of("2001:db8:abcd:$i::1", 4), ip48)? == 200 }
+        let rows = db.count("SELECT COUNT(*) FROM attempt", [])?
+        for i in 0..20 { assert register_code(db, key_of("2001:db8:abcd:1$i::1", 4), ip48)? == 429 }
+        assert db.count("SELECT COUNT(*) FROM attempt", [])? == rows
+    }
+}

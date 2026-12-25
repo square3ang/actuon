@@ -1,0 +1,160 @@
+namespace actuon_client.config
+
+fn parsed(text: str) -> Config fails { NotFound } { parse(text) ?? fail NotFound {} }
+
+test "an older gauge setting moves to the gauge and its auto shift" {
+    let shifted = parsed("{\"gauge\":6}")?
+    assert shifted.gauge_type == 4
+    assert shifted.play_options(0).gas == .SelectToUnder
+    let hard = parsed("{\"gauge\":3,\"random\":200,\"double_option\":9}")?
+    let options = hard.play_options(7)
+    assert options.gauge == .Hard
+    assert options.gas == .None
+    assert options.random == .SRandomEx
+    assert options.seed == 7
+    assert hard.assist_of().auto_scratch
+}
+
+test "the highest option of each kind is a real one" {
+    let cfg = parsed("{\"gauge_type\":99,\"gauge_auto_shift\":99,\"gas_floor\":99,\"random2\":99,\"judge_algorithm\":99,\"ln_mode\":99}")?
+    let o = cfg.play_options(0)
+    assert o.gauge == .Hazard
+    assert o.gas == .SelectToUnder
+    assert o.gas_floor == .Normal
+    assert o.random2 == .SRandomEx
+    assert o.algorithm == .Lowest
+    assert o.ln_mode == .Hcn
+}
+
+test "each assist name has its flag, in beatoraja's order" {
+    let a = Assists {}
+    a.toggle(0)
+    a.toggle(6)
+    assert a == Assists { expand_judge: true, no_mine: true }
+    a.toggle(0)
+    assert a == Assists { no_mine: true }
+    let guide = Assist { picked: Assists { bpm_guide: true } }
+    assert guide.is_any()
+    assert !guide.judging()
+}
+
+test "a slot overrides the default skin, and can ask for the built-in look" {
+    let cfg = parsed("{\"skin\":\"dir\",\"skins\":{\"result\":\"\",\"beat14\":\"file\",\"select\":\"builtin\"}}")?
+    assert cfg.skin_for(.Result) == "dir"
+    assert cfg.skin_for(.Beat14) == "file"
+    assert cfg.skin_for(.Select) == ""
+    assert cfg.skin_for(.Decide) == "dir"
+}
+
+test "4 and 6 keys bind straight to their lanes" {
+    let cfg = Config {}
+    assert cfg.bindings(.Beat4)[14] == .Some(Binding { lane: 3, key: 0 })
+    assert cfg.bindings(.Beat6)[15] == .Some(Binding { lane: 5, key: 0 })
+}
+
+test "each mode keeps its own keys, and old configs carry over" {
+    let cfg = Config {}
+    cfg.p1[0] = 100
+    cfg.p1[7] = 101
+    cfg.p2[0] = 102
+    cfg.p2[8] = 60000
+    assert cfg.bindings(.Beat5)[100] == .Some(Binding { lane: 0, key: 0 })
+    assert cfg.bindings(.Beat5)[101] == .Some(Binding { lane: 5, key: 0 })
+    assert cfg.bindings(.Beat7)[224] == .Some(Binding { lane: 7, key: 1 })
+    assert cfg.bindings(.Beat10)[102] == .Some(Binding { lane: 6, key: 0 })
+    assert cfg.bindings(.Beat14)[102] == .Some(Binding { lane: 8, key: 0 })
+    cfg.set_key(.Beat5, 0, 200)
+    assert cfg.bindings(.Beat5)[200] == .Some(Binding { lane: 0, key: 0 })
+    assert cfg.bindings(.Beat7)[200] == .None
+    assert cfg.bindings(.Beat7)[100] == .Some(Binding { lane: 0, key: 0 })
+    assert cfg.bindings(.Beat5)[100] == .None
+}
+
+test "a config survives saving, and old menu volumes reset to full once" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("config")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        assert load(dir).cfg == Config {}
+        std.sys.write_text(path(dir), "{\"bgm_volume\":0.7,\"sfx_volume\":0.25,\"unknown\":[1]}")?
+        let first = load(dir)
+        assert first.cfg.bgm_volume == 1.0
+        assert first.cfg.sfx_volume == 1.0
+        first.cfg.bgm_volume = 0.0
+        first.cfg.sfx_volume = 0.25
+        first.cfg.roots = ["/bms/아"]
+        first.cfg.skins.insert("select", "x")
+        first.cfg.set_key(.Beat10, 13, 9)
+        save(dir, first.file, first.cfg)?
+        first.cfg.bgm_volume_migrated = true
+        first.cfg.sfx_volume_migrated = true
+        assert load(dir).cfg == first.cfg
+    }
+}
+
+test "a broken config is kept aside, and never written over when it cannot be moved" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("config-bad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let p = path(dir)
+        for text in ["{ not json", "{\"p1\":[1,2]}", "{\"width\":\"wide\"}"] {
+            std.sys.write_text(p, text)?
+            let loaded = load(dir)
+            assert loaded.file == .SetAside
+            assert loaded.cfg == Config {}
+            assert !actuon_client.fs.exists(p)
+            assert std.sys.Fs.read_text("$p.bad")? == text
+        }
+        // A folder in the way makes the move fail.
+        std.sys.Fs.remove("$p.bad")?
+        std.sys.Fs.make_dir_all("$p.bad/x")?
+        std.sys.write_text(p, "{ not json")?
+        let stuck = load(dir)
+        assert stuck.file == .Stuck
+        let saved: Option<()> = try save(dir, stuck.file, stuck.cfg)
+        assert saved is .None
+        assert std.sys.Fs.read_text(p)? == "{ not json"
+    }
+}
+
+test "the dead download default is replaced, custom ones stay" {
+    assert migrate_download_url("https://bms.wrigglebug.xyz/download/package/{md5}") == DEFAULT_DOWNLOAD_URL
+    assert migrate_download_url("https://bms.alvorna.com/api/hash?md5={md5}") == DEFAULT_DOWNLOAD_URL
+    assert migrate_download_url("https://example.com/{md5}") == "https://example.com/{md5}"
+}
+
+test "a saved plain-HTTP IR on the internet signs out, one at home stays" {
+    let away = Config { ir_url: "http://ir.example.com", ir_token: "t" }
+    assert drop_plain_ir(mut away)
+    assert away.ir_url == DEFAULT_IR_URL
+    assert away.ir_token == ""
+    let home = parsed("{\"ir_url\":\"http://192.168.0.5:8730//\",\"ir_token\":\"t\"}")?
+    assert !drop_plain_ir(mut home)
+    assert home.ir_url == "http://192.168.0.5:8730"
+    assert home.ir_token == "t"
+}
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.001 && b - a < 0.001 }
+
+test "lift and the lane cover leave part of the lane open" {
+    let cfg = Config { lane_cover: 0.6 }
+    cfg.set_lift(0.5)
+    assert near(cfg.lift, 0.3)
+    cfg.set_cover(0.9)
+    assert near(cfg.open_lane(), 0.1)
+    cfg.set_hidden(-1.0)
+    assert cfg.hidden == 0.0
+}
+
+test "audio, timing and volume settings stay within safe bounds" {
+    let cfg = Config { width: 0, height: 10, audio_rate: 0, audio_frames: 0, green_ms: 0, bgm_volume: 10.0, volume: -1.0 }
+    clamp_options(mut cfg)
+    assert cfg.width == 320 && cfg.height == 240
+    assert cfg.audio_rate == 48000 && cfg.audio_frames == 128 && cfg.green_ms == 600
+    assert cfg.bgm_volume == 2.0 && cfg.volume == 0.0
+    cfg.audio_rate = 100
+    cfg.audio_frames = 99999
+    clamp_options(mut cfg)
+    assert cfg.audio_rate == 8000 && cfg.audio_frames == 4096
+}

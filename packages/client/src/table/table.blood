@@ -1,0 +1,247 @@
+// bmstable difficulty tables: HTML meta tag to header JSON (with "course") to data JSON.
+namespace actuon_client.table
+
+pub struct BadTable { pub why: str }
+
+fn find_meta(html: str) -> Option<str> {
+    let low = std.text.lower(html)
+    let pos: u64 = 0
+    loop {
+        let start = low.find_from("<meta", pos) ?? return .None
+        let end = low.find_from(">", start) ?? return .None
+        pos = end
+        let tag = low[start..end]
+        if !tag.contains("bmstable") || !tag.contains("name") { continue }
+        let content = tag.find("content") ?? continue
+        let eq = tag.find_from("=", content) ?? continue
+        let value = html[start + eq + 1..end].trim()
+        if value.is_empty() { continue }
+        let quote = value.byte(0)
+        if quote == '"' || quote == '\'' {
+            let rest = value[1..]
+            let close = rest.find(if quote == '"' { "\"" } else { "'" }) ?? continue
+            return .Some(rest[..close].clone())
+        }
+        let close = std.num.min(value.find(" ") ?? value.len(), value.find("/") ?? value.len())
+        return .Some(value[..close].clone())
+    }
+}
+
+/// Table JSON is UTF-8 by spec, but older tables are served as Shift-JIS.
+fn json_text(bytes: [u8]) -> str {
+    let encoding = if std.bytes.is_valid_utf8(bytes) { actuon_core.Encoding.Utf8 } else { actuon_core.detect_encoding(bytes) }
+    actuon_core.decode_text(bytes, encoding)
+}
+
+fn parse_json(text: str) -> std.json.Doc from { text } fails { BadTable } {
+    try { std.json.Doc.parse(text)? } catch { _ => fail BadTable { why: "not JSON" } }
+}
+
+fn fetched<T>(move got: Result<T, actuon_client.web.Error>) -> T fails { BadTable } {
+    match got {
+        .Ok(v) => v,
+        .Err(err) => fail BadTable { why: "$err" },
+    }
+}
+
+fn text_of(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// Levels may be strings or numbers in the wild.
+fn level_text(node: std.json.DocNode) -> str {
+    if node.is_number() { return std.text.from_utf8_lossy(node.raw_bytes()) }
+    node.as_str() ?? ""
+}
+
+fn finite(text: str) -> Option<f64> {
+    let v = (try std.num.parse_f64(text)).ok()?
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// Numbers first, by value.
+fn level_order(l: str, r: str) -> std.Ordering {
+    match (finite(l), finite(r)) {
+        (.Some(a), .Some(b)) => if a < b { .Less } else if b < a { .Greater } else { .Equal },
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => l.cmp(r),
+    }
+}
+
+fn hash_list(course: std.json.DocNode) -> str {
+    let out: Vec<str> = []
+    for (key, kind) in [("md5", "m"), ("sha256", "s")] {
+        let list = course.get(key) ?? continue
+        let it = list.elems()
+        while it.next(list) is .Some(hash) { add_hash(mut out, kind, hash.as_str() ?? "") }
+    }
+    if course.get("charts") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(chart) {
+            let sha256 = text_of(chart, "sha256")
+            if sha256.is_empty() { add_hash(mut out, "m", text_of(chart, "md5")) } else { add_hash(mut out, "s", sha256) }
+        }
+    }
+    std.text.join(out, ",")
+}
+
+fn add_hash(mut out: Vec<str>, kind: str, hash: str) {
+    if !hash.is_empty() { out.push("$kind:$hash") }
+}
+
+/// True when the course had charts to store.
+fn store_course(st: actuon_client.db.Stmt, url: str, course: std.json.DocNode) -> bool needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let hashes = hash_list(course)
+    if hashes.is_empty() { return false }
+    let constraints = ""
+    if course.get("constraint") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(c) { constraints.push("${c.as_str() ?? ""},") }
+    }
+    st.run([.Text(url.clone()), .Text(text_of(course, "name")), .Text(hashes), .Text(constraints)])?
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stored { pub songs: u32 = 0, pub courses: u32 = 0 }
+
+/// Each level's place: the header's own order, then the levels it left out.
+fn level_places(head: std.json.DocNode, rows: std.json.DocNode) -> Map<str, u64> {
+    let places: Map<str, u64> = Map.new()
+    if head.get("level_order") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(level) {
+            let _ = places.ensure(level_text(level), places.len())
+        }
+    }
+    let rest: Vec<str> = []
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        if row.is_object() { rest.push(row_level(row)) }
+    }
+    rest.sort_by({ a, b => level_order(a, b) })
+    for level in rest {
+        let _ = places.ensure(level.clone(), places.len())
+    }
+    places
+}
+
+fn row_level(row: std.json.DocNode) -> str {
+    if row.get("level") is .Some(v) { level_text(v) } else { "" }
+}
+
+pub fn store(db: actuon_client.db.Db, url: str, head_bytes: [u8], data_bytes: [u8]) -> Stored needs { actuon_client.db.Access } fails { BadTable, actuon_client.db.DbError } {
+    let head_text = json_text(head_bytes)
+    let data_text = json_text(data_bytes)
+    let head_doc = parse_json(head_text)?
+    let data_doc = parse_json(data_text)?
+    let head = head_doc.root()
+    let rows = data_doc.root()
+    if !head.is_object() || !rows.is_array() { fail BadTable { why: "not a difficulty table" } }
+    db.begin()?
+    errdefer db.rollback()
+    // A new course may reuse a freed id, and removing a table in settings leaves its scores behind.
+    db.exec(DROP_ORPHAN_SCORES)?
+    db.run("DELETE FROM table_song WHERE url=?1", [.Text(url.clone())])?
+    // Courses keep their rows, because their scores point at the ids. Empty hashes mark the ones to drop.
+    db.run("UPDATE course SET hashes='' WHERE table_url=?1", [.Text(url.clone())])?
+    db.run("INSERT OR REPLACE INTO bms_table(url,name,symbol) VALUES(?1,?2,?3)", [.Text(url.clone()), .Text(text_of(head, "name")), .Text(text_of(head, "symbol"))])?
+    let out = Stored { songs: store_songs(db, url, head, rows)?, courses: store_courses(db, url, head)? }
+    db.run("DELETE FROM course WHERE table_url=?1 AND hashes=''", [.Text(url.clone())])?
+    db.exec(DROP_ORPHAN_SCORES)?
+    db.commit()?
+    out
+}
+
+const DROP_ORPHAN_SCORES: str = "DELETE FROM course_score WHERE course_id NOT IN (SELECT id FROM course)"
+
+fn store_songs(db: actuon_client.db.Db, url: str, head: std.json.DocNode, rows: std.json.DocNode) -> u32 needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let places = level_places(head, rows)
+    let ins = db.prepare("INSERT INTO table_song(url,level,ord,md5,sha256,title,artist,zip_url) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
+    defer ins.finalize()
+    let songs: u32 = 0
+    let at: u64 = 0
+    let it = rows.elems()
+    while it.next(rows) is .Some(row) {
+        at += 1
+        if !row.is_object() { continue }
+        let level = row_level(row)
+        let place = places.lookup(level) ?? 0
+        let zip = text_of(row, "url")
+        if !ref_allowed(url, zip) { zip = "" }
+        ins.run([
+            .Text(url.clone()), .Text(level), .Int((place * 1_000_000 + at).to_i64()), .Text(text_of(row, "md5")),
+            .Text(text_of(row, "sha256")), .Text(text_of(row, "title")), .Text(text_of(row, "artist")), .Text(zip),
+        ])?
+        songs += 1
+    }
+    songs
+}
+
+fn store_courses(db: actuon_client.db.Db, url: str, head: std.json.DocNode) -> u32 needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let list = head.get("course") ?? return 0
+    let st = db.prepare("INSERT INTO course(table_url,name,hashes,constraints) VALUES(?1,?2,?3,?4) ON CONFLICT(table_url,name) DO UPDATE SET hashes=excluded.hashes, constraints=excluded.constraints")?
+    defer st.finalize()
+    let courses: u32 = 0
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        // Both a flat list and a list of groups exist in the wild.
+        if !item.is_array() {
+            if store_course(st, url, item)? { courses += 1 }
+            continue
+        }
+        let inner = item.elems()
+        while inner.next(item) is .Some(course) { if store_course(st, url, course)? { courses += 1 } }
+    }
+    courses
+}
+
+/// The player chose the table's own host, so a table on the home network can still use it.
+fn ref_allowed(table_url: str, ref_url: str) -> bool {
+    let host = actuon_client.web.url_host(ref_url) ?? return false
+    if actuon_client.web.url_host(table_url) is .Some(own) && std.text.eq_ignore_ascii_case(own, host) { return true }
+    !actuon_client.web.is_private_host(host)
+}
+
+pub fn fetch(db: actuon_client.db.Db, url: str) -> Stored needs { actuon_client.db.Access, actuon_client.web.Net } fails { BadTable, actuon_client.db.DbError } {
+    let page = fetched(try actuon_client.web.get_public(url, url))?
+    // Some entries point straight at the header JSON.
+    let head_url = if find_meta(std.text.from_utf8_lossy(page)) is .Some(m) { fetched(try actuon_client.web.join(url, m))? } else { url.clone() }
+    if !ref_allowed(url, head_url) { fail BadTable { why: "not a difficulty table" } }
+    let head_bytes = if head_url == url { page } else { fetched(try actuon_client.web.get_public(head_url, url))? }
+    let head_text = json_text(head_bytes)
+    let head = parse_json(head_text)?
+    let data_url = fetched(try actuon_client.web.join(head_url, text_of(head.root(), "data_url")))?
+    if !ref_allowed(url, data_url) { fail BadTable { why: "not a difficulty table" } }
+    let data_bytes: Vec<u8> = fetched(try actuon_client.web.get_public(data_url, url))?
+    store(db, url, head_bytes, data_bytes)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum CourseRandom { Off, Mirror, Any }
+
+@derive(Copy, Eq, Show)
+pub struct CourseLimits {
+    pub random: CourseRandom = .Any
+    pub no_speed: bool = false
+    pub no_good: bool = false
+    pub no_great: bool = false
+}
+
+/// Constraint names follow beatoraja's CourseData.CourseDataConstraint.
+pub fn parse_constraints(text: str) -> CourseLimits {
+    let l = CourseLimits {}
+    for name in text.split(",") {
+        match name {
+            "grade" => l.random = .Off,
+            "grade_mirror" => l.random = .Mirror,
+            "grade_random" => l.random = .Any,
+            "no_speed" => l.no_speed = true,
+            "no_good" => l.no_good = true,
+            "no_great" => l.no_great = true,
+            _ => (),
+        }
+    }
+    l
+}

@@ -1,0 +1,163 @@
+namespace actuon_client.session
+
+fn chart_of(text: str) -> actuon_core.Chart {
+    actuon_core.parse_chart(.Bms, std.bytes.of_str(text), actuon_core.ParseOptions {}) ?? actuon_core.Chart {}
+}
+
+fn play_of(text: str, move params: Params) -> Session {
+    Session.new(Loaded { chart: chart_of(text), params, wavs: [] }, actuon_client.config.Config {}, [])
+}
+
+fn plain() -> Params { Params { path: "" } }
+
+const ONE_NOTE: str = "#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n#00111:01\n"
+
+test "an input older than judged time scores the same when resimulated" {
+    let s = play_of(ONE_NOTE, plain())
+    let note = s.chart.notes[0]
+    s.advance(note.time_us + 1_000_000)
+    s.apply_input(note.time_us, note.lane, 0, true)
+    assert s.events[0].time_us == note.time_us + 1_000_000
+    let again = actuon_core.Sim.new(s.chart, s.params.rec.sim_config())
+    for e in s.events { again.input(e) }
+    assert s.sim.score.ex_score() == again.score.ex_score()
+    assert s.sim.score.miss_count() == again.score.miss_count()
+}
+
+test "a press during READY judges nothing" {
+    let s = play_of("#BPM 240\n#WAV01 a.wav\n#00011:01\n", plain())
+    s.apply_input(-400_000, s.chart.notes[0].lane, 0, true)
+    s.apply_input(-300_000, s.chart.notes[0].lane, 0, false)
+    assert s.events[0].time_us == -400_000
+    assert s.sim.score.passed + s.sim.score.count(.Ms) == 0
+}
+
+test "judging waits for input a slow frame has not read yet" {
+    let now: i64 = 10_000_000
+    let read = now - 50_000
+    assert judged_until(Tick { now_us: now, read_us: .Some(read) }, 0) <= read
+    assert judged_until(Tick { now_us: now, read_us: .Some(now) }, 30_000) <= now - 30_000
+    assert judged_until(Tick { now_us: now, read_us: .Some(0) }, 0) == now - MAX_INPUT_LAG_US - INPUT_GRACE_US
+    // Direct keys alone: a stalled main loop holds nothing back, but a late evdev thread stays covered.
+    assert judged_until(Tick { now_us: now, direct: true }, 0) == now - DIRECT_GRACE_US
+    assert judged_until(Tick { now_us: now, read_us: .Some(now), direct: true }, 0) <= now - DIRECT_GRACE_US
+}
+
+test "a key pressed on the note is a PGREAT, sounds it, and is saved in the replay" {
+    let s = play_of(ONE_NOTE, plain())
+    let note = s.chart.notes[0]
+    let code = actuon_client.config.Config {}.keys(s.chart.mode)[note.lane.to_u64()]
+    let keys: Vec<KeyEvent> = [KeyEvent { code, at_us: note.time_us, down: true }]
+    let cues = s.step(Tick { now_us: note.time_us + 50_000, read_us: .Some(note.time_us) }, keys)
+    assert s.sim.score.count(.Pg) == 1
+    assert cues.any({ c => c is .Play(sound) && sound.wav == note.wav })
+    assert s.snap.held[note.lane]
+    assert s.timed_hits.len() == 1
+    let saved = actuon_core.decode_replay(s.replay_bytes())?
+    assert saved.events.len() == 1
+    assert saved.sha256 == s.chart.sha256
+}
+
+test "paused time takes releases only" {
+    let s = play_of(ONE_NOTE, plain())
+    s.pause(1_000_000)
+    let code = actuon_client.config.Config {}.keys(s.chart.mode)[0]
+    let keys: Vec<KeyEvent> = [KeyEvent { code, at_us: 1_500_000, down: true }, KeyEvent { code, at_us: 1_600_000, down: false }]
+    let _ = s.step(Tick { now_us: 2_000_000 }, keys)
+    assert s.events.map({ e => e.down }) == [false]
+    assert s.snap.time_us == 1_000_000
+    assert !s.was_paused
+    s.resume()
+    assert s.was_paused
+}
+
+test "auto-scratch keysounds play from the schedule, not from the lagged judge step" {
+    // BGM at 2 s, a key note at 2.5 s and a scratch note at 3 s.
+    let text = "#BPM 120\n#WAV01 a.wav\n#WAV02 b.wav\n#WAV03 c.wav\n#00101:01\n#00111:0002\n#00116:0003\n"
+    let chart = chart_of(text)
+    assert schedule(chart, false, false).len() == 1
+    let auto = schedule(chart, true, false)
+    assert auto.map({ s => s.at_us }) == [2_000_000, 3_000_000]
+    assert auto[1].wav == 2
+    let s = play_of(text, Params { path: "", assist: actuon_client.config.Assist { auto_scratch: true } })
+    assert s.step(Tick { now_us: 4_000_000 }, []).all({ c => !(c is .Play(_)) })
+}
+
+test "a practice section keeps its notes, hands the rest to the music and moves to the new speed" {
+    // 120 BPM: a measure is 2 s, with notes at 2 s, 3 s and 4 s, and an LN crossing the section's end.
+    let chart = chart_of("#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n#00111:01010100\n#00212:01000000\n#LNOBJ 02\n#00113:01000000\n#00313:02000000\n")
+    let bg_before = chart.bg.len()
+    let notes_before = chart.notes.len()
+    apply_practice(mut chart, Practice { start_us: 2_500_000, end_us: 4_500_000, freq: 200, judgerank: 50 })
+    assert !chart.notes.is_empty() && chart.notes.len() < notes_before
+    assert chart.bg.len() > bg_before
+    for n in chart.notes {
+        assert n.time_us >= 1_250_000 && n.time_us <= 2_250_000
+        assert n.pair < chart.notes.len().to_i32()
+    }
+    assert chart.total_notes.to_u64() == chart.notes.len()
+    assert chart.last_time_us == 2_250_000
+    assert chart.bpm == 240.0
+    assert chart.judgerank == 50
+    for i in 1..chart.bg.len() { assert chart.bg[i].time_us >= chart.bg[i - 1].time_us }
+}
+
+test "a practice section starts again from its lead-in" {
+    let section = Practice { start_us: 0, end_us: 1_000_000 }
+    let s = play_of(ONE_NOTE, Params { path: "", practice: .Some(section) })
+    s.chart.last_time_us = 1_000_000
+    let cues = s.step(Tick { now_us: 1_000_000 + PRACTICE_REST_US }, [])
+    assert cues == [Cue.StopAll, Cue.Seek { us: -PREROLL_US }]
+    assert !s.snap.finished
+    assert first_us(5, 0) == 5
+    assert first_us(0, 1_000_000) == 1_000_000 - PREROLL_US
+}
+
+test "only a hit with a timing is kept for the graph" {
+    assert is_timed_hit(3)
+    assert !is_timed_hit(4)
+}
+
+test "density counts a long note once and keeps the final note in the graph" {
+    let chart = actuon_core.Chart { notes: [
+        actuon_core.Note { time_us: 0, lane: 0, kind: .LnStart, wav: 0 },
+        actuon_core.Note { time_us: 1, lane: 0, kind: .LnEnd, wav: 0 },
+        actuon_core.Note { time_us: 2, lane: 1, kind: .Mine, wav: 0 },
+        actuon_core.Note { time_us: NEVER, lane: 1, kind: .Normal, wav: 0 },
+    ] }
+    assert note_density(chart).all({ n => n == 0 })
+    chart.last_time_us = NEVER
+    let bins = note_density(chart)
+    assert bins[0] == 1
+    assert bins[DENSITY_BINS - 1] == 1
+}
+
+test "sound end honours slices, missing samples and a hostile chart's times" {
+    let second: Vec<i64> = [1_000_000]
+    assert sound_end(Sound { at_us: 5_000_000, wav: 0, start_us: 0, len_us: 0 }, second) == 6_000_000
+    assert sound_end(Sound { at_us: 5_000_000, wav: 0, start_us: 500_000, len_us: 250_000 }, second) == 5_250_000
+    assert sound_end(Sound { at_us: 5_000_000, wav: 0, start_us: 500_000, len_us: 9_000_000 }, second) == 5_500_000
+    assert sound_end(Sound { at_us: 5_000_000, wav: -1, start_us: 0, len_us: 0 }, second) == 5_000_000
+    assert sound_end(Sound { at_us: NEVER, wav: 0, start_us: -1_000_000, len_us: 0 }, second) == NEVER
+    assert scaled(NEVER / 2, 50) == NEVER / 50
+}
+
+test "a loaded chart lists its used sounds, whatever their case or extension, and refuses escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sounds")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/sub")?
+        for name in ["Exact.wav", "Alt.ogg", "mixed.flac", "sub/deep.ogg"] { std.sys.write_text("$dir/$name", "")? }
+        let idx = SoundIndex.of(dir)?
+        assert idx.resolve("Exact.wav") == .Some("$dir/Exact.wav")
+        assert idx.resolve("Alt.wav") == .Some("$dir/Alt.ogg")
+        assert idx.resolve("MIXED.WAV") == .Some("$dir/mixed.flac")
+        assert idx.resolve("sub/deep.wav") == .Some("$dir/sub/deep.ogg")
+        for bad in ["../Exact.wav", "/etc/passwd", ""] { assert idx.resolve(bad) == .None }
+
+        std.sys.write_text("$dir/a.bms", "#BPM 120\n#WAV01 exact.wav\n#WAV02 unused.wav\n#WAV03 gone.wav\n#WAV04 Alt.wav\n#00111:01\n#00101:03\n#00131:04\n")?
+        let loaded = load(Params { path: "$dir/a.bms" })?
+        assert loaded.wavs.map({ w => "${w.wav} ${w.path ?? "none"}" }) == ["0 $dir/Exact.wav", "2 none", "3 $dir/Alt.ogg"]
+    }
+}

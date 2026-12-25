@@ -1,0 +1,50 @@
+namespace actuon_client.ui
+
+test "the cursor follows time and survives a backward seek" {
+    let ev = [
+        actuon_core.BgaEvent { time_us: 0, id: 1, layer: .Base },
+        actuon_core.BgaEvent { time_us: 100, id: 2, layer: .Base },
+        actuon_core.BgaEvent { time_us: 150, id: 7, layer: .Layer },
+    ]
+    let c = Cursor {}
+    c.advance(ev, 120)
+    assert c.id == [2i32, -1, -1]
+    c.advance(ev, 200)
+    assert c.id == [2i32, 7, -1]
+    c.advance(ev, 50)
+    assert c.id == [1i32, -1, -1]
+    assert c.since[0] == 0
+}
+
+test "a clip keeps pace with the practice speed" {
+    assert clip_us(1_000_000, 200) == 2_000_000
+    assert clip_us(1_000_000, 50) == 500_000
+    assert clip_us(1_000_000, 100) == 1_000_000
+}
+
+test "wild frame times stay within a day" {
+    provide { Videos } {
+        assert Videos.frame_us(90_000, 1.0 / 90_000.0) == 1_000_000
+        assert Videos.frame_us(9223372036854775807, 1.0) == 86_400_000_000
+        assert Videos.frame_us(-9223372036854775808, 1.0 / 90_000.0) == -86_400_000_000
+    }
+}
+
+test "a file that is no video, or names a URL, does not open" {
+    provide { std.sys.Host, Videos } {
+        let dir = std.test.TempDir.with_prefix("actuon-bga")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("list.mpg")?
+        std.sys.Fs.write(path, b"#EXTM3U\nhttp://127.0.0.1:1/x.ts\n")?
+        let w: i32 = 0
+        let h: i32 = 0
+        assert Videos.open(actuon_client.fs.c_bytes(path), false, mut w, mut h) == 0
+        assert Videos.open(actuon_client.fs.c_bytes("${dir.path()}/none.mpg"), false, mut w, mut h) == 0
+    }
+}
+
+test "only black turns transparent" {
+    let px: Vec<u8> = [0, 0, 0, 255, 0, 1, 0, 255]
+    clear_black(mut px)
+    assert px == [0u8, 0, 0, 0, 0, 1, 0, 255]
+}

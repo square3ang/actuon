@@ -1,0 +1,14 @@
+namespace actuon_tools.mkreplay
+
+test "the replay hits every note" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("tests/charts/stop.bms")?
+        let chart = actuon_core.parse_bms(bytes, false, actuon_core.ParseOptions {})?
+        let events = perfect_events(chart)
+        for i in 1..events.len() { assert events[i - 1].time_us <= events[i].time_us }
+        let replay = actuon_core.encode_replay(actuon_core.Replay { sha256: chart.sha256.clone(), bms_random: chart.random.clone(), events })
+        let result = actuon_core.verify(bytes, replay, 1)?.result
+        assert result.miss == 0
+        assert result.max_combo == result.total_notes
+    }
+}

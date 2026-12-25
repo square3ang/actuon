@@ -1,0 +1,124 @@
+namespace actuon_client.ui
+
+test "settings rail and rows follow the original order" {
+    let titles = ["Library", "Tables", "Play", "Assist", "Audio", "Display", "Skin", "Timing", "Scores", "Online", "Controls"]
+    let counts = [3u64,3,13,7,10,8,1,9,2,9,10]
+    let at = 0u64
+    for i in 0..titles.len() {
+        assert SETTINGS_SECTIONS[i].title() == titles[i]
+        for _ in 0..counts[i] {
+            let it = SETTINGS_ITEMS[at]
+            assert it.index() == at && it.section() == SETTINGS_SECTIONS[i]
+            assert !it.help().is_empty() && !it.name().is_empty()
+            at += 1
+        }
+    }
+    assert at == SETTINGS_ITEMS.len()
+}
+
+test "settings navigation wraps separately on the rail, rows and nested tables" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db, scene: .Settings, direct_keys: true }
+        a.key_settings(KEY_UP)
+        assert a.set.item == .InputPoll && a.tones[0] == .Move
+        a.key_settings(KEY_DOWN)
+        assert a.set.item == .AddRoot
+        a.key_settings(KEY_RETURN)
+        assert a.set.inside && a.tones[2] == .Confirm
+        a.key_settings(KEY_UP)
+        assert a.set.item == .OpenData
+        a.key_settings(KEY_ESCAPE)
+        assert !a.set.inside && a.scene == .Settings && a.tones[4] == .Back
+        a.open_item(.AddTable)
+        a.settings_step(-1)
+        assert a.set.item == .TableList && a.set.table_cursor == 8
+        a.settings_step(-1)
+        assert a.set.table_cursor == 7
+        a.settings_step(1)
+        a.settings_step(1)
+        assert a.set.item == .AddTable
+        a.open_item(.BindStart)
+        a.key_settings(KEY_RETURN)
+        assert a.set.capture_slot == .Some(0)
+        a.capture_next(2)
+        assert a.set.capture_slot.is_none()
+    }
+}
+
+test "settings adjustments, current values and dropdowns follow the selected item" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("actuon-settings")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: dir.path().clone(), db }
+        a.open_item(.Volume)
+        a.key_settings(KEY_LEFT)
+        assert a.setting_value(.Volume) == "75%" && a.tones[0] == .Adjust
+        assert a.wishes[0] is .Gains
+        a.open_item(.Green)
+        a.key_settings(KEY_RIGHT)
+        assert a.setting_value(.Green) == "365"
+        for n in 30i64..2001 { assert green_shown(green_ms(n)) == n }
+        a.open_item(.JudgeOffset)
+        a.key_settings(KEY_RETURN)
+        assert a.setting_value(.JudgeOffset) == "0 ms"
+        a.key_settings(KEY_LEFT)
+        assert a.setting_value(.JudgeOffset) == "-1 ms"
+        a.open_item(.AudioFrames)
+        a.key_settings(KEY_RETURN)
+        assert a.set.drop.open && a.set.drop.cursor == 2 && a.set.drop.labels[2] == "128 frames"
+        a.key_settings(KEY_DOWN)
+        a.key_settings(KEY_RETURN)
+        assert !a.set.drop.open && a.cfg.audio_frames == 256
+        assert a.wishes[1] is .ReopenAudio
+        a.cfg.roots = ["/one", "/two"]
+        a.open_item(.RemoveRoot)
+        a.key_settings(KEY_RETURN)
+        assert a.set.drop.cursor == 0 && a.set.drop.labels[2] == "Remove all folders"
+        a.key_settings(KEY_ESCAPE)
+        assert a.cfg.roots.len() == 2 && !a.set.drop.open
+    }
+}
+
+test "the settings rail and controls use separate mouse hit boxes" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db, scene: .Settings, g: Gfx { w: 1600.0, h: 900.0, clicked: true, mx: 30.0, my: 250.0 } }
+        a.draw_settings()
+        assert a.set.inside && a.set.item == .Volume
+        a.g.mx = 1384.0
+        a.g.my = 90.0
+        a.g.clicked = true
+        a.draw_settings()
+        assert near(a.cfg.volume, 0.5) && !a.g.clicked
+        for sec in SETTINGS_SECTIONS {
+            a.set.item = a.first_setting(sec)
+            a.draw_settings()
+            assert a.set.shown == .Some(sec)
+        }
+    }
+}
+
+test "settings reject invalid table and insecure IR addresses, sign out on server change" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("actuon-settings")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: dir.path().clone(), db }
+        a.text = "file:///tmp/table.json"
+        a.commit_setting(.AddTable)
+        assert a.cfg.tables.len() == 1 && a.wishes.is_empty()
+        a.cfg.ir_token = "token"
+        a.text = "http://example.com"
+        a.commit_setting(.IrUrl)
+        assert a.cfg.ir_url == "https://ir.actuon.app" && a.cfg.ir_token == "token"
+        a.text = "example.com/"
+        a.commit_setting(.IrUrl)
+        assert a.cfg.ir_url == "https://example.com" && a.cfg.ir_token.is_empty()
+    }
+}

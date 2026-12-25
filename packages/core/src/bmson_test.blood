@@ -1,0 +1,78 @@
+namespace actuon_core
+
+const INFO: str = "\"info\":{\"init_bpm\":120,\"resolution\":240}"
+
+fn bmson(body: str) -> Chart fails { ParseError } { parse_bmson("{${body}}")? }
+
+test "bmson basic" {
+    let c = bmson("\"version\":\"1.0.0\",\"info\":{\"title\":\"t\",\"init_bpm\":120,\"resolution\":240,\"mode_hint\":\"beat-7k\",\"judge_rank\":100,\"total\":100},\"sound_channels\":[{\"name\":\"a.wav\",\"notes\":[{\"x\":1,\"y\":0,\"l\":0,\"c\":false},{\"x\":2,\"y\":240,\"l\":240,\"c\":false},{\"x\":0,\"y\":0,\"l\":0,\"c\":false}]}]")?
+    assert c.total_notes == 2 && c.bg.len() == 1 && c.notes[1].time_us == 500000 && c.has_ln && c.md5 == ""
+}
+
+test "bmson numbers past what timing can hold are refused or skipped" {
+    let huge = try bmson("\"info\":{\"init_bpm\":1e300}")
+    assert huge is .Err(.NoBpm)
+    let broken = try bmson("\"info\":[")
+    assert broken is .Err(.BadJson)
+    let c = bmson("${INFO},\"bpm_events\":[{\"y\":240,\"bpm\":1e300}],\"sound_channels\":[{\"name\":\"a.wav\",\"notes\":[{\"x\":1,\"y\":9223372036854775807,\"l\":1},{\"x\":2,\"y\":0,\"l\":0}]}]")?
+    assert c.total_notes == 1 && c.max_bpm == 120.0
+}
+
+test "a crowded lane parses, and more notes than a chart could play are refused" {
+    let src = "${INFO},\"sound_channels\":["
+    // One channel per note with y descending: each lands below every note already on the lane.
+    let n: u64 = 40000
+    for i in 0..n { src.push("{\"name\":\"a\",\"notes\":[{\"x\":1,\"y\":${(n - i) * 10}}]},") }
+    src.push("{\"name\":\"a\",\"notes\":[{\"x\":1,\"y\":5,\"l\":10},{\"x\":1,\"y\":12}]}]")
+    let c = bmson(src)?
+    // The LN at 5 would cover the note at 10, so it sounds as background; the note at 12 is free.
+    assert c.total_notes == n.to_u32() + 1 && !c.has_ln
+    let many = try bmson("${INFO},\"sound_channels\":[{\"name\":\"a\",\"notes\":[${"{},".repeat(MAX_BMSON_NOTES)}{}]}]")
+    assert many is .Err(.TooBig)
+}
+
+test "a note inside a placed LN sounds as background, one just past it is placed" {
+    let c = bmson("${INFO},\"sound_channels\":[{\"name\":\"a\",\"notes\":[{\"x\":1,\"y\":0,\"l\":100}]},{\"name\":\"b\",\"notes\":[{\"x\":1,\"y\":50},{\"x\":1,\"y\":100},{\"x\":1,\"y\":101,\"l\":20}]},{\"name\":\"c\",\"notes\":[{\"x\":1,\"y\":110}]}],\"mine_channels\":[{\"name\":\"m\",\"notes\":[{\"x\":1,\"y\":60},{\"x\":1,\"y\":130}]}]")?
+    // LN 0-100 and LN 101-121 hold 50, 100 (its end) and 110; the mine at 130 is past both.
+    assert c.notes.len() == 5 && c.bg.len() == 3 && c.notes[4].kind == .Mine
+}
+
+test "keysound offsets past i64 saturate instead of overflowing" {
+    let c = bmson("\"info\":{\"init_bpm\":0.001,\"resolution\":240},\"sound_channels\":[{\"name\":\"a\",\"notes\":[{\"x\":0,\"y\":0},{\"x\":0,\"y\":0,\"c\":true},{\"x\":0,\"y\":32000000000,\"c\":true}]}]")?
+    assert c.bg.len() == 3
+}
+
+test "points given in any order land at their own times" {
+    let c = bmson("${INFO},\"lines\":[{\"y\":1920},{\"y\":960},{\"y\":-5},{\"y\":960}],\"bpm_events\":[{\"y\":960,\"bpm\":240}],\"sound_channels\":[{\"name\":\"a\",\"notes\":[{\"x\":1,\"y\":1920},{\"x\":2,\"y\":480,\"l\":960}]}]")?
+    let bars: u64 = 0
+    for tl in c.timelines { if tl.bar { bars += 1 } }
+    for i in 1..c.timelines.len() { assert c.timelines[i - 1].y <= c.timelines[i].y }
+    // 120 BPM for a measure (2 s), then 240 BPM for the next (1 s).
+    assert bars == 3 && c.notes[c.notes.len() - 1].time_us == 3000000
+}
+
+test "largest y tempo events, odd mine damage, duplicate LNs and overflowing lengths" {
+    let max_y = bmson("${INFO},\"bpm_events\":[{\"y\":9223372036854775807,\"bpm\":140}],\"stop_events\":[{\"y\":9223372036854775807,\"duration\":10}],\"sound_channels\":[{\"name\":\"a.wav\",\"notes\":[{\"x\":1,\"y\":0}]}]")?
+    assert max_y.total_notes == 1
+
+    let mines = bmson("${INFO},\"mine_channels\":[{\"name\":\"m.wav\",\"notes\":[{\"x\":1,\"y\":0,\"damage\":-100},{\"x\":2,\"y\":0,\"damage\":1e308},{\"x\":3,\"y\":0,\"damage\":25.5}]}]")?
+    assert mines.notes[0].damage == 0.0 && mines.notes[1].damage == 0.0 && mines.notes[2].damage == 25.5
+
+    // A second LN starting at an occupied (lane, y) sounds as BGM rather than vanishing.
+    let dup = bmson("${INFO},\"sound_channels\":[{\"name\":\"a.wav\",\"notes\":[{\"x\":1,\"y\":100,\"l\":50}]},{\"name\":\"b.wav\",\"notes\":[{\"x\":1,\"y\":100,\"l\":50}]}]")?
+    assert dup.total_notes == 1 && dup.bg.len() == 1
+
+    let src = "${INFO},\"sound_channels\":["
+    for i in 0..2000u64 {
+        if i > 0 { src.push(",") }
+        src.push("{\"name\":\"a\",\"notes\":[{\"x\":0,\"y\":0},{\"x\":0,\"y\":${2000 - i},\"l\":9223372036854775807,\"c\":true}]}")
+    }
+    src.push("]")
+    assert bmson(src)?.bg.len() == 2000
+}
+
+test "bmson strings unescape, float and string numbers read, and unknown fields are ignored" {
+    let c = bmson("\"info\":{\"title\":\"Esc \\\"Title\\\"\",\"init_bpm\":\"120\",\"resolution\":240},\"lines\":[{\"y\":960,\"extra\":1}],\"sound_channels\":[{\"name\":\"empty.wav\",\"notes\":[]},{\"name\":\"k.wav\",\"notes\":[{\"x\":1,\"y\":240.0,\"l\":0,\"c\":false,\"t\":0,\"up\":false,\"extra\":{\"a\":[1,2]}}]}]")?
+    assert c.title == "Esc \"Title\"" && c.wavs[0] == "empty.wav" && c.wavs[1] == "k.wav"
+    assert c.total_notes == 1 && c.notes[0].time_us == 500000
+}

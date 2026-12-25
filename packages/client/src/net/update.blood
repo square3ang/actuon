@@ -1,0 +1,312 @@
+// Never touches the data directory, and installs only on the player's choice.
+namespace actuon_client.update
+
+shareable extern service Sdl {
+    fn base_path() -> u64 = "SDL_GetBasePath";
+}
+
+pub bundle Access = { actuon_client.download.Access, actuon_client.web.Net, Sdl }
+pub bundle Native = { Sdl, actuon_client.download.Archive, actuon_client.download.Locale }
+
+pub const RELEASES_PAGE: str = "https://github.com/square3ang/actuon/releases/latest"
+const LATEST_API: str = "https://api.github.com/repos/square3ang/actuon/releases/latest"
+const DOWNLOAD_BASE: str = "https://github.com/square3ang/actuon/releases/download/"
+const APPIMAGE_ASSET: str = "actuon-x86_64.AppImage"
+const WINDOWS_ASSET: str = "actuon-windows.zip"
+/// The folder inside WINDOWS_ASSET, as packaging/windows/package.sh names it.
+const WINDOWS_FOLDER: str = "actuon-windows"
+const WINDOWS_EXE: str = "actuon.exe"
+const MACOS_ASSET: str = "actuon-macos.zip"
+/// The bundle inside MACOS_ASSET, as packaging/macos/package.sh names it.
+const MACOS_BUNDLE: str = "actuon.app"
+const MACOS_EXE: str = "Contents/MacOS/actuon"
+const STAGED: str = ".actuon-update"
+const STAGED_ZIP: str = ".actuon-update.zip"
+const OLD_SUFFIX: str = ".actuon-old"
+const JOURNAL: str = ".actuon-swap"
+const LOCK: str = ".actuon-lock"
+
+@derive(Eq, Show)
+pub enum UpdateError { BadRelease, BadSignature, BadPackage, BadJournal, Busy, LeftBroken, Failed { why: str } }
+
+fn done<T, E: std.Show>(move got: Result<T, E>) -> T fails { UpdateError } {
+    match got {
+        .Ok(v) => v,
+        .Err(err) => fail UpdateError.Failed("$err"),
+    }
+}
+
+/// `key` is the Ed25519 public key releases are signed with. Without one the build never installs anything, as only the key stops a hijacked repository; it opens the releases page.
+pub struct Build { pub version: str, pub key: Option<[u8; 32]> }
+
+@derive(Eq, Show)
+pub enum Target { AppImage(str), Folder(str), Bundle { app: str, dir: str } }
+
+fn Target.asset(t: Target) -> str {
+    match t {
+        .AppImage(_) => APPIMAGE_ASSET,
+        .Folder(_) => WINDOWS_ASSET,
+        .Bundle { .. } => MACOS_ASSET,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    /// `.None` when this release has nothing this install can apply; the player gets the releases page.
+    pub url: Option<str> = .None
+}
+
+@derive(std.Json)
+struct Asset { browser_download_url: str }
+
+@derive(std.Json)
+struct Answer { tag_name: str, assets: Vec<Asset> }
+
+/// `.None` when it is no newer than `current`.
+fn parse_release(json: [u8], current: str, asset: Option<str>) -> Option<Release> fails { UpdateError } {
+    let answer = (try std.json.decode_bytes<Answer>(json)).ok() ?? fail UpdateError.BadRelease
+    let tag = answer.tag_name
+    let version = if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }
+    let theirs = actuon_core.release_sig.parse_version(version) ?? fail UpdateError.BadRelease
+    let ours = actuon_core.release_sig.parse_version(current) ?? fail UpdateError.BadRelease
+    if !is_newer(theirs, ours) { return .None }
+    let wanted = asset ?? return .Some(Release { version })
+    let url = "$DOWNLOAD_BASE$tag/$wanted"
+    let listed = answer.assets.any({ a => a.browser_download_url == url })
+    let signed = answer.assets.any({ a => a.browser_download_url == "$url.sig" })
+    .Some(Release { version, url: if listed && signed { .Some(url) } else { .None } })
+}
+
+/// Semantic versioning's precedence, https://semver.org/#spec-item-11.
+fn is_newer(a: actuon_core.release_sig.Version, b: actuon_core.release_sig.Version) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    if a.patch != b.patch { return a.patch > b.patch }
+    if a.pre.is_empty() || b.pre.is_empty() { return a.pre.is_empty() && !b.pre.is_empty() }
+    let ours = a.pre.split(".")
+    let theirs = b.pre.split(".")
+    for i in 0..std.num.min(ours.len(), theirs.len()) {
+        if ours[i] == theirs[i] { continue }
+        let x: Option<u64> = try std.num.parse_u64(ours[i])
+        let y: Option<u64> = try std.num.parse_u64(theirs[i])
+        return match (x, y) {
+            (.Some(m), .Some(n)) => m > n,
+            (.Some(_), .None) => false,
+            (.None, .Some(_)) => true,
+            (.None, .None) => ours[i] > theirs[i],
+        }
+    }
+    ours.len() > theirs.len()
+}
+
+struct Proof { key: [u8; 32], signature: Vec<u8>, name: str }
+
+fn fetch_verified(url: str, proof: Proof, path: str, progress: actuon_client.web.Progress) needs { Access } fails { UpdateError } {
+    errdefer actuon_client.fs.remove(path)
+    done(try actuon_client.web.download(url, url, path, progress))?
+    let message = actuon_core.release_sig.message(proof.name, done(try actuon_client.fs.sha256(path))?)
+    if !(std.crypto.ed25519_verify_bytes(proof.key, message, proof.signature) is .Valid) { fail UpdateError.BadSignature }
+}
+
+/// The .sig sits beside the asset at `url`, which starts with `base`; the rest names the asset.
+fn fetch_proof(base: str, url: str, key: [u8; 32]) -> Proof needs { Access } fails { UpdateError } {
+    let sig_url = "$url.sig"
+    let signature = done(try actuon_client.web.get_public(sig_url, sig_url))?
+    if signature.len() != 64 { fail UpdateError.BadSignature }
+    Proof { key, signature, name: url[base.len()..].clone() }
+}
+
+/// The rename is atomic, so a failure at any point leaves the old AppImage whole.
+fn replace_file(url: str, proof: Proof, target: str, progress: actuon_client.web.Progress) needs { Access } fails { UpdateError } {
+    let tmp = "$target.update"
+    errdefer actuon_client.fs.remove(tmp)
+    fetch_verified(url, proof, tmp, progress)?
+    done(try actuon_client.fs.set_executable(tmp))?
+    done(try std.sys.Fs.rename(tmp, target))?
+}
+
+fn take_lock(dir: str) -> Option<std.os.Fd> from {} needs { std.sys.Fs } fails { UpdateError } {
+    try { actuon_client.fs.lock(std.path.join(dir, LOCK))? } catch { err => fail UpdateError.Failed("$err") }
+}
+
+/// Stages in `dir`, beside the game, so the final renames stay on one volume; `app` is the bundle to replace, or `.None` for a folder of files.
+fn replace_package(url: str, proof: Proof, dir: str, app: Option<str>, progress: actuon_client.web.Progress) needs { Access } fails { UpdateError } {
+    let held = take_lock(dir)? ?? fail UpdateError.Busy
+    defer std.sys.close_quiet(move held)
+    let archive = std.path.join(dir, STAGED_ZIP)
+    let staged = std.path.join(dir, STAGED)
+    defer actuon_client.fs.remove(archive)
+    // A journal left behind needs the staged files at the next start.
+    defer { if !actuon_client.fs.exists(std.path.join(dir, JOURNAL)) { actuon_client.fs.remove_tree(staged) } }
+    actuon_client.fs.remove_tree(staged)
+    fetch_verified(url, proof, archive, progress)?
+    let _ = done(try actuon_client.download.extract(archive, staged))?
+    if app is .Some(to) { swap_bundle(std.path.join(staged, MACOS_BUNDLE), to)? } else { swap_files(std.path.join(staged, WINDOWS_FOLDER), dir)? }
+}
+
+/// The swap is atomic, so the old bundle stays whole until it lands in the staging folder, which the caller removes.
+fn swap_bundle(from_dir: str, to: str) needs { std.sys.Fs } fails { UpdateError } {
+    let exe = std.path.join(from_dir, MACOS_EXE)
+    if !actuon_client.fs.exists(exe) { fail UpdateError.BadPackage }
+    // The archive reader keeps no permissions.
+    done(try actuon_client.fs.set_executable(exe))?
+    done(try std.sys.Fs.exchange(from_dir, to))?
+}
+
+/// Windows can rename a running exe but not overwrite it. The journal lets the next start finish a swap that a power cut stopped, if the game still starts.
+/// shortcut: a power cut between the two renames of actuon.exe or a DLL it loads leaves a game that cannot start to replay the journal, reinstall by hand; add a separate launcher if that is ever reported.
+fn swap_files(from_dir: str, to: str) needs { std.sys.Fs } fails { UpdateError } {
+    let names: Vec<str> = []
+    for e in done(try actuon_client.fs.list(from_dir))? {
+        if e.is_dir || !is_plain_name(e.name) { fail UpdateError.BadPackage }
+        // finish_swap rolls forward, so every staged file must be on disk before the journal is.
+        done(try actuon_client.fs.sync(std.path.join(from_dir, e.name)))?
+        if e.name != WINDOWS_EXE { names.push(e.name.clone()) }
+    }
+    if !actuon_client.fs.exists(std.path.join(from_dir, WINDOWS_EXE)) { fail UpdateError.BadPackage }
+    // Last, so the old exe still starts and replays the journal after a cut anywhere else.
+    names.push(WINDOWS_EXE.clone())
+    let journal = std.path.join(to, JOURNAL)
+    done(try actuon_client.fs.write_atomic(journal, "${std.text.join(names, "\n")}\n"))?
+    for i in 0..names.len() {
+        if (try swap_in(from_dir, to, names[i])) is .Err(err) {
+            // A file that could not be put back lives only as its old copy; the journal and staged tree restore it.
+            if !swap_back(from_dir, to, names[..i]) || err is .LeftBroken { fail UpdateError.LeftBroken }
+            actuon_client.fs.remove(journal)
+            fail err
+        }
+    }
+    actuon_client.fs.remove(journal)
+}
+
+/// A journal line names one file in the game folder, never a path.
+fn is_plain_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !["/", "\\", "\n"].any({ s => name.contains(s) })
+}
+
+/// Each file is still staged, or swap_in already moved it, so redoing swap_in for the staged ones finishes the update.
+fn finish_swap(dir: str) needs { std.sys.Fs } fails { UpdateError } {
+    let journal = std.path.join(dir, JOURNAL)
+    if !actuon_client.fs.exists(journal) { return }
+    let plan: str = actuon_client.fs.read_small(journal) ?? fail UpdateError.BadJournal
+    let names: Vec<str> = []
+    for name in plan.split("\n") {
+        if name.is_empty() { continue }
+        if !is_plain_name(name) { fail UpdateError.BadJournal }
+        names.push(name.clone())
+    }
+    let staged = std.path.join(std.path.join(dir, STAGED), WINDOWS_FOLDER)
+    for name in names {
+        if actuon_client.fs.exists(std.path.join(staged, name)) { swap_in(staged, dir, name)? }
+    }
+    actuon_client.fs.remove(journal)
+}
+
+fn swap_in(from_dir: str, to: str, name: str) needs { std.sys.Fs } fails { UpdateError } {
+    let dest = std.path.join(to, name)
+    let old = "$dest$OLD_SUFFIX"
+    let had_old = actuon_client.fs.exists(dest)
+    if had_old { move_file(dest, old)? }
+    if (try move_file(std.path.join(from_dir, name), dest)) is .Err(err) {
+        if had_old { move_file(old, dest) ?? fail UpdateError.LeftBroken }
+        fail err
+    }
+}
+
+fn move_file(old_path: str, new_path: str) needs { std.sys.Fs } fails { UpdateError } {
+    done(try std.sys.Fs.rename(old_path, new_path))?
+}
+
+/// True when every file is back.
+fn swap_back(from_dir: str, to: str, names: [str]) -> bool needs { std.sys.Fs } {
+    let whole = true
+    for name in names {
+        let dest = std.path.join(to, name)
+        let old = "$dest$OLD_SUFFIX"
+        let back: Option<()> = try move_file(dest, std.path.join(from_dir, name))
+        if back is .None { whole = false }
+        if back.is_some() && actuon_client.fs.exists(old) {
+            let kept: Option<()> = try move_file(old, dest)
+            if kept is .None { whole = false }
+        }
+    }
+    whole
+}
+
+/// The files in use by the last update have been released by now.
+fn remove_leftovers(dir: str) needs { std.sys.Fs } fails { UpdateError } {
+    // Another instance mid-update still needs every file here.
+    let held = take_lock(dir)? ?? return
+    defer std.sys.close_quiet(move held)
+    finish_swap(dir)?
+    for e in done(try actuon_client.fs.list(dir))? {
+        if e.name.ends_with(OLD_SUFFIX) { actuon_client.fs.remove(std.path.join(dir, e.name)) }
+    }
+    actuon_client.fs.remove_tree(std.path.join(dir, STAGED))
+    actuon_client.fs.remove(std.path.join(dir, STAGED_ZIP))
+}
+
+/// Only a package has LICENSE beside the exe, which spares a build folder. A swap cut short may have moved LICENSE aside, but then the journal is there.
+fn is_package(dir: str) -> bool needs { std.sys.Fs } {
+    actuon_client.fs.exists(std.path.join(dir, "LICENSE")) || actuon_client.fs.exists(std.path.join(dir, JOURNAL))
+}
+
+/// A bundle's base path is its Contents/Resources/; a build folder is not inside a .app.
+fn bundle_of(base: str) -> Option<Target> needs { actuon_client.fs.Libc } {
+    let contents = std.path.parent(base) ?? return .None
+    let app = std.path.parent(contents) ?? return .None
+    if !app.ends_with(".app") { return .None }
+    let dir = std.path.parent(app) ?? return .None
+    // A translocated copy sits on a read-only mount, and a standard user cannot replace an admin's bundle; both get the releases page.
+    if !actuon_client.fs.writable(app) || !actuon_client.fs.writable(dir) { return .None }
+    .Some(Target.Bundle { app, dir })
+}
+
+pub fn appimage_path() -> Option<str> needs { std.sys.Env } {
+    // The only AppImage released is x86_64.
+    if std.os.linux() && std.os.host_arch() is .Some(.X86_64) { return std.sys.Env.var("APPIMAGE") }
+    .None
+}
+
+/// Dev builds and Flatpak find nothing and get the releases page.
+fn find_target(build: Build, appimage: Option<str> = .None) -> Option<Target> needs { Access } {
+    if build.key is .None { return .None }
+    if std.os.linux() {
+        return .Some(Target.AppImage(appimage.clone()?))
+    }
+    let base = actuon_client.fs.copy_c_str(Sdl.base_path())
+    if !std.os.windows() { return bundle_of(base) }
+    if is_package(base) { .Some(Target.Folder(base)) } else { .None }
+}
+
+pub struct Found { pub release: Release, pub target: Option<Target> }
+
+pub fn Found.can_install(f: Found) -> bool { f.target.is_some() && f.release.url.is_some() }
+
+/// `.None` when the game is current. Also clears what the last update left.
+pub fn check(build: Build, appimage: Option<str>) -> Option<Found> needs { Access } fails { UpdateError } {
+    let target = find_target(build, appimage)
+    match target {
+        .Some(.Folder(dir)) => remove_leftovers(dir)?,
+        .Some(.Bundle { dir, .. }) => remove_leftovers(dir)?,
+        _ => (),
+    }
+    let asset: Option<str> = if target is .Some(t) { .Some(t.asset()) } else { .None }
+    let answer: Vec<u8> = done(try actuon_client.web.get_public(LATEST_API, LATEST_API))?
+    let release = parse_release(answer, build.version, asset)? ?? return .None
+    .Some(Found { release, target })
+}
+
+/// Only for a release `can_install` says yes to.
+pub fn install(build: Build, found: Found, progress: actuon_client.web.Progress) needs { Access } fails { UpdateError } {
+    let key = build.key ?? fail UpdateError.BadSignature
+    let url = found.release.url.clone() ?? fail UpdateError.BadRelease
+    let target = found.target.clone() ?? fail UpdateError.BadRelease
+    let proof = fetch_proof(DOWNLOAD_BASE, url, key)?
+    match target {
+        .AppImage(path) => replace_file(url, proof, path, progress)?,
+        .Folder(dir) => replace_package(url, proof, dir, .None, progress)?,
+        .Bundle { app, dir } => replace_package(url, proof, dir, .Some(app.clone()), progress)?,
+    }
+}

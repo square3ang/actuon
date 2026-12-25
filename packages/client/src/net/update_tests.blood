@@ -1,0 +1,295 @@
+namespace actuon_client.update
+
+bundle Host = { std.sys.Host, actuon_client.web.Curl, std.tasks.PoolTasks, actuon_client.download.Archive, actuon_client.fs.Libc, Sdl }
+
+const URL: str = "https://github.com/square3ang/actuon/releases/download/v1.0.0/a.zip"
+const ASSET: str = "v1.0.0/a.zip"
+
+fn seed(byte: u8) -> [u8; 32] { [byte; 32] }
+
+fn answer_with(tag: str, asset: str, sig: str) -> Vec<u8> {
+    std.slice.to_vec(std.bytes.of_str("{\"tag_name\":\"$tag\",\"assets\":[{\"browser_download_url\":\"$asset\"},{\"browser_download_url\":\"$sig\"}]}"))
+}
+
+fn offered(json: [u8], current: str, asset: str) -> str {
+    match try parse_release(json, current, if asset.is_empty() { .None } else { .Some(asset.clone()) }) {
+        .Ok(.Some(r)) => "${r.version} ${r.url ?? "page"}",
+        .Ok(.None) => "current",
+        .Err(err) => "$err",
+    }
+}
+
+test "only a newer release is offered, and its numbers compare as numbers" {
+    let base = "${DOWNLOAD_BASE}v0.10.0/a.zip"
+    let json = answer_with("v0.10.0", base, "$base.sig")
+    assert offered(json, "0.9.0", "a.zip") == "0.10.0 $base"
+    assert offered(json, "0.10.0", "a.zip") == "current"
+    assert offered(json, "0.11.0", "a.zip") == "current"
+    assert offered(json, "0.10.0-rc.1", "a.zip") == "0.10.0 $base"
+}
+
+test "an unsigned or foreign asset gets the releases page, never an install" {
+    let page = "1.0.0 page"
+    assert offered(answer_with("v1.0.0", URL, "$URL.sig"), "0.1.0", "") == page
+    assert offered(answer_with("v1.0.0", URL, "https://evil.example/a.zip.sig"), "0.1.0", "a.zip") == page
+    assert offered(answer_with("v1.0.0", URL, "${DOWNLOAD_BASE}v0.9.0/a.zip.sig"), "0.1.0", "a.zip") == page
+    assert offered(answer_with("v1.0.0", "https://evil.example/a.zip", "$URL.sig"), "0.1.0", "a.zip") == page
+    assert offered(answer_with("v1.0.0", URL.replace("https:", "http:"), "$URL.sig"), "0.1.0", "a.zip") == page
+    assert offered(answer_with("v1.0.0", URL, "$URL.sig"), "0.1.0", "missing.zip") == page
+}
+
+test "a bad release answer is rejected" {
+    let bad = "${UpdateError.BadRelease}"
+    assert offered(std.bytes.of_str("not json"), "0.1.0", "a.zip") == bad
+    assert offered(answer_with("nightly", URL, "$URL.sig"), "0.1.0", "a.zip") == bad
+}
+
+test "a build without an update key never installs" {
+    provide { Host } { assert find_target(Build { version: "1.0.0", key: .None }) == .None }
+}
+
+/// Signs `data` as asset `name` with the key of seed `signer`; the proof checks against seed 1.
+fn proof_for(data: [u8], name: str, signer: u8) -> Proof {
+    let message = actuon_core.release_sig.message(name, std.crypto.sha256(data))
+    Proof { key: std.crypto.ed25519_public(seed(1)), signature: std.crypto.ed25519_sign_bytes(seed(signer), message).to_vec(), name: ASSET }
+}
+
+fn base_url(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+}
+
+fn replaced_file(body: str, proof: Proof, target: str) -> str needs { Access, std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let listener = actuon_client.loopback.listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = base_url(listener)?
+    let replies: Vec<Vec<u8>> = [actuon_client.loopback.ok(std.bytes.of_str(body))]
+    scope {
+        let server = fork { actuon_client.loopback.serve(listener, replies) }
+        let got = try replace_file(url, proof, target, actuon_client.web.Progress.new())
+        let _ = std.tasks.Task.join_ok(move server)
+        if got is .Err(err) { "$err" } else { "ok" }
+    }
+}
+
+test "a download without a good signature never replaces the game" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let target = tmp.join("actuon.AppImage")?
+        std.sys.write_text(target, "old")?
+        let fresh = std.bytes.of_str("new")
+        let bad = "${UpdateError.BadSignature}"
+        assert replaced_file("tampered", proof_for(fresh, ASSET, 1), target)? == bad
+        assert replaced_file("new", proof_for(fresh, ASSET, 2), target)? == bad
+        assert replaced_file("new", proof_for(fresh, "v0.9.0/a.zip", 1), target)? == bad
+        assert std.sys.Fs.read_text(target)? == "old"
+        assert !actuon_client.fs.exists("$target.update")
+        assert replaced_file("new", proof_for(fresh, ASSET, 1), target)? == "ok"
+        assert std.sys.Fs.read_text(target)? == "new"
+        assert std.sys.Fs.stat(target)?.mode & 0x49 != 0
+    }
+}
+
+fn package_of(names: Vec<str>) -> Vec<u8> {
+    let entries: Vec<actuon_client.loopback.TarEntry> = []
+    for name in names { entries.push(actuon_client.loopback.TarEntry { name: name.clone(), body: "new" }) }
+    actuon_client.loopback.tar_of(entries)
+}
+
+fn replaced_package(body: Vec<u8>, proof: Proof, dir: str, app: Option<str>) -> str needs { Access, std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let listener = actuon_client.loopback.listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = base_url(listener)?
+    let replies: Vec<Vec<u8>> = [actuon_client.loopback.ok(body)]
+    scope {
+        let server = fork { actuon_client.loopback.serve(listener, replies) }
+        let got = try replace_package(url, proof, dir, app, actuon_client.web.Progress.new())
+        let _ = std.tasks.Task.join_ok(move server)
+        if got is .Err(err) { "$err" } else { "ok" }
+    }
+}
+
+test "a verified package replaces the folder, and the next launch clears what it kept" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.write_text("$dir/$WINDOWS_EXE", "old")?
+        std.sys.write_text("$dir/mine.txt", "mine")?
+        let pack = package_of(["$WINDOWS_FOLDER/$WINDOWS_EXE", "$WINDOWS_FOLDER/new.dll"])
+        assert replaced_package(pack, proof_for(pack, ASSET, 1), dir, .None)? == "ok"
+        assert std.sys.Fs.read_text("$dir/$WINDOWS_EXE")? == "new"
+        assert std.sys.Fs.read_text("$dir/new.dll")? == "new"
+        assert std.sys.Fs.read_text("$dir/$WINDOWS_EXE$OLD_SUFFIX")? == "old"
+        for name in [STAGED, STAGED_ZIP, JOURNAL] { assert !actuon_client.fs.exists("$dir/$name") }
+        // As a download cut short leaves it.
+        std.sys.write_text("$dir/$STAGED_ZIP", "part")?
+        remove_leftovers(dir)?
+        assert !actuon_client.fs.exists("$dir/$WINDOWS_EXE$OLD_SUFFIX")
+        assert !actuon_client.fs.exists("$dir/$STAGED_ZIP")
+        assert std.sys.Fs.read_text("$dir/mine.txt")? == "mine"
+    }
+}
+
+test "a package with a bad signature or without the game changes nothing" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.write_text("$dir/$WINDOWS_EXE", "old")?
+        let pack = package_of(["$WINDOWS_FOLDER/evil.dll"])
+        assert replaced_package(pack, proof_for(std.bytes.of_str("else"), ASSET, 1), dir, .None)? == "${UpdateError.BadSignature}"
+        assert replaced_package(pack, proof_for(pack, ASSET, 1), dir, .None)? == "${UpdateError.BadPackage}"
+        assert std.sys.Fs.read_text("$dir/$WINDOWS_EXE")? == "old"
+        assert !actuon_client.fs.exists("$dir/evil.dll")
+    }
+}
+
+test "a swap that fails partway puts every file back" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let from_dir = tmp.join("from")?
+        let to = tmp.join("to")?
+        // A full folder cannot be renamed over, so keeping b.dll's old copy fails wherever the listing puts it.
+        std.sys.Fs.make_dir_all("$to/b.dll$OLD_SUFFIX/x")?
+        std.sys.Fs.make_dir_all(from_dir)?
+        for name in [WINDOWS_EXE, "a.dll", "b.dll"] {
+            std.sys.write_text("$from_dir/$name", "new")?
+            std.sys.write_text("$to/$name", "old")?
+        }
+        assert (try swap_files(from_dir, to)).is_err()
+        for name in [WINDOWS_EXE, "a.dll", "b.dll"] { assert std.sys.Fs.read_text("$to/$name")? == "old" }
+        assert !actuon_client.fs.exists("$to/$JOURNAL")
+    }
+}
+
+test "the next start finishes a swap that stopped at any step" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let staged = "$STAGED/$WINDOWS_FOLDER"
+        let kept: Vec<str> = ["LICENSE", "a.dll", WINDOWS_EXE.clone()]
+        // swap_in's renames in swap_files' order, the exe last; new.dll has no old copy to keep.
+        let renames: Vec<(str, str)> = [
+            ("LICENSE", "LICENSE$OLD_SUFFIX"), ("$staged/LICENSE", "LICENSE"),
+            ("a.dll", "a.dll$OLD_SUFFIX"), ("$staged/a.dll", "a.dll"),
+            ("$staged/new.dll", "new.dll"),
+            (WINDOWS_EXE.clone(), "$WINDOWS_EXE$OLD_SUFFIX"), ("$staged/$WINDOWS_EXE", WINDOWS_EXE.clone()),
+        ]
+        // Step 0 stops before the journal is there; step k after k-1 renames.
+        for step in 0..renames.len() + 2 {
+            let dir = tmp.join("game$step")?
+            std.sys.Fs.make_dir_all("$dir/$staged")?
+            std.sys.write_text("$dir/$staged/new.dll", "new")?
+            for name in kept {
+                std.sys.write_text("$dir/$staged/$name", "new")?
+                std.sys.write_text("$dir/$name", "old")?
+            }
+            if step > 0 { std.sys.write_text("$dir/$JOURNAL", "LICENSE\na.dll\nnew.dll\n$WINDOWS_EXE\n")? }
+            for i in 0..step.saturating_sub(1) { std.sys.Fs.rename("$dir/${renames[i].0}", "$dir/${renames[i].1}")? }
+            // Even with LICENSE moved aside, find_target must still see a package.
+            assert is_package(dir)
+            remove_leftovers(dir)?
+            for name in kept {
+                assert std.sys.Fs.read_text("$dir/$name")? == (if step == 0 { "old" } else { "new" })
+                assert !actuon_client.fs.exists("$dir/$name$OLD_SUFFIX")
+            }
+            assert actuon_client.fs.exists("$dir/new.dll") == (step > 0)
+            assert !actuon_client.fs.exists("$dir/$JOURNAL")
+            assert !actuon_client.fs.exists("$dir/$STAGED")
+        }
+        assert !is_package(tmp.path())
+    }
+}
+
+fn staged_game(dir: str, journal: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/$STAGED/$WINDOWS_FOLDER")?
+    std.sys.write_text("$dir/$STAGED/$WINDOWS_FOLDER/$WINDOWS_EXE", "new")?
+    std.sys.write_text("$dir/$WINDOWS_EXE", "old")?
+    std.sys.write_text("$dir/$JOURNAL", journal)?
+}
+
+test "a second instance leaves an update in progress alone" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        staged_game(dir, "$WINDOWS_EXE\n")?
+        let held = take_lock(dir)? ?? return
+        defer std.sys.close_quiet(move held)
+        remove_leftovers(dir)?
+        assert actuon_client.fs.exists("$dir/$JOURNAL")
+        assert std.sys.Fs.read_text("$dir/$WINDOWS_EXE")? == "old"
+        let refused = try replace_package("http://127.0.0.1:1/", proof_for(std.bytes.of_str("x"), ASSET, 1), dir, .None, actuon_client.web.Progress.new())
+        assert refused is .Err(.Busy)
+        assert actuon_client.fs.exists("$dir/$STAGED/$WINDOWS_FOLDER/$WINDOWS_EXE")
+    }
+}
+
+test "a journal naming a path outside the game folder moves nothing" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        for plan in ["$WINDOWS_EXE\n../$WINDOWS_EXE\n", "$WINDOWS_EXE\n..\n", "sub\\$WINDOWS_EXE\n"] {
+            staged_game(dir, plan)?
+            assert (try remove_leftovers(dir)) is .Err(.BadJournal)
+            assert std.sys.Fs.read_text("$dir/$WINDOWS_EXE")? == "old"
+            assert actuon_client.fs.exists("$dir/$STAGED/$WINDOWS_FOLDER/$WINDOWS_EXE")
+        }
+    }
+}
+
+test "only a writable bundle is a target" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/apps/x.app/Contents/Resources")?
+        std.sys.Fs.make_dir_all("$dir/bin/Contents/Resources")?
+        assert bundle_of("$dir/apps/x.app/Contents/Resources/") == .Some(Target.Bundle { app: "$dir/apps/x.app", dir: "$dir/apps" })
+        assert bundle_of("$dir/bin/Contents/Resources/") == .None
+        assert bundle_of("$dir/gone/x.app/Contents/Resources/") == .None
+    }
+}
+
+test "a verified bundle swaps in whole, and the old one leaves with the staging folder" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("update")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let app = "$dir/renamed.app"
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.write_text("$app/old.txt", "old")?
+        let pack = package_of(["$MACOS_BUNDLE/$MACOS_EXE", "$MACOS_BUNDLE/Contents/Info.plist"])
+        assert replaced_package(pack, proof_for(pack, ASSET, 1), dir, .Some(app.clone()))? == "ok"
+        assert std.sys.Fs.read_text("$app/$MACOS_EXE")? == "new"
+        assert std.sys.Fs.stat("$app/$MACOS_EXE")?.mode & 0x49 != 0
+        assert !actuon_client.fs.exists("$app/old.txt")
+        assert !actuon_client.fs.exists("$dir/$STAGED")
+    }
+}
+
+fn check_proof(body: [u8]) -> Result<Proof, UpdateError> needs { Access, std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let listener = actuon_client.loopback.listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let base = base_url(listener)?
+    let replies: Vec<Vec<u8>> = [actuon_client.loopback.ok(body)]
+    scope {
+        let server = fork { actuon_client.loopback.serve(listener, replies) }
+        let got = try fetch_proof(base, "$base$ASSET", seed(7))
+        let _ = std.tasks.Task.join_ok(move server)
+        got
+    }
+}
+
+test "a signature must be 64 bytes, and it vouches for the tag and asset in the url" {
+    provide { Host } {
+        assert check_proof(Vec.filled(63, 1u8))? is .Err(.BadSignature)
+        assert check_proof(Vec.filled(65, 1u8))? is .Err(.BadSignature)
+        let proof = check_proof(Vec.filled(64, 2u8))?.ok() ?? return
+        assert proof.name == ASSET
+        assert proof.signature == Vec.filled(64, 2u8)
+    }
+}

@@ -1,0 +1,181 @@
+// Sounds a skin or a sound set names by path. `run` decodes them from forked tasks; the rest is the UI task's.
+namespace actuon_client.skin_sound
+
+pub bundle Access = { std.sys.Fs, actuon_client.decode.Decoders, std.sys.Clock, std.Log }
+
+const EXTS: [str; 4] = ["ogg", "wav", "flac", "mp3"]
+const MAX_FILE: u64 = 268_435_456
+/// A script naming a new file each frame would grow the list every time.
+const MAX_ENTRIES: u64 = 256
+const POLL_MS: i64 = 5
+const SET_DEPTH: u32 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Op { Cache, Play, Loop, Stop }
+
+pub fn find_in(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for ext in EXTS {
+        let path = std.path.join(dir, "$name.$ext")
+        if actuon_client.fs.exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+fn collect_sets(dir: str, markers: [str], depth: u32, mut out: Vec<str>) needs { std.sys.Fs } {
+    for name in markers {
+        if find_in(dir, name).is_some() {
+            out.push(dir.clone())
+            break
+        }
+    }
+    if depth == 0 { return }
+    for e in actuon_client.fs.list(dir) ?? [] {
+        if e.is_dir { collect_sets(std.path.join(dir, e.name), markers, depth - 1, mut out) }
+    }
+}
+
+fn sets(folder: str, root: str, markers: [str]) -> Vec<str> needs { std.sys.Fs, actuon_client.fs.Sdl, actuon_client.fs.Libc } {
+    let out: Vec<str> = []
+    if actuon_client.fs.data_dir() is .Some(data) { collect_sets(std.path.join(data, folder), markers, SET_DEPTH, mut out) }
+    if !root.is_empty() { collect_sets(root, markers, SET_DEPTH, mut out) }
+    out
+}
+
+pub fn music_sets(root: str) -> Vec<str> needs { std.sys.Fs, actuon_client.fs.Sdl, actuon_client.fs.Libc } { sets("bgm", root, ["select", "decide"]) }
+
+pub fn sound_sets(root: str) -> Vec<str> needs { std.sys.Fs, actuon_client.fs.Sdl, actuon_client.fs.Libc } { sets("sound", root, ["f-open", "scratch", "o-open"]) }
+
+/// Steps through `list`, with none ("") before its first.
+pub fn next_set(now: str, list: [str], dir: i64) -> str {
+    let at = if std.slice.find_index(list, { s => s == now }) is .Some(i) { i.to_i64() + 1 } else { 0 }
+    let next = std.num.clamp(at + dir, 0, list.len().to_i64())
+    if next == 0 { "" } else { list[(next - 1).to_u64()].clone() }
+}
+
+@derive(Copy)
+struct Want { repeat: bool, gain: f32 }
+
+@derive(Copy, Eq, Show)
+enum Load { Queued, Loading, Ready { sound: u64 }, Failed }
+
+struct Entry { path: str, load: Load = .Queued, want: Option<Want> = .None, loop_slot: Option<u64> = .None }
+
+struct State {
+    entries: Vec<Entry> = []
+    slot: u64 = actuon_client.mixer.FIRST_ONESHOT_SLOT
+}
+
+pub struct Player { state: std.sync.Mutex<State>, quit: Atomic<bool> }
+
+pub fn Player.new() -> Player { Player { state: std.sync.Mutex.new(State {}), quit: Atomic.new(false) } }
+
+/// Every `run` ends at its next step.
+pub fn Player.stop(p: Player) { p.quit.store(true, .Release) }
+
+/// Once every `run` has ended.
+pub fn Player.close(move p: Player) {
+    let Player { state, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// The slot for the next one-shot sound, skipping those a looped sound holds unless all are held.
+pub fn Player.next_slot(p: Player) -> u64 { p.state.with({ mut s => next_slot(mut s) }) }
+
+fn next_slot(mut s: State) -> u64 {
+    let first = actuon_client.mixer.FIRST_ONESHOT_SLOT
+    let picked = s.slot
+    for _ in first..actuon_client.mixer.UI_SLOTS {
+        if !s.entries.any({ x => x.loop_slot == .Some(picked) }) { break }
+        picked = after(picked)
+    }
+    s.slot = after(picked)
+    picked
+}
+
+fn after(slot: u64) -> u64 { if slot + 1 < actuon_client.mixer.UI_SLOTS { slot + 1 } else { actuon_client.mixer.FIRST_ONESHOT_SLOT } }
+
+fn entry(mut s: State, path: str) -> Option<u64> {
+    if s.entries.find_index({ x => x.path == path }) is .Some(i) { return .Some(i) }
+    if s.entries.len() >= MAX_ENTRIES { return .None }
+    s.entries.push(Entry { path: path.clone() })
+    .Some(s.entries.len() - 1)
+}
+
+pub fn Player.request(p: Player, e: actuon_client.engine.Engine, path: str, op: Op, gain: f32) {
+    if p.state.with({ mut s => note_request(mut s, path, op, gain) }) is .Some(slot) { e.ui_stop(slot) }
+}
+
+/// Answers the slot to stop.
+fn note_request(mut s: State, path: str, op: Op, gain: f32) -> Option<u64> {
+    let i = entry(mut s, path)?
+    match op {
+        .Cache => .None,
+        .Play | .Loop => {
+            s.entries[i].want = .Some(Want { repeat: op == .Loop, gain })
+            .None
+        },
+        .Stop => {
+            s.entries[i].want = .None
+            std.mem.replace(mut s.entries[i].loop_slot, .None)
+        },
+    }
+}
+
+/// The engine's id for a sound decoded already, asking for it otherwise.
+pub fn Player.sound(p: Player, path: str) -> Option<u64> {
+    p.state.with { mut s =>
+        let i = entry(mut s, path)
+        if i is .Some(at) && s.entries[at].load is .Ready(sound) { .Some(sound) } else { .None }
+    }
+}
+
+@derive(Copy)
+struct Start { slot: u64, sound: u64, repeat: bool, gain: f32 }
+
+/// Once a frame: starts what was asked for and has been decoded since.
+pub fn Player.tick(p: Player, e: actuon_client.engine.Engine) {
+    for s in p.state.with({ mut s => due(mut s) }) { e.ui_play(s.slot, s.sound, s.repeat, s.gain) }
+}
+
+fn due(mut s: State) -> Vec<Start> {
+    let out: Vec<Start> = []
+    for i in 0..s.entries.len() {
+        let want = s.entries[i].want ?? continue
+        let load = s.entries[i].load
+        if load == .Failed { s.entries[i].want = .None }
+        if load is .Ready(sound) {
+            s.entries[i].want = .None
+            let held: Option<u64> = if want.repeat { s.entries[i].loop_slot } else { .None }
+            let slot = held ?? next_slot(mut s)
+            if want.repeat { s.entries[i].loop_slot = .Some(slot) }
+            out.push(Start { slot, sound, repeat: want.repeat, gain: want.gain })
+        }
+    }
+    out
+}
+
+fn take_queued(mut s: State) -> Option<(u64, str)> {
+    let i = s.entries.find_index({ x => x.load == .Queued })?
+    s.entries[i].load = .Loading
+    .Some((i, s.entries[i].path.clone()))
+}
+
+/// Blocks until `stop`. Two of these keep up with a skin's burst of sounds.
+pub fn Player.run(p: Player, e: actuon_client.engine.Engine) needs { Access } {
+    while !p.quit.load(.Acquire) {
+        if p.state.with({ mut s => take_queued(mut s) }) is .Some((i, path)) {
+            let load: Load = if decode_file(path, e.rate, p.quit) is .Some(data) && e.add_sound(data) is .Some(sound) { .Ready(sound) } else {
+                std.Log.warn("skin sound failed to load: $path")
+                .Failed
+            }
+            p.state.with({ mut s => s.entries[i].load = load })
+        } else {
+            std.sys.Clock.sleep(std.time.millis(POLL_MS))
+        }
+    }
+}
+
+fn decode_file(path: str, rate: u32, quit: Atomic<bool>) -> Option<Vec<f32>> needs { std.sys.Fs, actuon_client.decode.Decoders } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_FILE)).ok()?
+    .Some((try actuon_client.decode.decode(bytes, path, rate, quit)).ok()?.data)
+}

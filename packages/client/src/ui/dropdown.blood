@@ -1,0 +1,144 @@
+namespace actuon_client.ui
+
+@derive(Copy)
+struct DropMotion { row_scale: f32, opacity: f32, rotation: f32 }
+
+fn drop_motion(elapsed: u64, exit: u64) -> DropMotion {
+    let shrink = fast(exit)
+    // The M3 split-button demo starts at roughly one fifth of the final row spacing.
+    DropMotion { row_scale: 0.2 + 0.8 * space(elapsed) * (1.0 - shrink), opacity: fade(elapsed) * (1.0 - fast_fade(exit)), rotation: fast(elapsed) - shrink }
+}
+
+struct Drop {
+    open: bool = false
+    labels: Vec<str> = []
+    cursor: u64 = 0
+    first: u64 = 0
+    opened_at: u64 = 0
+    closed_at: Option<u64> = .None
+    w: f32 = 0.0
+    /// The row sets this through `anchor` each time it draws.
+    y: f32 = 0.0
+    h: f32 = 0.0
+    right: f32 = 0.0
+}
+
+fn Drop.show(mut d: Drop, mut g: Gfx, move labels: Vec<str>, cursor: u64) needs { Access, Ticks } {
+    let u = g.unit()
+    let w = 160.0 * u
+    for l in labels { w = std.f32.max(w, g.measure(l, g.scaled(16.0)) + 32.0 * u) }
+    d = Drop { open: true, labels, cursor, w, opened_at: Ticks.ms() }
+}
+
+fn Drop.close(mut d: Drop) needs { Ticks } {
+    d.open = false
+    d.closed_at = .Some(Ticks.ms())
+}
+
+fn Drop.anchor(mut d: Drop, y: f32, h: f32, right: f32) {
+    d.y = y
+    d.h = h
+    d.right = right
+}
+
+fn Drop.motion(d: Drop) -> DropMotion needs { Ticks } {
+    let now = Ticks.ms()
+    drop_motion(now.saturating_sub(d.opened_at), now.saturating_sub(d.closed_at ?? now))
+}
+
+fn Drop.is_shown(d: Drop) -> bool { d.open || d.closed_at.is_some() }
+
+fn Drop.chevron(d: Drop, mut g: Gfx, active: bool, cx: f32, cy: f32, width: f32, thick: f32, col: actuon_client.skin.Color) needs { Ticks } {
+    if !active || !d.is_shown() { return g.chevron(cx, cy, width, thick, col) }
+    let angle = d.motion().rotation * std.f32.PI
+    let x = std.f32.cos(angle) * width / 2.0
+    let y = std.f32.sin(angle) * width / 2.0
+    for side in [-1.0f32, 1.0] { g.stroke(cx + side * x + y / 2.0, cy + side * y - x / 2.0, cx - y / 2.0, cy + x / 2.0, thick, col) }
+}
+
+/// Answers the row picked, if any.
+fn Drop.key(mut d: Drop, mut tones: Vec<Tone>, sc: u32) -> Option<u64> needs { Ticks } {
+    match sc {
+        KEY_UP => if d.cursor > 0 {
+            tones.push(.Move)
+            d.cursor -= 1
+        },
+        KEY_DOWN => if d.cursor + 1 < d.labels.len() {
+            tones.push(.Move)
+            d.cursor += 1
+        },
+        KEY_RETURN => {
+            tones.push(.Adjust)
+            d.close()
+            return .Some(d.cursor)
+        },
+        KEY_ESCAPE => {
+            tones.push(.Back)
+            d.close()
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// Takes hover and clicks away from what is behind the menu; answers whether there was a click.
+fn Drop.capture(d: Drop, mut g: Gfx) -> bool needs { Ticks } {
+    if !d.open && (d.closed_at is .None || d.motion().opacity == 0.0) { return false }
+    g.hits_blocked = true
+    let click = g.clicked
+    g.clicked = false
+    click
+}
+
+fn Drop.draw(mut d: Drop, mut g: Gfx, mut tones: Vec<Tone>, click: bool) -> Option<u64> needs { Access, Ticks } {
+    if !d.is_shown() { return .None }
+    let m = d.motion()
+    if !d.open && m.opacity == 0.0 {
+        if m.rotation == 0.0 { d.closed_at = .None }
+        return .None
+    }
+    let chosen = d.draw_menu(mut g, click, m)
+    if click && d.open && d.right != 0.0 { d.close() }
+    if chosen.is_some() { tones.push(.Adjust) }
+    chosen
+}
+
+fn Drop.draw_menu(mut d: Drop, mut g: Gfx, click: bool, m: DropMotion) -> Option<u64> needs { Access } {
+    let u = g.unit()
+    // Mouse activation can happen after the anchor was drawn.
+    if d.right <= 40.0 * u || d.labels.is_empty() { return .None }
+    // Pick a side at full height so the anchor never flips during expansion.
+    let full_row = 30.0 * u
+    let below = d.y + d.h
+    let room = g.h - below
+    let most = std.num.min(d.labels.len(), 10)
+    let above = room < full_row * most.to_f32() + 16.0 * u && d.y > room
+    let available = std.f32.max(full_row, (if above { d.y } else { room }) - 16.0 * u)
+    let shown = std.num.min(most, (available / full_row).to_u64())
+    if d.cursor < d.first { d.first = d.cursor }
+    if d.cursor >= d.first + shown { d.first = d.cursor + 1 - shown }
+    d.first = std.num.min(d.first, d.labels.len() - shown)
+    let w = std.f32.min(d.w, d.right - 8.0 * u)
+    let row = std.f32.min(full_row * m.row_scale, available / shown.to_f32())
+    let h = row * shown.to_f32() + 8.0 * u
+    let x = d.right - w
+    let top = if above { d.y - h } else { below }
+    let radius = 14.0 * u
+    let alpha = (255.0 * m.opacity).to_u8()
+    g.round(x, top + 4.0 * u, w, h, radius, BG.alpha((170.0 * m.opacity).to_u8()))
+    g.round(x, top, w, h, radius, SHEET.alpha(alpha))
+    g.outline(x, top, w, h, radius, u, STEEL.alpha(alpha))
+    // Fade in full-size glyphs as soon as they fit between adjacent baselines.
+    let text_alpha = (255.0 * m.opacity * std.f32.clamp((row / u - 12.0) / 6.0, 0.0, 1.0)).to_u8()
+    let chosen: Option<u64> = .None
+    for i in d.first..d.first + shown {
+        let ry = top + 4.0 * u + row * (i - d.first).to_f32()
+        let hover = d.open && text_alpha != 0 && g.hit(x, ry, w, row)
+        let picked = i == d.cursor
+        if picked || hover { g.round(x + 4.0 * u, ry, w - 8.0 * u, row, 10.0 * u, (if picked { ACCENT } else { SLAB }).alpha(alpha)) }
+        let col = if picked { INK } else { WHITE }
+        g.text_clip(d.labels[i], x + 16.0 * u, ry + row / 2.0 - 11.0 * u, w - 32.0 * u, g.scaled(16.0), col.alpha(text_alpha))
+        if click && hover { chosen = .Some(i) }
+    }
+    chosen
+}

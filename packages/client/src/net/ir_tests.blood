@@ -1,0 +1,239 @@
+namespace actuon_client.ir
+
+bundle Host = { std.sys.Host, actuon_client.web.Curl, std.tasks.PoolTasks, actuon_client.db.Sqlite, actuon_client.fs.Libc }
+
+fn memory() -> actuon_client.db.Db needs { actuon_client.db.Access, std.sys.Stdio } fails { actuon_client.db.DbError } {
+    let db = actuon_client.db.Db.open(":memory:")?
+    actuon_client.db.initialize(db)?
+    db
+}
+
+fn sha_of(c: str) -> str { std.text.repeat(c, 64) }
+
+fn mine(sha256: str, ex: u32, clear: u32, miss: u32, max_combo: u32) -> MyScore {
+    MyScore { sha256: sha256.clone(), ex, clear, miss, max_combo, date: 0 }
+}
+
+fn score(name: str, ex: i64, clear: i64) -> WireScore { WireScore { name: name.clone(), ex, clear } }
+
+test "a board says where the player stands" {
+    assert Board {}.place() == .Unavailable
+    assert Board { ok: true }.place() == .NoScores
+    assert Board { ok: true, total: 12 }.place() == .Players { total: 12 }
+    assert Board { ok: true, total: 12, rank: 3 }.place() == .Ranked { rank: 3, total: 12 }
+}
+
+test "a ranking that cannot be fetched fails instead of hanging" {
+    provide { Host } { assert !fetch_board(Server { base: "http://127.0.0.1:1", token: "t" }, "a").ok }
+}
+
+test "every refusal explains itself" {
+    assert account_refusal(409, .Register) == "That name is taken"
+    assert account_refusal(401, .Login) == "Wrong name or password"
+    assert account_refusal(401, .Rename) == "Sign in again first"
+    assert account_refusal(500, .Rename) == "The IR server refused"
+}
+
+test "sync uploads only what the server lacks, once per improvement" {
+    provide { Host } {
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO song(path,folder,sha256,md5) VALUES('/c.bms','f','same','m'),('/d.bms','f','new','n'); INSERT INTO replay(sha256,ex,clear) VALUES('same',100,4),('same',90,4),('new',50,1),('new',40,1),('new',30,5),('gone',7,1)")?
+        let held: Vec<MyScore> = [mine("same", 100, 4, 0, 0)]
+        let all = pending_replays(db, held, true)?
+        // The last has a lower EX, but the only HARD clear.
+        assert all.map({ p => "${p.sha256}:${p.path}" }) == ["gone:", "new:/d.bms", "new:/d.bms"]
+        assert pending_replays(db, held, false)?.map({ p => p.sha256.clone() }) == ["new"]
+    }
+}
+
+test "every replay is sent once with its chart, and again when the server is busy" {
+    provide { Host } {
+        let tmp = std.test.TempDir.with_prefix("ir")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let chart = tmp.join("a.bms")?
+        std.sys.write_text(chart, "#BPM 120\n")?
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO replay(id,sha256,ex,clear,data) VALUES(1,'a',1,1,'r'),(2,'b',1,1,'r')")?
+        let pending: Vec<Pending> = [
+            Pending { id: 1, sha256: "a", path: chart.clone() },
+            Pending { id: 2, sha256: "b", path: chart.clone() },
+            Pending { id: 2, sha256: "c", path: "$chart-gone" },
+        ]
+        let listener = actuon_client.loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let server = Server { base: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", token: "t" }
+        let replies: Vec<Vec<u8>> = [
+            actuon_client.loopback.reply("503 Busy", []),
+            actuon_client.loopback.ok(std.bytes.of_str("{\"prev_rank\":4}")),
+            actuon_client.loopback.ok([]),
+        ]
+        let progress = SyncProgress.new()
+        let (sent, seen) = scope {
+            let peer = fork { actuon_client.loopback.serve(listener, replies) }
+            let sent = try push_replays(server, db, pending, progress)
+            (sent, std.tasks.Task.join_ok(move peer))
+        }
+        assert sent is .Ok(got) && got == Synced { accepted: 2, failed: 1 }
+        assert progress.done.load(.Acquire) == 3
+        assert seen.map({ one => one.line.split(" ")[1].clone() }) == ["/scores/a?format=1&chart=9", "/scores/a?format=1&chart=9", "/scores/b?format=1&chart=9"]
+        // The chart, then the one-byte replay.
+        assert seen.all({ one => one.body_len == 10 })
+        assert prev_rank_in(std.bytes.of_str("{\"prev_rank\":4}")) == 4
+    }
+}
+
+fn record(db: actuon_client.db.Db, sha256: str, clear: u8, ex: u32, miss: u32, assist: u8 = 0) needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    actuon_client.db.record_score(db, actuon_client.db.ScoreIn { sha256: sha256.clone(), clear, ex, max_combo: 9, miss, date: 7, assist })?
+}
+
+test "only scores the server cannot match become claims" {
+    provide { Host } {
+        let db = memory()?
+        defer db.close()
+        record(db, sha_of("e"), 0, 0, 2147483647, 3)?
+        record(db, "too short", 5, 50, 3)?
+        record(db, sha_of("A"), 5, 50, 3)?
+        record(db, sha_of("f"), 11, 50, 3)?
+        record(db, sha_of("a"), 5, 50, 3)?
+        record(db, sha_of("b"), 4, 100, 3)?
+        record(db, sha_of("c"), 4, 80, 3)?
+        record(db, sha_of("d"), 0, 0, 0)?
+        let claimed = mine(sha_of("c"), 80, 4, 3, 9)
+        claimed.verified = false
+        let claims = pending_claims(db, [mine(sha_of("b"), 100, 4, 3, 9), claimed])?
+        assert claims == [MyScore { sha256: sha_of("a"), ex: 50, clear: 5, miss: 3, max_combo: 9, date: 7, verified: false }]
+    }
+}
+
+test "a score that only improves combo or BP is sent" {
+    provide { Host } {
+        let db = memory()?
+        defer db.close()
+        let a = sha_of("a")
+        db.exec("INSERT INTO replay(id,sha256,ex,clear,max_combo,miss) VALUES(1,'$a',90,4,60,9),(2,'$a',80,4,55,9),(3,'$a',70,4,10,3),(4,'$a',60,4,10,4)")?
+        record(db, a, 4, 90, 2)?
+        record(db, sha_of("b"), 4, 90, 2)?
+        let claimed = mine(sha_of("b"), 100, 4, 5, 50)
+        claimed.verified = false
+        let held: Vec<MyScore> = [mine(a, 100, 4, 5, 50), claimed]
+        // More combo, then fewer BP.
+        assert pending_replays(db, held, true)?.map({ p => p.id }) == [1, 3]
+        // A verified score hides any claim, so only the claimed chart's fewer BP goes up.
+        let claims = pending_claims(db, held)?
+        assert claims.map({ c => c.sha256.clone() }) == [sha_of("b")]
+        assert claims[0].miss == 2
+    }
+}
+
+test "a claim does not stop a replay, and a quit play never goes up" {
+    provide { Host } {
+        let db = memory()?
+        defer db.close()
+        db.exec("INSERT INTO replay(id,sha256,ex,clear,quit) VALUES(1,'x',90,1,1),(2,'x',50,1,0)")?
+        let claimed = mine("x", 90, 4, 0, 0)
+        claimed.verified = false
+        assert pending_replays(db, [claimed], true)?.map({ p => p.id }) == [2]
+    }
+}
+
+test "downloaded scores keep local bests and play counts, and repeat safely" {
+    provide { Host } {
+        let db = memory()?
+        defer db.close()
+        actuon_client.db.record_score(db, actuon_client.db.ScoreIn { sha256: sha_of("a"), clear: 6, ex: 80, max_combo: 9, miss: 2, date: 5 })?
+        let first = mine(sha_of("a"), 100, 4, 7, 30)
+        first.date = 9
+        let second = mine(sha_of("b"), 10, 1, 3, 4)
+        second.date = 2
+        let down: Vec<MyScore> = [first, second, mine("short", 1, 1, 0, 1)]
+        assert merge_mine(db, down.clone())? == 2
+        assert merge_mine(db, down)? == 2
+        let st = db.prepare("SELECT clear,ex,max_combo,min_bp,playcount,date FROM score ORDER BY sha256")?
+        defer st.finalize()
+        let got: Vec<i64> = []
+        while st.next()? { for i in 0i32..6 { got.push(st.int(i)) } }
+        assert got == [6, 100, 30, 2, 1, 9, 1, 10, 4, 3, 0, 2]
+    }
+}
+
+test "board answers the ids skins read" {
+    let bob = score("bob", 80, 4)
+    bob.verified = false
+    let me = score("me", 70, 8)
+    me.you = true
+    let b = Board.of(Standing { scores: [score("alice", 90, 6), bob, me], rank: 3, total: 3, clears: [0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0] })
+    b.prev_rank = 4
+    let want: Vec<(i32, i64)> = [
+        (179, 3), (180, 3), (181, 100), (182, 4), (210, 1), (211, 33), (216, 1), (218, 1), (380, 90), (392, 3), (10392, 8), (383, NO_NUMBER),
+    ]
+    for (id, n) in want { assert b.number(id) == .Some(n) }
+    assert b.number(1) == .None
+    assert [b.name(120), b.name(121), b.name(122), b.name(123)] == ["alice", "bob (unv.)", "YOU", ""]
+    b.scroll(1)
+    assert b.name(120) == "bob (unv.)"
+    assert b.number(390) == .Some(2)
+    b.scroll(99)
+    assert b.name(120) == "YOU"
+    b.scroll(-99)
+    b.set_position(0.5)
+    assert b.offset == 1
+    b.set_position(1.0)
+    b.set_position(0.0f32 / 0.0)
+    assert b.offset == 1
+}
+
+fn many(count: u64) -> Vec<WireScore> {
+    let out: Vec<WireScore> = []
+    for _ in 0..count { out.push(score("x", 1, 1)) }
+    out
+}
+
+test "the list opens on a player far down it" {
+    let scores = many(30)
+    scores[19].you = true
+    let b = Board.of(Standing { scores, rank: 20, total: 30 })
+    assert b.offset == 15
+    assert b.name(124) == "YOU"
+    assert b.number(394) == .Some(20)
+}
+
+test "scrolling past the loaded page asks for the next once and shows it once it comes" {
+    let b = Board.of(Standing { scores: many(PAGE_LEN), rank: 2000, total: 2500 })
+    assert b.offset == 1995
+    assert b.name(120) == ""
+    assert b.page_wanted() == .Some(1495)
+    assert b.page_wanted() == .None
+    b.scroll(-1995)
+    assert b.page_wanted() == .None
+    b.scroll(9999)
+    b.take_page(Page { first: 2499, rows: [Row { name: "last", ex: 1, clear: 1 }] })
+    assert b.name(120) == "last"
+    assert b.number(390) == .Some(2500)
+}
+
+test "a standing with places out of range is refused" {
+    assert parse_standing(std.bytes.of_str("{\"scores\":[],\"offset\":2,\"rank\":3,\"total\":3,\"clears\":[1,2]}"))?.offset == 2
+    for body in [
+        "{\"scores\":[],\"offset\":18446744073709551615,\"total\":3}",
+        "{\"scores\":[],\"rank\":50,\"total\":-9223372036854775808}",
+        "{\"scores\":[],\"rank\":50,\"total\":3}",
+        "{\"scores\":[],\"total\":3,\"clears\":[9223372036854775807]}",
+        "{\"scores\":[],\"total\":9223372036854775807}",
+    ] {
+        let got = try parse_standing(std.bytes.of_str(body))
+        assert got.is_err()
+    }
+}
+
+test "rows" {
+    let rows = rows_in("{\"scores\":[{\"name\":\"x\",\"ex\":5,\"miss\":1},{\"name\":\"y\",\"ex\":5,\"miss\":1,\"verified\":false}]}")?
+    assert rows == ["1. x   EX 5   BP 1", "2. y   EX 5   BP 1   (unverified)"]
+    assert rows_in("{\"players\":[{\"name\":\"z\",\"ex\":9,\"clears\":2,\"played\":3}]}")? == ["1. z   EX 9   clears 2   played 3"]
+}
+
+test "a score in a room waits out a busy server for longer" {
+    assert busy_tries("") == 3
+    assert busy_tries("ABC234") == 31
+}

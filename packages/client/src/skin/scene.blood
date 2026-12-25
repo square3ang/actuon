@@ -1,0 +1,361 @@
+// The screens a skin draws: song select, loading, play and result.
+namespace actuon_client.skin
+
+pub struct Bar { pub label: str, pub kind: BarKind, pub level: i64 = 0, pub difficulty: i32 = 0, pub clear: u8 = 0, pub has_ln: bool = false }
+
+pub struct BarList {
+    pub len: u64
+    /// In rows; the fraction is how far the bars have moved on toward the next.
+    pub scroll: f32
+    /// One bar per place the skin has, from `bar_row`.
+    pub bars: Vec<Bar>
+}
+
+/// What a frame answers: the commands to draw, and whether a slider used the mouse press up.
+pub struct Drawn {
+    pub out: Vec<Draw>
+    pub took_mouse: bool = false
+    /// The list row the player clicked.
+    pub clicked: Option<u64> = .None
+}
+
+/// Applies what the player did to the frame's sliders.
+fn Frame.finish(move f: Frame, mut st: State, clicked: Option<u64> = .None) -> Drawn {
+    let took_mouse = if f.slid is .Some(v) { st.set_float(v.0, v.1) } else { false }
+    let Frame { out, .. } = move f
+    Drawn { out, took_mouse, clicked }
+}
+
+/// Lets the scripts read this frame's state.
+fn show_facts(s: Skin, st: State, now_ms: i64) needs { actuon_client.lua.Lua } {
+    if s.lua != 0 { actuon_client.lua.set_facts(s.lua, st.facts(), st.timers, now_ms) }
+}
+
+/// The parts of a scene besides its notes, bars and judgements.
+fn Frame.common(mut f: Frame, s: Skin, st: State, o: Object) needs { actuon_client.lua.Access } {
+    if o.kind is .Songlist | .Judge | .Notes | .Bga { return }
+    let .Some(k) = f.visible(s, st, o) else { return }
+    match o.kind {
+        .NotesGraph => f.notes_graph(st, f.on_screen(k)),
+        .BpmGraph => f.bpm_graph(st, f.on_screen(k)),
+        .Timing => f.timing(o, st, f.on_screen(k)),
+        _ => f.object(s, st, o, k),
+    }
+}
+
+/// Decide and result screens.
+pub fn draw_static(s: Skin, mut st: State, now_ms: i64, w: f32, h: f32, mouse: Mouse) -> Drawn needs { actuon_client.lua.Access } {
+    show_facts(s, st, now_ms)
+    let f = Frame.new(s, st, now_ms, w, h, mouse)
+    for o in s.objects { f.common(s, st, o) }
+    f.finish(mut st)
+}
+
+pub fn draw_loading(s: Skin, mut st: State, now_ms: i64, w: f32, h: f32, mouse: Mouse) -> Drawn needs { actuon_client.lua.Access } {
+    st.timers[1] = 0
+    draw_static(s, mut st, now_ms, w, h, mouse)
+}
+
+pub fn draw_select(s: Skin, mut st: State, list: BarList, now_ms: i64, w: f32, h: f32, mouse: Mouse) -> Drawn needs { actuon_client.lua.Access } {
+    show_facts(s, st, now_ms)
+    let f = Frame.new(s, st, now_ms, w, h, mouse)
+    let clicked: Option<u64> = .None
+    for o in s.objects {
+        if o.songlist is .Some(l) { if f.bars(s, st, l.view(), list) is .Some(row) { clicked = .Some(row) } } else { f.common(s, st, o) }
+    }
+    f.finish(mut st, clicked)
+}
+
+/// The state must have started with `State.start`; `view` belongs to the session's chart.
+pub fn draw_play(s: Skin, mut st: State, play: actuon_client.session.Session, mut view_: actuon_client.scroll.NoteView, cfg: actuon_client.config.Config, w: f32, h: f32, mouse: Mouse) -> Drawn needs { actuon_client.lua.Access } {
+    st.bpm = play.chart.bpm_at(play.snap.time_us)
+    st.set_lane(cfg)
+    st.update(play.snap)
+    let now_ms = st.scene_ms(st.snap.time_us)
+    show_facts(s, st, now_ms)
+    let f = Frame.new(s, st, now_ms, w, h, mouse)
+    for o in s.objects {
+        match o.kind {
+            .Notes => f.notes(s, st, play, mut view_, cfg),
+            .Bga => if f.visible(s, st, o) is .Some(k) {
+                // beatoraja keeps the picture's shape unless the skin asks otherwise.
+                f.out.push(.Bga { at: f.on_screen(k), stretch: if o.stretch < 0 { 1 } else { o.stretch }, alpha: byte(k.a) })
+            },
+            .Judge => f.judge(s, st, o),
+            _ => f.common(s, st, o),
+        }
+    }
+    f.finish(mut st)
+}
+
+/// One lane this frame, in skin pixels.
+@derive(Copy)
+struct Lane { place: Rect, judge_y: f32, lane_h: f32, hidden_y: f32, frames: [i32; 6] }
+
+fn Frame.lane(f: Frame, st: State, art: LaneArt, open: f32) -> Option<Lane> {
+    let place = art.place?
+    let judge_y = place.y - f.lift_px
+    .Some(Lane {
+        place,
+        judge_y,
+        lane_h: place.y * open,
+        hidden_y: if f.hidden_px > 0.0 { judge_y - f.hidden_px } else { std.f32.INFINITY },
+        frames: [f.frame_of(st, art.note), f.frame_of(st, art.mine), f.frame_of(st, art.ln_start), f.frame_of(st, art.ln_end), f.frame_of(st, art.ln_body), f.frame_of(st, art.ln_active)],
+    })
+}
+
+fn Lane.key(l: Lane, y: f32) -> Key { Key { x: l.place.x, y: y - l.place.h, w: l.place.w, h: l.place.h } }
+
+fn Frame.notes(mut f: Frame, s: Skin, st: State, play: actuon_client.session.Session, mut v: actuon_client.scroll.NoteView, cfg: actuon_client.config.Config) {
+    let chart = play.chart
+    let states = play.note_states()
+    let t = st.snap.time_us - cfg.visual_offset_ms.to_i64() * 1000
+    let aids = play.params.assist.picked
+    let sc = v.scroll_at(chart, cfg, aids, t)
+    f.assist_lines(s, chart, sc, cfg.open_lane(), aids)
+    let first = v.advance(chart, t)
+    let lanes: Vec<Option<Lane>> = []
+    let farthest: f32 = 0.0
+    for art in s.notes.lanes {
+        let l = f.lane(st, art, cfg.open_lane())
+        if l is .Some(x) && x.lane_h > 0.0 { farthest = std.f32.max(farthest, (x.judge_y + x.place.h) / x.lane_h) }
+        lanes.push(l)
+    }
+    // Later notes are never lower, so the first one off the top ends the walk.
+    let ordered = sc.per_us.is_some() || (!v.has_neg_scroll && sc.per_y >= 0.0)
+    if v.long_lns is .Some(long) {
+        for i in long {
+            if i >= first { break }
+            let note = chart.notes[i]
+            if lanes[note.lane.to_u64()] is .Some(l) && !sc.hidden(note.time_us) { f.long_note(s, st, chart, sc, note, l) }
+        }
+    }
+    let rows = actuon_client.scroll.RowSkip {}
+    let mine_rows = actuon_client.scroll.RowSkip {}
+    for i in first..chart.notes.len() {
+        let note = chart.notes[i]
+        let .Some(l) = lanes[note.lane.to_u64()] else { continue }
+        let head = note.kind is .LnStart
+        // As beatoraja, nothing falls past the judge line; an LN's head waits on it until the end passes.
+        if note.time_us < t && !head { continue }
+        let share = sc.share(note.time_us, note.y)
+        let y = std.f32.min(l.judge_y - share * l.lane_h, l.judge_y)
+        if y < -l.place.h {
+            if ordered && share > farthest && (!head || st.snap.holding[note.lane.to_u64()] != note.pair) { break }
+            if !head && note.time_us > t + 60_000_000 { break }
+            if !head { continue }
+        }
+        if sc.hidden(note.time_us) { continue }
+        if head {
+            f.long_note(s, st, chart, sc, note, l)
+            continue
+        }
+        if y > l.hidden_y || note.kind is .LnEnd { continue }
+        let k = l.key(y)
+        let art = s.notes.lanes[note.lane.to_u64()]
+        if note.kind is .Mine {
+            if states[i] == 0 && !mine_rows.seen(note.lane, k.y * f.sy) { f.blit(s, st, art.mine, l.frames[1], k, Ink {}) }
+        } else if states[i] == 0 {
+            if !rows.seen(note.lane, k.y * f.sy) { f.blit(s, st, art.note, l.frames[0], k, Ink {}) }
+        } else if aids.mark_note {
+            // MARK NOTE leaves a hit note's ghost until it reaches the line.
+            f.fill(k.x * f.sx, k.y * f.sy, k.w * f.sx, k.h * f.sy, WHITE.alpha(70))
+        }
+    }
+}
+
+/// As beatoraja, the head waits on the line until the end passes, held or not.
+fn Frame.long_note(mut f: Frame, s: Skin, st: State, chart: actuon_core.Chart, sc: actuon_client.scroll.Scroll, note: actuon_core.Note, l: Lane) {
+    if note.pair < 0 || chart.notes[note.pair.to_u64()].time_us < sc.t { return }
+    let end = chart.notes[note.pair.to_u64()]
+    let art = s.notes.lanes[note.lane.to_u64()]
+    let y = std.f32.min(l.judge_y - sc.share(note.time_us, note.y) * l.lane_h, l.judge_y)
+    let end_y = l.judge_y - sc.share(end.time_us, end.y) * l.lane_h
+    let k = l.key(y)
+    let half: f32 = if s.notes.ln_osu { k.h / 2.0 } else { 0.0 }
+    let top = end_y - half
+    let h = std.f32.min(if s.notes.ln_osu { y - half } else { y - k.h }, l.hidden_y) - top
+    if h > 0.0 {
+        let held = st.snap.holding[note.lane.to_u64()] == note.pair && art.ln_active.tex >= 0
+        let crop = if s.notes.ln_body_span > 0.0 { Rect { h: std.f32.min(h / s.notes.ln_body_span, 1.0), ..WHOLE } } else { WHOLE }
+        f.blit(s, st, if held { art.ln_active } else { art.ln_body }, l.frames[if held { 5u64 } else { 4 }], Key { y: top, h, ..k }, Ink { crop })
+    }
+    if y <= l.hidden_y { f.blit(s, st, art.ln_start, l.frames[2], k, Ink {}) }
+    // Only an LN judged on release ends in a note of its own.
+    if (note.ln_type is .Ln && !s.notes.ln_osu) || end_y > l.hidden_y { return }
+    f.blit(s, st, art.ln_end, l.frames[3], if s.notes.ln_end_flip { Key { y: end_y, h: -k.h, ..k } } else { Key { y: end_y - k.h, ..k } }, Ink {})
+}
+
+fn Frame.assist_lines(mut f: Frame, s: Skin, chart: actuon_core.Chart, sc: actuon_client.scroll.Scroll, open: f32, aids: actuon_client.config.Assists) {
+    if !aids.judge_area && !aids.bpm_guide { return }
+    let (left, right, base) = (std.f32.INFINITY, 0.0 - std.f32.INFINITY, 0.0f32)
+    for l in s.notes.lanes {
+        if l.place is .Some(p) {
+            left = std.f32.min(left, p.x)
+            right = std.f32.max(right, p.x + p.w)
+            base = p.y
+        }
+    }
+    if left >= right { return }
+    let judge_y = base - f.lift_px
+    let lane_h = base * open
+    let (x, w) = (left * f.sx, (right - left) * f.sx)
+    if aids.judge_area {
+        let (near, far) = sc.judge_area(chart)
+        f.fill(x, (judge_y - far * lane_h) * f.sy, w, (far - near) * lane_h * f.sy, Color { r: 176, g: 212, b: 255, a: 40 })
+    }
+    if !aids.bpm_guide { return }
+    for i in std.num.max(actuon_client.scroll.first_timeline_at(chart.timelines, sc.t), 1)..chart.timelines.len() {
+        let tl = chart.timelines[i]
+        if tl.bpm == chart.timelines[i - 1].bpm || sc.hidden(tl.time_us) { continue }
+        let y = judge_y - sc.share(tl.time_us, tl.y) * lane_h
+        if y < 0.0 { break }
+        f.fill(x, y * f.sy, w, 2.0, AMBER)
+        let size = 12.0 * f.sy * s.h / 720.0
+        f.out.push(.Text { text: "${tl.bpm.round().to_i64()}", x: x + 4.0, y: y * f.sy - size - 4.0, size: font_size(size), color: AMBER, align: .Left, max_w: 0.0, font: .None })
+    }
+}
+
+const JUDGE_COLORS: [Color; 6] = [
+    Color { r: 153, g: 204, b: 255 },
+    Color { r: 242, g: 203, b: 48 },
+    Color { r: 20, g: 204, b: 143 },
+    Color { r: 255, g: 26, b: 179 },
+    Color { r: 204, g: 41, b: 41 },
+    Color { r: 110, g: 30, b: 30 },
+]
+
+fn Frame.notes_graph(mut f: Frame, st: State, d: Rect) {
+    if st.graph_end_us <= 0 || d.w <= 0.0 { return }
+    let most: u32 = 1
+    for n in st.graph_totals { most = std.num.max(most, n) }
+    let bin_w = d.w / st.graph_totals.len().to_f32()
+    let unit = d.h / most.to_f32()
+    for i in 0..st.graph_totals.len() {
+        let left = st.graph_totals[i]
+        let y = d.y + d.h
+        for j in 0..7u64 {
+            let shown = if j < 6 { std.num.min(st.graph_judged[i][j], left) } else { left }
+            if shown == 0 { continue }
+            left -= shown
+            y -= shown.to_f32() * unit
+            f.fill(d.x + bin_w * i.to_f32(), y, std.f32.max(bin_w - 1.0, 1.0), shown.to_f32() * unit, if j < 6 { JUDGE_COLORS[j] } else { Color { r: 128, g: 128, b: 128 } })
+        }
+    }
+    f.fill(d.x + d.w * share_of(st.snap.time_us, st.graph_end_us), d.y, 2.0, d.h, WHITE)
+}
+
+fn share_of(t: i64, end: i64) -> f32 { std.f32.clamp(t.to_f32() / end.to_f32(), 0.0, 1.0) }
+
+fn Frame.bpm_graph(mut f: Frame, st: State, d: Rect) {
+    if st.graph_end_us <= 0 || st.bpm_changes.is_empty() { return }
+    let green = Color { r: 0, g: 255, b: 0 }
+    let span = st.max_bpm - st.min_bpm
+    let from = d.x
+    let y: Option<f32> = .None
+    for ch in st.bpm_changes {
+        let v: f32 = if span > 0.0 { ((ch.bpm - st.min_bpm) / span).to_f32() } else { 0.5 }
+        let next = d.y + d.h * (1.0 - std.f32.clamp(v, 0.0, 1.0))
+        if y is .Some(old) {
+            let x = d.x + d.w * share_of(ch.time_us, st.graph_end_us)
+            f.fill(from, old, x - from, 2.0, green)
+            f.fill(x, std.f32.min(old, next), 2.0, (next - old).abs(), green)
+            from = x
+        }
+        y = .Some(next)
+    }
+    if y is .Some(last) { f.fill(from, last, d.x + d.w - from, 2.0, green) }
+}
+
+fn Frame.timing(mut f: Frame, o: Object, st: State, d: Rect) {
+    let dir: f32 = if d.w < 0.0 { -1.0 } else { 1.0 }
+    let half = d.w.abs() / 2.0
+    let mid = d.x + d.w / 2.0
+    let span = o.timing_ms.to_f32() * 1000.0
+    if !o.timing_bare {
+        f.fill(mid - half, d.y, half * 2.0, d.h, o.timing_colors[4])
+        let windows = actuon_core.scale_windows(actuon_core.NOTE_WINDOWS, st.judgerank)
+        for j in 0..4u64 {
+            let reach = std.f32.min(windows[3 - j][1].to_f32() / span, 1.0) * half
+            f.fill(mid - reach, d.y, reach * 2.0, d.h, o.timing_colors[3 - j])
+        }
+    }
+    let kept = std.num.min(st.snap.hit_seq, o.window)
+    let mean: f32 = 0.0
+    for n in 0..kept {
+        let hit = st.snap.hits[(st.snap.hit_seq - kept + n).to_u64() % actuon_client.session.HIT_RING]
+        let at = std.f32.clamp(hit.fast_us.to_f32() / span, -1.0, 1.0)
+        mean += (at - mean) * 0.2
+        if hit.judge >= 5 { continue } // an empty miss has no timing
+        let color = if o.line_color.a > 0 { o.line_color } else { o.timing_colors[hit.judge.to_u64()] }
+        if o.decay { color = color.alpha((color.a.to_u32() * (n + 1) / kept).to_u8()) }
+        f.fill(mid - at * half * dir, d.y, 2.0, d.h, color)
+    }
+    if kept > 0 && o.ema_color.a > 0 { f.fill(mid - mean * half * dir - 1.0, d.y, 3.0, d.h, o.ema_color) }
+    if !o.timing_bare { f.fill(mid - 1.0, d.y, 2.0, d.h, WHITE) }
+}
+
+/// Text entries in ModernChic order (general, song, folder, table, grade, missing, command, search), else the first.
+fn bar_text_index(kind: BarKind, texts: [Object]) -> u64 {
+    let at = [2u64, 4, 6, 7, 8, 9, 10][kind.index()]
+    // An entry with no place is one the skin left out, as LR2 numbers its titles with gaps.
+    if at < texts.len() && !texts[at].keys.is_empty() { at } else { 0 }
+}
+
+/// The list row a place shows, the center showing the cursor.
+pub fn bar_row(scroll: f32, place: u64, center: u64, len: u64) -> u64 {
+    wrap(scroll.floor().to_i64() + place.to_i64() - center.to_i64(), len.to_i64()).to_u64()
+}
+
+/// How many bars `draw_select` wants, and which of them is the cursor's.
+pub fn Skin.bar_places(s: Skin) -> Option<(u64, u64)> {
+    for o in s.objects { if o.songlist is .Some(l) { return .Some((l.view().off.len(), l.view().center)) } }
+    .None
+}
+
+fn Frame.bars(mut f: Frame, s: Skin, st: State, l: SongList, list: BarList) -> Option<u64> needs { actuon_client.lua.Lua } {
+    if list.len == 0 { return .None }
+    let part = list.scroll - list.scroll.floor()
+    let resting = part < 0.01
+    let clicked: Option<u64> = .None
+    for i in 0..std.num.min(l.off.len(), list.bars.len()) {
+        let bar = list.bars[i]
+        let place = if i == l.center && resting && i < l.on.len() { l.on[i] } else { l.off[i] }
+        let .Some(k) = f.visible(s, st, place) else { continue }
+        if !resting && i > 0 && f.visible(s, st, l.off[i - 1]) is .Some(to) {
+            k.x += (to.x - k.x) * part
+            k.y += (to.y - k.y) * part
+        }
+        if place.src.set.is_empty() { f.image(s, st, place, k) } else {
+            let src = place.src.set[std.num.min(bar.kind.index(), place.src.set.len() - 1)]
+            let frame = f.frame_of(st, src)
+            f.blit(s, st, src, frame, k, place.ink())
+        }
+        let at = f.on_screen(k)
+        if f.mouse.clicked && f.mouse.x >= at.x && f.mouse.x < at.x + at.w && f.mouse.y >= at.y && f.mouse.y < at.y + at.h { clicked = .Some(bar_row(list.scroll, i, l.center, list.len)) }
+        f.bar_parts(s, st, l, bar, k)
+    }
+    clicked
+}
+
+fn Frame.bar_parts(mut f: Frame, s: Skin, st: State, l: SongList, bar: Bar, k: Key) needs { actuon_client.lua.Lua } {
+    if !l.text.is_empty() {
+        let o = l.text[bar_text_index(bar.kind, l.text)]
+        if f.bar_part(s, st, l, o, k) is .Some(at) { f.line(s, o, at, bar.label, true) }
+    }
+    if !(bar.kind is .Song | .Missing) { return }
+    // Unknown first, then the five difficulties.
+    let level = std.num.clamp(bar.difficulty, 0, 5).to_u64()
+    if level < l.level.len() && f.bar_part(s, st, l, l.level[level], k) is .Some(at) { f.number(s, st, l.level[level], at, bar.level) }
+    let lamp = bar.clear.to_u64()
+    if lamp < l.lamp.len() && f.bar_part(s, st, l, l.lamp[lamp], k) is .Some(at) { f.image(s, st, l.lamp[lamp], at) }
+    if bar.has_ln && !l.label.is_empty() && f.bar_part(s, st, l, l.label[0], k) is .Some(at) { f.image(s, st, l.label[0], at) }
+}
+
+/// JSON parts are bottom-up from the bar's bottom, already flipped against the skin's height.
+fn Frame.bar_part(f: Frame, s: Skin, st: State, l: SongList, o: Object, bar: Key) -> Option<Key> needs { actuon_client.lua.Lua } {
+    let k = f.visible(s, st, o)?
+    k.x += bar.x
+    k.y += if l.from_top { bar.y } else { bar.y + bar.h - s.h }
+    .Some(k)
+}

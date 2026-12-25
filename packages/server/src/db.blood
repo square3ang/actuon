@@ -1,0 +1,196 @@
+namespace actuon_server
+
+shareable extern service Sqlite {
+    fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
+    fn exec(db: u64, @ptr sql: [u8], callback: u64, ctx: u64, message: u64) -> i32 = "sqlite3_exec";
+    fn prepare_v2(db: u64, @ptr sql: [u8], len: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn step(stmt: u64) -> i32 = "sqlite3_step";
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset";
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    fn bind_int64(stmt: u64, at: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    fn bind_text64(stmt: u64, at: i32, @ptr text: [u8], len: u64, destructor: i64, encoding: u8) -> i32 = "sqlite3_bind_text64";
+    fn column_int64(stmt: u64, at: i32) -> i64 = "sqlite3_column_int64";
+    fn column_text(stmt: u64, at: i32) -> u64 = "sqlite3_column_text";
+    fn column_bytes(stmt: u64, at: i32) -> i32 = "sqlite3_column_bytes";
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn copy(@ptr mut to: [u8], from_addr: u64, len: std.ffi.CSize) -> u64 = "memcpy";
+}
+
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const SQLITE_CONSTRAINT: i32 = 19
+const OPEN_READ_ONLY: i32 = 0x1
+const OPEN_READ_WRITE_CREATE: i32 = 0x6
+// Safe because the pool lends a connection to one request at a time.
+const OPEN_NO_MUTEX: i32 = 0x8000
+const SQLITE_TRANSIENT: i64 = -1
+const SQLITE_UTF8: u8 = 1
+const BUSY_MS: i32 = 5000
+
+const SCHEMA: str = r#"
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS user(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, pass TEXT NOT NULL, token TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS chart(sha256 TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS score(
+  user INTEGER NOT NULL, sha256 TEXT NOT NULL, clear INTEGER NOT NULL, ex INTEGER NOT NULL, max_combo INTEGER NOT NULL, miss INTEGER NOT NULL,
+  notes INTEGER NOT NULL, gauge_type INTEGER NOT NULL, date INTEGER NOT NULL, PRIMARY KEY(user, sha256));
+DROP INDEX IF EXISTS score_rank;
+CREATE INDEX IF NOT EXISTS score_board ON score(sha256, ex DESC, date ASC, user ASC, clear);
+CREATE INDEX IF NOT EXISTS score_date ON score(date DESC);
+CREATE TABLE IF NOT EXISTS rival(user INTEGER NOT NULL, rival INTEGER NOT NULL, PRIMARY KEY(user, rival));
+CREATE TABLE IF NOT EXISTS claim(
+  user INTEGER NOT NULL, sha256 TEXT NOT NULL, clear INTEGER NOT NULL, ex INTEGER NOT NULL, max_combo INTEGER NOT NULL, miss INTEGER NOT NULL,
+  date INTEGER NOT NULL, PRIMARY KEY(user, sha256));
+DROP INDEX IF EXISTS claim_rank;
+CREATE INDEX IF NOT EXISTS claim_board ON claim(sha256, ex DESC, date ASC, user ASC, clear);
+CREATE TABLE IF NOT EXISTS attempt(key TEXT PRIMARY KEY, expires INTEGER NOT NULL, count INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS attempt_expires ON attempt(expires);
+DROP VIEW IF EXISTS best;
+CREATE VIEW best AS
+  SELECT user,sha256,clear,ex,max_combo,miss,date,1 AS verified FROM score s
+  UNION ALL
+  SELECT user,sha256,clear,ex,max_combo,miss,date,0 AS verified FROM claim c
+    WHERE NOT EXISTS (SELECT 1 FROM score s WHERE s.user=c.user AND s.sha256=c.sha256);
+"#
+
+@derive(Copy, std.Eq, std.Show)
+struct DbError { code: i32 }
+
+enum Arg { Int(i64), Text(str) }
+
+@derive(Copy)
+struct Db { raw: u64 }
+
+@derive(Copy)
+struct Stmt { raw: u64 }
+
+fn c_bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte(0)
+    out
+}
+
+fn sqlite_ok(code: i32) fails { DbError } {
+    if code != 0 { fail DbError { code } }
+}
+
+fn Db.open_with(path: str, flags: i32) -> Db needs { Sqlite } fails { DbError } {
+    let raw: u64 = 0
+    let code = Sqlite.open_v2(c_bytes(path), mut raw, flags | OPEN_NO_MUTEX, 0)
+    let db = Db { raw }
+    errdefer db.close()
+    sqlite_ok(code)?
+    sqlite_ok(Sqlite.busy_timeout(raw, BUSY_MS))?
+    db
+}
+
+fn Db.open(path: str) -> Db needs { Sqlite } fails { DbError } {
+    let db = Db.open_with(path, OPEN_READ_WRITE_CREATE)?
+    errdefer db.close()
+    db.exec("PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;")?
+    db
+}
+
+fn Db.close(db: Db) needs { Sqlite } {
+    let _ = Sqlite.close_v2(db.raw)
+}
+
+fn Db.exec(db: Db, sql: str) needs { Sqlite } fails { DbError } {
+    sqlite_ok(Sqlite.exec(db.raw, c_bytes(sql), 0, 0, 0))?
+}
+
+fn Db.rollback(db: Db) needs { Sqlite } {
+    db.exec("ROLLBACK") ?? ()
+}
+
+fn Db.prepare(db: Db, sql: str, args: Vec<Arg>) -> Stmt needs { Sqlite } fails { DbError } {
+    let raw: u64 = 0
+    sqlite_ok(Sqlite.prepare_v2(db.raw, sql, sql.len().to_i32(), mut raw, 0))?
+    let st = Stmt { raw }
+    errdefer st.finalize()
+    st.bind(args)?
+    st
+}
+
+fn Db.run(db: Db, sql: str, args: Vec<Arg>) needs { Sqlite } fails { DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    let _ = st.next()?
+}
+
+fn Db.find_int(db: Db, sql: str, args: Vec<Arg>) -> Option<i64> needs { Sqlite } fails { DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    if st.next()? { .Some(st.int(0)) } else { .None }
+}
+
+fn Db.find_text(db: Db, sql: str, args: Vec<Arg>) -> Option<str> needs { Sqlite } fails { DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    if st.next()? { .Some(st.text(0)) } else { .None }
+}
+
+fn Db.count(db: Db, sql: str, args: Vec<Arg>) -> i64 needs { Sqlite } fails { DbError } {
+    db.find_int(sql, args)? ?? 0
+}
+
+fn Stmt.bind(st: Stmt, args: Vec<Arg>) needs { Sqlite } fails { DbError } {
+    for i in 0..args.len() {
+        let at = (i + 1).to_i32()
+        sqlite_ok(match args[i] {
+            .Int(value) => Sqlite.bind_int64(st.raw, at, value),
+            .Text(text) => Sqlite.bind_text64(st.raw, at, text, text.len(), SQLITE_TRANSIENT, SQLITE_UTF8),
+        })?
+    }
+}
+
+fn Stmt.next(st: Stmt) -> bool needs { Sqlite } fails { DbError } {
+    let code = Sqlite.step(st.raw)
+    if code != SQLITE_ROW && code != SQLITE_DONE { fail DbError { code } }
+    code == SQLITE_ROW
+}
+
+fn Stmt.reset(st: Stmt) needs { Sqlite } {
+    let _ = Sqlite.reset(st.raw)
+}
+
+fn Stmt.finalize(st: Stmt) needs { Sqlite } {
+    let _ = Sqlite.finalize(st.raw)
+}
+
+fn Stmt.int(st: Stmt, at: i32) -> i64 needs { Sqlite } {
+    Sqlite.column_int64(st.raw, at)
+}
+
+fn Stmt.text(st: Stmt, at: i32) -> str needs { Sqlite } {
+    let from_addr = Sqlite.column_text(st.raw, at)
+    let len = Sqlite.column_bytes(st.raw, at).to_u64()
+    if from_addr == 0 || len == 0 { return "" }
+    let out = Vec.zeroed_u8(len)
+    let _ = Sqlite.copy(mut out, from_addr, std.ffi.CSize.from_u64(len))
+    std.text.from_utf8_lossy(out)
+}
+
+fn initialize(db: Db) needs { Sqlite } fails { DbError } {
+    db.exec(SCHEMA)?
+    // Older databases: format comes with each score, and charts are no longer stored, so nothing has an owner or a size.
+    if !has_chart_column(db, "title")? {
+        db.exec("ALTER TABLE chart ADD COLUMN title TEXT NOT NULL DEFAULT ''; ALTER TABLE chart ADD COLUMN artist TEXT NOT NULL DEFAULT ''")?
+    }
+    for old in ["format", "owner", "size"] {
+        if has_chart_column(db, old)? { db.exec("ALTER TABLE chart DROP COLUMN $old")? }
+    }
+}
+
+fn has_chart_column(db: Db, name: str) -> bool needs { Sqlite } fails { DbError } {
+    db.find_int("SELECT 1 FROM pragma_table_info('chart') WHERE name=?1", [.Text(name.clone())])?.is_some()
+}
+
+/// VACUUM INTO copies one snapshot without blocking the server. Read-only, so a missing database is not created.
+fn backup(from_path: str, to_path: str) needs { Sqlite } fails { DbError } {
+    let db = Db.open_with(from_path, OPEN_READ_ONLY)?
+    defer db.close()
+    db.run("VACUUM INTO ?1", [.Text(to_path.clone())])?
+}

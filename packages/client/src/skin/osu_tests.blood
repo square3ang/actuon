@@ -1,0 +1,138 @@
+namespace actuon_client.skin_osu
+
+/// A PNG's signature, header and the start of its data, as far as stb reads for the size.
+fn png(w: u8, h: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00")
+    out.push(w)
+    out.push_bytes(b"\x00\x00\x00")
+    out.push(h)
+    out.push_bytes(b"\x08\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00IDAT")
+    out
+}
+
+fn made(dir: str, mode: actuon_core.Mode, aspect: f32 = 1.3333334) -> actuon_client.skin.Skin needs { std.sys.Fs, Stbi } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    load(actuon_client.skin.Load { path: std.path.join(dir, "skin.ini"), mode, aspect, cache: "" })?
+}
+
+fn file_of(s: actuon_client.skin.Skin, src: actuon_client.skin.Src) -> str { std.path.file_name(s.images[src.tex.to_u64()].path ?? "") ?? "" }
+
+fn place(s: actuon_client.skin.Skin, lane: u64) -> actuon_client.skin.Rect { s.notes.lanes[lane].place ?? actuon_client.skin.Rect {} }
+
+test "the section for the key count is found, with keys set before its Keys line" {
+    let text = "[General]\nVersion: 2.5\n[Mania]\nKeys: 4\nHitPosition: 300\n[Mania]\nHitPosition: 410 // note\nKeys: 8\n[Mania]\nKeys: 8\nHitPosition: 1\n"
+    assert number(section(text, "Mania", .Some(8u8)), "HitPosition", 0.0) == 410.0
+    assert section(text, "Mania", .Some(7u8)).is_empty()
+    assert modern(section(text, "General"))
+    assert !modern(Map.new())
+    assert modern(section("sss[General]\nVersion: 2.7\n[Mania]\nKeys: 4\n", "General"))
+}
+
+test "column lists fall back past their end, and bad colours whole" {
+    let sec = section("[Mania]\nKeys: 8\nColumnWidth: 50,40\nColour1: nan,inf,-inf,nan\nColour2: 1,2,3", "Mania", .Some(8u8))
+    assert list_at(sec, "ColumnWidth", 1, 30.0) == 40.0
+    assert list_at(sec, "ColumnWidth", 2, 30.0) == 30.0
+    assert colour(sec, "Colour1", WHITE) == WHITE
+    assert colour(sec, "Colour2", [0.0; 4]) == [1.0, 2.0, 3.0, 255.0]
+}
+
+test "column kinds follow the wiki's table" {
+    for want in ["1S1", "12S21", "121S121", "12122121"] {
+        for i in 0..want.len() { assert column_kind(i, want.len()) == want[i..i + 1] }
+    }
+}
+
+test "a 7+1 chart takes the 8 key section, scratch first, @2x and frame 0 preferred" {
+    provide { std.sys.Host, Stbi } {
+        let tmp = std.test.TempDir.with_prefix("osu7")?
+        defer tmp.close()?
+        let dir = tmp.path().clone()
+        actuon_client.skin_files.put_text(dir, "skin.ini", "[Mania]\nKeys: 7\nColumnStart: 1\n[Mania]\nKeys: 8\nColumnStart: 100\nColumnWidth: 40,20\nHitPosition: 400\n")?
+        for f in ["mania-note1.png", "mania-note1@2x.png", "mania-note2-0.png", "mania-hit0.png"] { actuon_client.skin_files.put(dir, f, png(40, 10))? }
+        assert has_mania(std.path.join(dir, "skin.ini"))
+        let skin = made(dir, .Beat7)?
+        // A 4:3 window gets a 640 wide canvas; the lanes keep their place from the left.
+        assert skin.w == 640.0 && skin.objects[0].keys[0].w == 640.0
+        // @2x counts 20 x 5, drawn at the narrowest column's width, 20.
+        assert place(skin, 7) == actuon_client.skin.Rect { x: 100.0, y: 400.0, w: 40.0, h: 5.0 }
+        assert place(skin, 0).x == 140.0
+        assert file_of(skin, skin.notes.lanes[7].note) == "mania-note1@2x.png"
+        assert file_of(skin, skin.notes.lanes[0].note) == "mania-note2-0.png"
+        for o in skin.objects { if o.kind is .Judge { for i in 4..6u64 { assert file_of(skin, o.judge_images[i].src) == "mania-hit0.png" } } }
+        // A skin without a version stretches its bodies.
+        assert skin.notes.ln_body_span == 0.0
+        assert skin.notes.lanes[0].mine.solid == .Some(actuon_client.skin.DANGER)
+        assert skin.notes.lanes[7].ln_body.solid == .Some(actuon_client.skin.note_color(.Beat7, 7).dimmed())
+        let wide = made(dir, .Beat7, 2.0)?
+        assert wide.w == 960.0 && place(wide, 7).x == 100.0
+        // A portrait window squashes the 4:3 canvas, so the last lane stays on it.
+        let narrow = made(dir, .Beat7, 0.6)?
+        assert place(narrow, 6).x + place(narrow, 6).w <= narrow.w
+    }
+}
+
+test "double play takes the 16 key section, two stages of kinds and the 2P timers" {
+    provide { std.sys.Host, Stbi } {
+        let tmp = std.test.TempDir.with_prefix("osu14")?
+        defer tmp.close()?
+        let dir = tmp.path().clone()
+        actuon_client.skin_files.put_text(dir, "skin.ini", "[Mania]\nKeys: 8\nColumnStart: 1\n[Mania]\nKeys: 16\nColumnStart: 10\n[Mania]\nKeys: 9\nColumnStart: 20\n")?
+        for f in ["mania-note1.png", "mania-note2.png", "mania-noteS.png", "mania-key1D.png"] { actuon_client.skin_files.put(dir, f, png(30, 10))? }
+        for i in 0..10u8 { actuon_client.skin_files.put(dir, "score-$i.png", png(10 + i, 10))? }
+        let skin = made(dir, .Beat14)?
+        // The combo's digits keep their own widths against the 0; the score's sit in cells of the 5.
+        let numbers: u32 = 0
+        for o in skin.objects {
+            if !(o.kind is .Number) { continue }
+            numbers += 1
+            assert o.digit_cells == (o.ref != 104)
+            assert (o.digit_ws[9] - 19.0 / (if o.ref == 104 { 10.0f32 } else { 15.0 })).abs() < 0.000001
+        }
+        assert numbers == 4
+        assert place(skin, 15).x == 460.0
+        // Columns 8 and 9 start the second stage, so they are a 1 and a 2 again.
+        assert file_of(skin, skin.notes.lanes[8].note) == "mania-note1.png" && file_of(skin, skin.notes.lanes[9].note) == "mania-note2.png"
+        let scratch_2p = false
+        for o in skin.objects { if o.ops == [actuon_client.skin.KEY_HELD + 10] { scratch_2p = true } }
+        assert scratch_2p
+        let pms = made(dir, .Popn9)?
+        assert place(pms, 0).x == 20.0 && file_of(pms, pms.notes.lanes[4].note) == "mania-noteS.png"
+    }
+}
+
+test "an ini for other modes only is not a mania skin, and image names cannot climb out" {
+    provide { std.sys.Host, Stbi } {
+        let tmp = std.test.TempDir.with_prefix("osuno")?
+        defer tmp.close()?
+        actuon_client.skin_files.put_text(tmp.path(), "s/skin.ini", "[General]\nName: x\n")?
+        actuon_client.skin_files.put(tmp.path(), "secret.png", png(1, 1))?
+        assert !has_mania(std.path.join(tmp.path(), "s/skin.ini"))
+        let walk = actuon_client.skin_files.Walk.new(std.path.join(tmp.path(), "s"))
+        assert find_image(mut walk, "..\\secret", false).is_none()
+    }
+}
+
+test "the options read back from a saved pick" {
+    let conf = actuon_client.skin_files.Conf {}
+    assert stretch_of(conf) == 1 && dim_alpha(conf) == 0.0 && gauge_color_on(conf) && !scratch_right(conf)
+    conf.property.insert(BGA_STRETCH.clone(), "Fill")
+    conf.property.insert(BGA_DIM.clone(), "100%")
+    conf.property.insert(GAUGE_COLOR.clone(), "Off")
+    conf.property.insert(SCRATCH_SIDE.clone(), "Right")
+    assert stretch_of(conf) == 3 && dim_alpha(conf) == 255.0 && !gauge_color_on(conf) && scratch_right(conf)
+    conf.property.insert(BGA_DIM.clone(), "33%")
+    assert dim_alpha(conf) == 0.0
+}
+
+test "non-finite numbers in skin.ini fall back cleanly" {
+    provide { std.sys.Host, Stbi } {
+        let tmp = std.test.TempDir.with_prefix("osunan")?
+        defer tmp.close()?
+        actuon_client.skin_files.put_text(tmp.path(), "skin.ini", "[General]\nVersion: nan\n[Mania]\nKeys: 8\nHitPosition: nan\nColumnWidth: nan,inf,30,30,30,30,30,30\nScorePosition: inf\n")?
+        let skin = made(tmp.path(), .Beat7)?
+        for i in 0..8u64 {
+            let r = place(skin, i)
+            assert r.x.is_finite() && r.y == 402.0 && r.w.is_finite() && r.h.is_finite()
+        }
+    }
+}

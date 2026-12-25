@@ -1,0 +1,145 @@
+// The choices a skin offers. A change shows only when that skin next loads.
+namespace actuon_client.ui
+
+struct SkinConfState {
+    /// Empty while closed.
+    rows: Vec<actuon_client.skin_files.Choice> = []
+    conf: actuon_client.skin_files.Conf = actuon_client.skin_files.Conf {}
+    cursor: u64 = 0
+    first: u64 = 0
+    root: str = ""
+    slot: actuon_client.config.SkinSlot = .Select
+}
+
+fn SkinConfState.is_open(s: SkinConfState) -> bool { !s.rows.is_empty() }
+
+fn App.open_skinconf(mut a: App, slot: actuon_client.config.SkinSlot) needs { Ui } {
+    let root = a.cfg.skin_for(slot)
+    let want = actuon_client.skins.slot_type(slot)
+    a.skinconf = SkinConfState { rows: actuon_client.skins.options(root, want), slot }
+    if !a.skinconf.is_open() { return a.say("This skin has no settings.") }
+    a.skinconf.conf = actuon_client.skins.load_conf(a.data, root, want)
+    a.skinconf.root = root
+}
+
+fn App.close_skinconf(mut a: App) { a.skinconf = SkinConfState {} }
+
+fn SkinConfState.picked(s: SkinConfState, o: actuon_client.skin_files.Choice) -> str {
+    let map = if o.kind is .Property { s.conf.property.clone() } else { s.conf.file.clone() }
+    let name = map.lookup(o.name) ?? o.def
+    if o.choices.contains(name) { name } else if o.choices.is_empty() { "" } else { o.choices[0].clone() }
+}
+
+fn moved_offset(o: actuon_client.skin_files.Offset, field: u64, by: i32) -> actuon_client.skin_files.Offset {
+    let v = [o.x, o.y, o.w, o.h, o.r, o.a]
+    v[field] = v[field].saturating_add(by)
+    actuon_client.skin_files.Offset { x: v[0], y: v[1], w: v[2], h: v[3], r: v[4], a: v[5] }
+}
+
+fn App.change_skinconf(mut a: App, row: u64, dir: i32) needs { std.sys.Fs, std.Log } {
+    let o = a.skinconf.rows[row].clone()
+    if o.kind is .Offset {
+        let now = a.skinconf.conf.offset.lookup(o.name) ?? actuon_client.skin_files.Offset {}
+        a.skinconf.conf.offset.insert(o.name.clone(), moved_offset(now, o.field, dir))
+    } else {
+        let next = step_in(o.choices, a.skinconf.picked(o), dir)
+        if o.kind is .Property { a.skinconf.conf.property.insert(o.name.clone(), next) } else { a.skinconf.conf.file.insert(o.name.clone(), next) }
+    }
+    a.sfx(.Adjust)
+    if (try actuon_client.skins.save_conf(a.data, a.skinconf.root, actuon_client.skins.slot_type(a.skinconf.slot), a.skinconf.conf)) is .Err(err) { std.Log.error("skin settings not saved: $err") }
+    a.select_skin_root = .None
+}
+
+/// The choice `dir` steps after `now`, wrapping.
+fn step_in(choices: [str], now: str, dir: i32) -> str {
+    let n = choices.len().to_i64()
+    if n == 0 { return "" }
+    let at: i64 = 0
+    for i in 0..choices.len() { if choices[i] == now { at = i.to_i64() } }
+    choices[((at + dir.to_i64()) % n + n).to_u64() % n.to_u64()].clone()
+}
+
+fn App.key_skinconf(mut a: App, sc: u32) needs { std.sys.Fs, std.Log } {
+    let n = a.skinconf.rows.len()
+    if n == 0 { return }
+    match sc {
+        KEY_UP => {
+            a.sfx(.Move)
+            a.skinconf.cursor = (a.skinconf.cursor + n - 1) % n
+        },
+        KEY_DOWN => {
+            a.sfx(.Move)
+            a.skinconf.cursor = (a.skinconf.cursor + 1) % n
+        },
+        KEY_LEFT => a.change_skinconf(a.skinconf.cursor, -1),
+        KEY_RIGHT | KEY_RETURN => a.change_skinconf(a.skinconf.cursor, 1),
+        KEY_ESCAPE => {
+            a.sfx(.Back)
+            a.close_skinconf()
+        },
+        _ => {},
+    }
+}
+
+fn App.draw_skinconf(mut a: App, px: f32, pw: f32, help_y: f32) needs { Ui } {
+    if !a.skinconf.is_open() { return }
+    let u = a.g.unit()
+    let (s13, s14, s16) = (a.g.scaled(13.0), a.g.scaled(14.0), a.g.scaled(16.0))
+    let back = a.g.tr("< Back")
+    let back_w = a.g.measure(back, s13) + 16.0 * u
+    let back_x = px + 14.0 * u
+    a.g.round(back_x, 26.0 * u, back_w, 28.0 * u, 14.0 * u, SLAB)
+    if a.g.ghost(back_x, 26.0 * u, back_w, 28.0 * u, back, s13, SKY, WHITE) {
+        a.sfx(.Back)
+        return a.close_skinconf()
+    }
+
+    let title = "${a.g.tr("Skin")} > ${a.g.slot_name(a.skinconf.slot)}"
+    let skin_name = if a.skinconf.root.is_empty() { a.g.tr("Built-in") } else { base_name(a.skinconf.root) }
+    let name_w = std.f32.min(a.g.measure(skin_name, s14), pw * 0.45)
+    let title_x = back_x + back_w + 12.0 * u
+    a.g.text_clip(title, title_x, 28.0 * u, std.f32.max(pw - (title_x - px) - name_w - 32.0 * u, 40.0 * u), a.g.scaled(22.0), WHITE)
+    a.g.text_clip(skin_name, px + pw - 16.0 * u - name_w, 31.0 * u, name_w, s14, DIM)
+
+    let top = 72.0 * u
+    let row_h = 42.0 * u
+    let fit = std.num.max(((help_y - 12.0 * u - top) / row_h).to_u64(), 1)
+    let cursor = a.skinconf.cursor
+    a.skinconf.first = std.num.max(std.num.min(a.skinconf.first, cursor), (cursor + 1).saturating_sub(fit))
+    let rx = px + 8.0 * u
+    let rw = pw - 16.0 * u
+    let value_w = std.f32.min(340.0 * u, rw * 0.45)
+    let right = rx + rw - 14.0 * u
+    let changed: Option<(u64, i32)> = .None
+    for i in a.skinconf.first..std.num.min(a.skinconf.first + fit, a.skinconf.rows.len()) {
+        let o = a.skinconf.rows[i].clone()
+        let y = top + (i - a.skinconf.first).to_f32() * row_h
+        let rh = row_h - 4.0 * u
+        let on = i == cursor
+        let _ = a.draw_row(rx, y, rw, rh, on)
+        let ty = y + (rh - 22.0 * u) / 2.0
+        let is_offset = o.kind is .Offset
+        let label = if is_offset { "${o.name}: ${actuon_client.skin_files.AXES[o.field]}" } else { o.name.clone() }
+        a.g.text_clip(label, rx + 12.0 * u, ty, std.f32.max(rw - value_w - 40.0 * u, 40.0 * u), s16, WHITE)
+        let value = if is_offset { "${(a.skinconf.conf.offset.lookup(o.name) ?? actuon_client.skin_files.Offset {}).axis(o.field)}" } else { a.skinconf.picked(o) }
+        let w = std.f32.min(a.g.measure(value, s16), std.f32.max(value_w - 60.0 * u, 40.0 * u))
+        a.g.text_clip(value, right - 30.0 * u - w, ty, w, s16, WHITE)
+        let dir = a.g.arrows(right - 44.0 * u - w, right, y, rh, on)
+        if dir != 0 { changed = .Some((i, dir)) } else if a.g.click_in(rx, y, rw, rh) {
+            a.sfx(.Move)
+            a.skinconf.cursor = i
+        }
+    }
+    if changed is .Some(c) {
+        a.skinconf.cursor = c.0
+        a.change_skinconf(c.0, c.1)
+    }
+}
+
+fn Gfx.arrows(mut g: Gfx, left: f32, right: f32, y: f32, h: f32, on: bool) -> i32 needs { Access } {
+    let w = 24.0 * g.unit()
+    let color = if on { ACCENT } else { DIM }
+    if g.ghost(left - w, y, w, h, "<", g.scaled(16.0), color, WHITE) { return -1 }
+    if g.ghost(right - w, y, w, h, ">", g.scaled(16.0), color, WHITE) { return 1 }
+    0
+}

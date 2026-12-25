@@ -1,0 +1,1292 @@
+namespace actuon_client.ui
+
+@derive(Copy, Eq)
+enum SettingsSection {
+    Library,
+    Tables,
+    Play,
+    Assist,
+    Audio,
+    Display,
+    Skin,
+    Timing,
+    Scores,
+    Online,
+    Controls,
+}
+
+fn SettingsSection.title(sec: SettingsSection) -> str {
+    match sec {
+        .Library => "Library",
+        .Tables => "Tables",
+        .Play => "Play",
+        .Assist => "Assist",
+        .Audio => "Audio",
+        .Display => "Display",
+        .Skin => "Skin",
+        .Timing => "Timing",
+        .Scores => "Scores",
+        .Online => "Online",
+        .Controls => "Controls",
+    }
+}
+
+@derive(Copy, Eq)
+enum SettingsItem {
+    AddRoot,
+    RemoveRoot,
+    OpenData,
+    AddTable,
+    UpdateTables,
+    TableList,
+    Random,
+    Random2,
+    DoubleOption,
+    Gauge,
+    GaugeAutoShift,
+    GasFloor,
+    HsFix,
+    HsAutoAdjust,
+    LnMode,
+    JudgeAlgorithm,
+    PaceTarget,
+    Constant,
+    JudgeAutoAdjust,
+    AssistExpandJudge,
+    AssistConstant,
+    AssistJudgeArea,
+    AssistLegacy,
+    AssistMarkNote,
+    AssistBpmGuide,
+    AssistNoMine,
+    Volume,
+    KeyVolume,
+    BgVolume,
+    BgmVolume,
+    BgmSet,
+    SfxVolume,
+    SoundSet,
+    AudioRate,
+    AudioFrames,
+    AudioDevice,
+    Resolution,
+    Fullscreen,
+    Vsync,
+    FpsLimit,
+    Reflex,
+    Bga,
+    BgaUpscale,
+    Language,
+    Skin,
+    Green,
+    LaneCover,
+    LaneCoverOn,
+    Lift,
+    LiftOn,
+    Hidden,
+    HiddenOn,
+    JudgeOffset,
+    VisualOffset,
+    ImportBeatoraja,
+    ImportLr2,
+    IrUrl,
+    IrSignup,
+    IrSignin,
+    IrRename,
+    IrSendFailed,
+    IrUpload,
+    IrDownload,
+    DownloadUrl,
+    Update,
+    InputPoll,
+    Bind4k,
+    Bind5k,
+    Bind6k,
+    Bind7k,
+    Bind10k,
+    Bind14k,
+    Bind9k,
+    BeatorajaSelect,
+    BindStart,
+}
+
+fn SettingsItem.section(it: SettingsItem) -> SettingsSection {
+    match it {
+        .AddRoot | .RemoveRoot | .OpenData => .Library,
+        .AddTable | .UpdateTables | .TableList => .Tables,
+        .Random | .Random2 | .DoubleOption | .Gauge | .GaugeAutoShift | .GasFloor | .HsFix | .HsAutoAdjust | .LnMode | .JudgeAlgorithm | .PaceTarget | .Constant | .JudgeAutoAdjust => .Play,
+        .AssistExpandJudge | .AssistConstant | .AssistJudgeArea | .AssistLegacy | .AssistMarkNote | .AssistBpmGuide | .AssistNoMine => .Assist,
+        .Volume | .KeyVolume | .BgVolume | .BgmVolume | .BgmSet | .SfxVolume | .SoundSet | .AudioRate | .AudioFrames | .AudioDevice => .Audio,
+        .Resolution | .Fullscreen | .Vsync | .FpsLimit | .Reflex | .Bga | .BgaUpscale | .Language => .Display,
+        .Skin => .Skin,
+        .Green | .LaneCover | .LaneCoverOn | .Lift | .LiftOn | .Hidden | .HiddenOn | .JudgeOffset | .VisualOffset => .Timing,
+        .ImportBeatoraja | .ImportLr2 => .Scores,
+        .IrUrl | .IrSignup | .IrSignin | .IrRename | .IrSendFailed | .IrUpload | .IrDownload | .DownloadUrl | .Update => .Online,
+        .InputPoll | .Bind4k | .Bind5k | .Bind6k | .Bind7k | .Bind10k | .Bind14k | .Bind9k | .BeatorajaSelect | .BindStart => .Controls,
+    }
+}
+
+const SETTINGS_ITEMS: [SettingsItem; 75] = [
+    .AddRoot,
+    .RemoveRoot,
+    .OpenData,
+    .AddTable,
+    .UpdateTables,
+    .TableList,
+    .Random,
+    .Random2,
+    .DoubleOption,
+    .Gauge,
+    .GaugeAutoShift,
+    .GasFloor,
+    .HsFix,
+    .HsAutoAdjust,
+    .LnMode,
+    .JudgeAlgorithm,
+    .PaceTarget,
+    .Constant,
+    .JudgeAutoAdjust,
+    .AssistExpandJudge,
+    .AssistConstant,
+    .AssistJudgeArea,
+    .AssistLegacy,
+    .AssistMarkNote,
+    .AssistBpmGuide,
+    .AssistNoMine,
+    .Volume,
+    .KeyVolume,
+    .BgVolume,
+    .BgmVolume,
+    .BgmSet,
+    .SfxVolume,
+    .SoundSet,
+    .AudioRate,
+    .AudioFrames,
+    .AudioDevice,
+    .Resolution,
+    .Fullscreen,
+    .Vsync,
+    .FpsLimit,
+    .Reflex,
+    .Bga,
+    .BgaUpscale,
+    .Language,
+    .Skin,
+    .Green,
+    .LaneCover,
+    .LaneCoverOn,
+    .Lift,
+    .LiftOn,
+    .Hidden,
+    .HiddenOn,
+    .JudgeOffset,
+    .VisualOffset,
+    .ImportBeatoraja,
+    .ImportLr2,
+    .IrUrl,
+    .IrSignup,
+    .IrSignin,
+    .IrRename,
+    .IrSendFailed,
+    .IrUpload,
+    .IrDownload,
+    .DownloadUrl,
+    .Update,
+    .InputPoll,
+    .Bind4k,
+    .Bind5k,
+    .Bind6k,
+    .Bind7k,
+    .Bind10k,
+    .Bind14k,
+    .Bind9k,
+    .BeatorajaSelect,
+    .BindStart,
+]
+
+fn SettingsItem.index(it: SettingsItem) -> u64 {
+    for i in 0..SETTINGS_ITEMS.len() {
+        if SETTINGS_ITEMS[i] == it { return i }
+    }
+    0
+}
+
+fn SettingsItem.name(it: SettingsItem) -> str {
+    match it {
+        .AddRoot => "Add folder",
+        .RemoveRoot => "Remove a folder",
+        .AddTable => "Add by address",
+        .UpdateTables => "Update all",
+        .TableList => "Tables",
+        .Random => "Random",
+        .Random2 => "Random (2P side)",
+        .DoubleOption => "DP option",
+        .Gauge => "Gauge",
+        .GaugeAutoShift => "Gauge auto shift (GAS)",
+        .GasFloor => "GAS lowest gauge",
+        .HsFix => "Hi-speed fix",
+        .HsAutoAdjust => "Hi-speed auto adjust",
+        .LnMode => "LN mode",
+        .JudgeAlgorithm => "Judge algorithm",
+        .PaceTarget => "Target",
+        .Constant => "Constant (variable sudden)",
+        .JudgeAutoAdjust => "Judge timing auto adjust",
+        .AssistExpandJudge => "Expand judge",
+        .AssistConstant => "Constant speed",
+        .AssistJudgeArea => "Judge area",
+        .AssistLegacy => "Legacy note",
+        .AssistMarkNote => "Mark note",
+        .AssistBpmGuide => "BPM guide",
+        .AssistNoMine => "No mine",
+        .LaneCover => "Lane cover",
+        .LaneCoverOn => "Show lane cover",
+        .LiftOn => "Show lift",
+        .HiddenOn => "Show hidden",
+        .Volume => "Master volume",
+        .KeyVolume => "Key sounds",
+        .BgVolume => "Song music",
+        .BgmVolume => "Menu music",
+        .BgmSet => "Music set",
+        .SoundSet => "Sound set",
+        .SfxVolume => "Menu sounds",
+        .AudioRate => "Sample rate",
+        .AudioFrames => "Buffer size",
+        .AudioDevice => "Output device",
+        .Resolution => "Window size",
+        .Fullscreen => "Fullscreen",
+        .Vsync => "VSync",
+        .Reflex => "NVIDIA Reflex",
+        .Bga => "BGA",
+        .FpsLimit => "FPS limit",
+        .BgaUpscale => "BGA movie upscaling (FSRCNNX)",
+        .Skin => "Default skin",
+        .OpenData => "Open data folder",
+        .Language => "Language",
+        .Green => "Green number",
+        .Lift => "Lift",
+        .Hidden => "Hidden",
+        .JudgeOffset => "Judge offset",
+        .VisualOffset => "Visual offset",
+        .ImportBeatoraja => "Import beatoraja scores",
+        .ImportLr2 => "Import LR2 scores",
+        .IrUrl => "IR server",
+        .IrSignup => "Create IR account",
+        .IrSignin => "Sign in to IR",
+        .IrRename => "Change IR name",
+        .IrSendFailed => "Send failed plays to IR",
+        .IrUpload => "Upload my scores to IR",
+        .IrDownload => "Download my scores from IR",
+        .DownloadUrl => "Download URL",
+        .Update => "Game version",
+        .InputPoll => "Key polling",
+        .Bind4k => "4 key",
+        .Bind5k => "5 key",
+        .Bind6k => "6 key",
+        .Bind7k => "7 key",
+        .Bind10k => "10 key",
+        .Bind14k => "14 key",
+        .Bind9k => "9 key (PMS)",
+        .BeatorajaSelect => "beatoraja controls",
+        .BindStart => "Start, Select",
+    }
+}
+
+fn SettingsItem.help(it: SettingsItem) -> str {
+    match it {
+        .AddRoot => "Choose a folder. It is scanned for charts right away.",
+        .RemoveRoot => "Takes a folder, or all of them, out of the library. Scores and chart files stay.",
+        .AddTable => "Paste a table's web address with Ctrl+V. It loads right away.",
+        .UpdateTables => "Downloads every added table again. F8 in song select does the same.",
+        .TableList => "Enter adds or removes the selected table. Removing keeps chart scores.",
+        .Random => "Lane option for single play and the 1P side. The EX ones move the scratch too.",
+        .Random2 => "Lane option for the 2P side of double play.",
+        .DoubleOption => "FLIP swaps the sides of a double chart. BATTLE plays a single chart on both sides, AS with auto scratch; it keeps only an assist lamp.",
+        .Gauge => "The gauge a play starts on.",
+        .GaugeAutoShift => "What the gauge does when it would fail or could do better. Select to under shifts down from the gauge above.",
+        .GasFloor => "The lowest gauge auto shift may fall to.",
+        .HsFix => "The BPM the green number refers to.",
+        .HsAutoAdjust => "Moving the lane cover during play takes the BPM playing now as the reference.",
+        .LnMode => "What the chart's undecided long notes play as. Scores are kept per mode, and the IR ranks LN only.",
+        .JudgeAlgorithm => "Which note a press takes when several are in reach: the one that keeps combo, the closest, or the lowest.",
+        .PaceTarget => "What the pace graph and the play screen compare against.",
+        .Constant => "Notes appear the green number's time before the line, whatever the BPM does.",
+        .JudgeAutoAdjust => "After each play, moves the judge offset to centre that play's timing.",
+        .AssistExpandJudge | .AssistLegacy | .AssistNoMine => "Changes the notes or their judging: a play with it keeps only an assist lamp.",
+        .AssistConstant => "Notes scroll at one speed through BPM changes and stops. A play with it keeps only an assist lamp.",
+        .AssistJudgeArea | .AssistMarkNote | .AssistBpmGuide => "A drawing aid. A play with it keeps only an assist lamp, as beatoraja counts it as an assist.",
+        .LaneCover => "Covers the top of the lane. Page Up and Page Down change it during play.",
+        .LaneCoverOn | .LiftOn | .HiddenOn => "Off keeps the amount for when it is back on.",
+        .Volume => "Everything the game plays.",
+        .KeyVolume => "Sounds of the notes you play.",
+        .BgVolume => "The chart's background sounds, which play by themselves.",
+        .SoundSet => "Enter or click lists the sound sets, or picks a folder holding them. Left/Right steps through them.",
+        .BgmSet => "Enter or click lists select and decide music, or picks a folder holding it. Left/Right steps through them.",
+        .BgmVolume => "The loop behind song select and settings: the skin's own music if it has any.",
+        .SfxVolume => "Cursor, confirm and result sounds.",
+        .AudioRate => "Takes effect after a restart.",
+        .AudioFrames => "Smaller is lower latency, too small crackles. A pick from the list applies at once, Left/Right when you leave settings.",
+        .AudioDevice => "Falls back to Default if it will not open. Applies at once.",
+        .Resolution => "Applies at once. Fullscreen always fills the screen.",
+        .Fullscreen => "Applies at once.",
+        .Vsync => "Applies at once. Off lowers input latency and may tear.",
+        .Bga => "Off plays without background images and movies, Auto shows them in autoplay and replays only. From the next chart.",
+        .FpsLimit => "Applies at once. Off leaves the frame rate to VSync. Judging does not depend on it.",
+        .BgaUpscale => "Cleaner, sharper movies when they are enlarged, for a little CPU and GPU time per movie frame. Applies to the next chart for deblocking.",
+        .Reflex => "NVIDIA GPUs only. Boost holds GPU clocks high and uses more power.",
+        .OpenData => "Settings, scores, replays and skins live here.",
+        .Language => "The game's language. Applies at once.",
+        .Skin => "Enter or click lists the skins folder. Left/Right steps through them.",
+        .Green => "How long notes stay visible: higher is slower. Enter to type a number, 30 to 2000.",
+        .Lift => "Raises the judge line. Home and End change it during play.",
+        .Hidden => "Hides notes just above the judge line. Insert and Delete change it during play.",
+        .JudgeOffset => "Positive forgives a player who hits late.",
+        .VisualOffset => "Moves the notes without moving the judgement.",
+        .ImportBeatoraja => "Choose score.db. Note: judging differs from beatoraja, so lr2oraja scores are recommended.",
+        .ImportLr2 => "Choose the LR2 score database.",
+        .IrUrl => "Base address of the internet ranking server.",
+        .IrSignup => "Makes an account on that server and signs in. Asks for a name, then a password.",
+        .IrSignin => "Signs in to an account you already have on that server.",
+        .IrRename => "Changes the name shown in rankings. You then sign in with the new name. Scores stay.",
+        .IrSendFailed => "Off keeps failed plays off the server. Versus rounds always send.",
+        .IrUpload => "Sends saved replays the server does not have yet. Scores without a replay, like imported ones, rank as unverified.",
+        .IrDownload => "Merges your scores on the server into this library. Better local scores stay.",
+        .DownloadUrl => "Where missing charts come from: an archive or a lookup service. {md5} becomes the chart's hash.",
+        .Update => "Checks GitHub at launch. Enter installs a new version for the next launch, or opens its page where the game cannot replace itself. Settings and scores stay.",
+        .Bind5k | .Bind10k => "Enter, then press each input in turn: 5 keys, scratch A, scratch B, per side.",
+        .Bind7k | .Bind14k => "Enter, then press each input in turn: 7 keys, scratch A, scratch B, per side.",
+        .Bind4k => "Enter, then press each of the 4 keys in turn.",
+        .Bind6k => "Enter, then press each of the 6 keys in turn.",
+        .Bind9k => "Enter, then press each of the 9 buttons in turn.",
+        .BeatorajaSelect => "Song select, result and play take the 7 key inputs and Start, Select as in beatoraja, on keyboard or controller.",
+        .BindStart => "Enter, then press Start, then Select. They open option panels in song select and change speed in play.",
+        .InputPoll => if std.os.linux() { "Key checks per second during play. Higher takes more CPU. Event keeps evdev's kernel timestamps, the most exact." } else { "Key checks per second during play. Higher takes more CPU. Event is not recommended: it times keys on arrival, with OS jitter." },
+    }
+}
+
+struct SettingsState {
+    item: SettingsItem = .AddRoot
+    inside: bool = false
+    message: str = ""
+    drop: Drop = Drop {}
+    drop_for: SettingsItem = .AddRoot
+    capture_slot: Option<u64> = .None
+    capture_mode: actuon_core.Mode = .Beat7
+    editing: Option<SettingsItem> = .None
+    picker: Option<SettingsItem> = .None
+    account_name: Option<str> = .None
+    values: Vec<str> = []
+    dragging: Option<SettingsItem> = .None
+    message_fade: Fade = Fade {}
+    shown: Option<SettingsSection> = .None
+    direction: f32 = 0.0
+    section_at: u64 = 0
+    focus_y: f32 = 0.0
+    focus_at: u64 = 0
+    table_first: u64 = 0
+    table_cursor: u64 = 0
+}
+
+fn App.open_item(mut a: App, it: SettingsItem) {
+    a.scene = .Settings
+    a.set.item = it
+    a.set.inside = true
+    a.set.drop.open = false
+    a.set.capture_slot = .None
+    a.set.editing = .None
+}
+
+fn App.captured(mut a: App, sc: u16) needs { std.sys.Fs, std.Log } {
+    if a.set.capture_slot is .None { return }
+    if sc == KEY_ESCAPE.to_u16() {
+        a.set.capture_slot = .None
+        a.set.message = ""
+        return
+    }
+    let i = a.set.capture_slot ?? return
+    if a.set.item is .BindStart { a.cfg.start_select[i] = sc } else { a.cfg.set_key(a.set.capture_mode, i, sc) }
+    a.capture_next(i + 1)
+    if a.set.capture_slot.is_none() { a.save_config() }
+}
+
+fn App.capture_next(mut a: App, i: u64) {
+    let count = if a.set.item is .BindStart { a.cfg.start_select.len() } else { a.cfg.keys(a.set.capture_mode).len() }
+    if i < count {
+        a.set.capture_slot = .Some(i)
+        a.set.message = a.g.fill("Press the input for button {d} of {d}. Esc cancels.", ["${i + 1}", "$count"])
+        return
+    }
+    a.set.capture_slot = .None
+    a.set.message = ""
+}
+
+fn App.draw_row(mut a: App, x: f32, y: f32, w: f32, h: f32, on: bool) -> bool needs { Ticks } {
+    let hover = a.g.hit(x, y, w, h)
+    let u = a.g.unit()
+    let inset = if on { a.focus_inset(y) } else { 0.0 }
+    a.g.round(x + inset, y, w - 2.0 * inset, h, 12.0 * u, if on { mix(PLATE, ACCENT, 0.2) } else if hover { SLAB } else { PLATE })
+    if on { a.g.outline(x + inset, y, w - 2.0 * inset, h, 12.0 * u, 2.0 * u, ACCENT) }
+    hover
+}
+
+fn App.open_folder(mut a: App, path: str) needs { Ui } {
+    if !(actuon_client.fs.open_folder(path) ?? false) { a.say("Could not open the folder: {t}", [path.clone()]) }
+}
+
+fn App.skin_paths(a: App) -> Vec<str> needs { std.sys.Fs } {
+    let root = actuon_client.skins.skins_dir(a.data)
+    let paths: Vec<str> = [""]
+    for name in actuon_client.skins.names(root) { paths.push(std.path.join(root, name)) }
+    paths
+}
+
+fn App.cycle_skin(mut a: App, dir: i32) needs { Ui } {
+    a.wishes.push(.FindSounds)
+    a.cfg.skin = step_in(a.skin_paths(), a.cfg.skin, dir)
+    a.save_config()
+}
+
+fn App.settings_adjust(mut a: App, dir: i32) needs { Ui } {
+    let it = a.set.item
+    if it.section() == .Assist {
+        a.cfg.assist.toggle(it.index() - SettingsItem.AssistExpandJudge.index())
+        return a.save_config()
+    }
+    if it.slider() {
+        a.set_volume(it, std.f32.clamp(a.setting_volume(it) + dir.to_f32() * 0.05, 0.0, 1.0))
+        return a.save_config()
+    }
+    match a.set.item {
+        .Random => a.cfg.random = cycle(a.cfg.random, RANDOM_NAMES.len(), dir),
+        .Random2 => a.cfg.random2 = cycle(a.cfg.random2, RANDOM_NAMES.len(), dir),
+        .Gauge => a.cfg.gauge_type = cycle(a.cfg.gauge_type, GAUGE_NAMES.len(), dir),
+        .GaugeAutoShift => a.cfg.gauge_auto_shift = cycle(a.cfg.gauge_auto_shift, GAS_NAMES.len(), dir),
+        .HsFix => a.cfg.hs_fix = cycle(a.cfg.hs_fix, HS_NAMES.len(), dir),
+        .HsAutoAdjust => a.cfg.hs_auto_adjust = !a.cfg.hs_auto_adjust,
+        .LnMode => a.set_ln_mode(cycle(a.cfg.ln_mode, LN_NAMES.len(), dir)),
+        .PaceTarget => a.cfg.pace_target = cycle(a.cfg.pace_target, PACE_TARGETS.len(), dir),
+        .LaneCoverOn => a.cfg.lane_cover_on = !a.cfg.lane_cover_on,
+        .LiftOn => a.cfg.lift_on = !a.cfg.lift_on,
+        .HiddenOn => a.cfg.hidden_on = !a.cfg.hidden_on,
+        .JudgeAutoAdjust => a.cfg.judge_auto_adjust = !a.cfg.judge_auto_adjust,
+        .Constant => a.cfg.constant = !a.cfg.constant,
+        .IrSendFailed => a.cfg.ir_send_failed = !a.cfg.ir_send_failed,
+        .BgaUpscale => {
+            a.cfg.bga_upscale = !a.cfg.bga_upscale
+            a.g.upscale_on = a.cfg.bga_upscale
+        },
+        .Green => a.cfg.green_ms = green_ms(green_shown(a.cfg.green_ms) + dir.to_i64() * 5),
+        .LaneCover => a.cfg.set_cover(a.cfg.lane_cover + dir.to_f32() * 0.01),
+        .Lift => a.cfg.set_lift(a.cfg.lift + dir.to_f32() * 0.01),
+        .Hidden => a.cfg.set_hidden(a.cfg.hidden + dir.to_f32() * 0.01),
+        .JudgeOffset => a.cfg.judge_offset_ms = a.cfg.judge_offset_ms.saturating_add(dir),
+        .VisualOffset => a.cfg.visual_offset_ms = a.cfg.visual_offset_ms.saturating_add(dir),
+        .Fullscreen => if Window.set_fullscreen(a.g.win, !a.cfg.fullscreen) { a.cfg.fullscreen = !a.cfg.fullscreen },
+        .DoubleOption => a.cfg.double_option = cycle(a.cfg.double_option, DOUBLE_NAMES.len(), dir),
+        .GasFloor => a.cfg.gas_floor = cycle(a.cfg.gas_floor, 3, dir),
+        .JudgeAlgorithm => a.cfg.judge_algorithm = cycle(a.cfg.judge_algorithm, ALGORITHM_NAMES.len(), dir),
+        .AudioFrames => a.cfg.audio_frames = std.num.clamp(a.cfg.audio_frames.to_i64() + 32 * dir.to_i64(), 32, 4096).to_u32(),
+        .AudioDevice | .BgmSet | .SoundSet => {
+            let (paths, now) = a.setting_paths(a.set.item)
+            if paths.len() == 1 { return a.say(if a.set.item is .AudioDevice { "No audio outputs found" } else { "No sets yet: press Enter to pick a folder" }) }
+            return a.apply_path(a.set.item, step_in(paths, now, dir))
+        },
+        .Resolution => {
+            let w = a.cfg.width
+            let next = if dir > 0 { 3840u32 } else { 1280u32 }
+            for width in [1280u32,1600,1920,2560,3840] {
+                if dir > 0 && width > w {
+                    next = width
+                    break
+                }
+                if dir < 0 && width < w { next = width }
+            }
+            a.cfg.width = next
+            a.cfg.height = next * 9 / 16
+            let _ = Window.set_size(a.g.win, next.to_i32(), a.cfg.height.to_i32())
+        },
+        .FpsLimit => a.cfg.fps_limit = FPS_LIMITS[stepped(fps_index(a.cfg.fps_limit), dir, FPS_LIMITS.len())],
+        .AudioRate | .Language | .InputPoll | .Reflex => {
+            let n = a.choice_names(a.set.item).len()
+            let at = a.choice_index(a.set.item)
+            return a.pick_choice(a.set.item, if a.set.item is .InputPoll { stepped(at, dir, n) } else { cycle(at.to_u8(), n, dir).to_u64() })
+        },
+        .Vsync => {
+            a.cfg.vsync = if a.cfg.vsync == 1 { 0 } else if a.cfg.vsync == 0 { -1 } else { 1 }
+            a.g.set_vsync(a.cfg.vsync)
+        },
+        .Bga => cycle_bga(mut a.cfg, dir),
+        .BeatorajaSelect => a.cfg.beatoraja_select = !a.cfg.beatoraja_select,
+        _ => return,
+    }
+    a.save_config()
+}
+
+fn App.setting_flag(a: App, it: SettingsItem) -> Option<bool> {
+    if it.section() == .Assist { return .Some(a.cfg.assist.flags()[it.index() - SettingsItem.AssistExpandJudge.index()]) }
+    match it {
+        .HsAutoAdjust => .Some(a.cfg.hs_auto_adjust),
+        .LaneCoverOn => .Some(a.cfg.lane_cover_on),
+        .LiftOn => .Some(a.cfg.lift_on),
+        .HiddenOn => .Some(a.cfg.hidden_on),
+        .JudgeAutoAdjust => .Some(a.cfg.judge_auto_adjust),
+        .Constant => .Some(a.cfg.constant),
+        .IrSendFailed => .Some(a.cfg.ir_send_failed),
+        .BgaUpscale => .Some(a.cfg.bga_upscale),
+        .Fullscreen => .Some(a.cfg.fullscreen),
+        .BeatorajaSelect => .Some(a.cfg.beatoraja_select),
+        _ => .None,
+    }
+}
+
+fn App.setting_value(a: App, it: SettingsItem) -> str {
+    if it.slider() { return "${percent(a.setting_volume(it))}%" }
+    if a.setting_flag(it) is .Some(flag) { return on_off(flag) }
+    match it {
+        .Random => RANDOM_NAMES[a.cfg.random.to_u64()].clone(),
+        .Random2 => RANDOM_NAMES[a.cfg.random2.to_u64()].clone(),
+        .Gauge => GAUGE_NAMES[a.cfg.gauge_type.to_u64()].clone(),
+        .GaugeAutoShift => GAS_NAMES[a.cfg.gauge_auto_shift.to_u64()].clone(),
+        .HsFix => HS_NAMES[a.cfg.hs_fix.to_u64()].clone(),
+        .LnMode => LN_NAMES[a.cfg.ln_mode.to_u64()].clone(),
+        .PaceTarget => a.g.pace_target_name(a.cfg.pace_target),
+        .Green => "${green_shown(a.cfg.green_ms)}",
+        .LaneCover => "${percent(a.cfg.lane_cover)}%",
+        .Lift => "${percent(a.cfg.lift)}%",
+        .Hidden => "${percent(a.cfg.hidden)}%",
+        .JudgeOffset => "${a.cfg.judge_offset_ms} ms",
+        .VisualOffset => "${a.cfg.visual_offset_ms} ms",
+        .DoubleOption => DOUBLE_NAMES[a.cfg.double_option.to_u64()].clone(),
+        .GasFloor => GAUGE_NAMES[a.cfg.gas_floor.to_u64()].clone(),
+        .JudgeAlgorithm => ALGORITHM_NAMES[a.cfg.judge_algorithm.to_u64()].clone(),
+        .Resolution => "${a.cfg.width}x${a.cfg.height}",
+        .FpsLimit => if a.cfg.fps_limit == 0 { a.g.tr("Off") } else { "${FPS_LIMITS[fps_index(a.cfg.fps_limit)]}" },
+        .AudioFrames => a.g.fill("{d} frames", ["${a.cfg.audio_frames}"]),
+        .AudioDevice => if a.cfg.audio_device.is_empty() { a.g.tr("Default") } else { a.cfg.audio_device.clone() },
+        .BgmSet | .SoundSet => {
+            let path = if it is .BgmSet { a.cfg.bgm_path.clone() } else { a.cfg.sound_path.clone() }
+            if path.is_empty() { a.g.tr("From the skin") } else { folder_and_name(path) }
+        },
+        .Skin => a.default_skin(),
+        .AddRoot => a.g.fill("{d} configured", ["${a.cfg.roots.len()}"]),
+        .AddTable => a.g.fill("{d} added", ["${a.cfg.tables.len()}"]),
+        .IrUrl => if a.cfg.ir_url.is_empty() { a.g.tr("Not set") } else { a.cfg.ir_url.clone() },
+        .IrSignin => a.g.tr(if a.signed_in() { "Signed in" } else { "Not signed in" }),
+        .DownloadUrl => a.cfg.download_url.clone(),
+        .Update => a.version.clone(),
+        .AudioRate | .Vsync | .Reflex | .Bga | .Language | .InputPoll => a.choice_names(it)[a.choice_index(it)].clone(),
+        _ => "",
+    }
+}
+
+const TABLE_PRESETS: [(str, str); 9] = [
+    ("Satellite", "https://stellabms.xyz/sl/table.html"),
+    ("Stella", "https://stellabms.xyz/st/table.html"),
+    ("Starlight", "https://djkuroakari.github.io/starlighttable.html"),
+    ("DP Satellite", "https://stellabms.xyz/dp/table.html"),
+    ("Solar", "https://stellabms.xyz/so/table.html"),
+    ("New Generation Normal", "https://rattoto10.jounin.jp/table.html"),
+    ("New Generation Insane", "https://rattoto10.jounin.jp/table_insane.html"),
+    ("Normal (archive)", "https://darksabun.club/table/archive/normal1/"),
+    ("Insane (archive)", "https://darksabun.club/table/archive/insane1/"),
+]
+
+const SETTINGS_SECTIONS: [SettingsSection; 11] = [.Library,.Tables,.Play,.Assist,.Audio,.Display,.Skin,.Timing,.Scores,.Online,.Controls]
+const FPS_LIMITS: [u32; 20] = [0,30,60,75,90,120,144,165,180,200,240,280,300,360,480,500,540,600,720,1000]
+const FRAME_COUNTS: [u32; 8] = [32,64,128,256,512,1024,2048,4096]
+
+fn green_shown(ms: u32) -> i64 { ms.to_i64() * 3 / 5 }
+fn green_ms(n: i64) -> u32 { ((std.num.clamp(n, 30, 2000) * 5 + 2) / 3).to_u32() }
+fn stepped(i: u64, dir: i32, n: u64) -> u64 { std.num.clamp(i.to_i64() + dir.to_i64(), 0, n.to_i64() - 1).to_u64() }
+fn fps_index(v: u32) -> u64 {
+    let at = 0u64
+    for i in 0..FPS_LIMITS.len() { if FPS_LIMITS[i] <= v { at = i } }
+    at
+}
+fn poll_rates() -> [u32; 5] { if std.os.linux() { [1000,2000,4000,8000,0] } else { [0,1000,2000,4000,8000] } }
+
+fn App.choice_names(a: App, it: SettingsItem) -> Vec<str> {
+    match it {
+        .AudioRate => ["44100", "48000"],
+        .Bga => [a.g.tr("On"), a.g.tr("Auto"), a.g.tr("Off")],
+        .Vsync => [a.g.tr("Off"), a.g.tr("On"), a.g.tr("Adaptive")],
+        .Reflex => [a.g.tr("Off"), a.g.tr("On"), a.g.tr("On + Boost")],
+        .Language => {
+            let out: Vec<str> = []
+            for n in actuon_client.i18n.NAMES { out.push(n.clone()) }
+            out
+        },
+        .InputPoll => {
+            let out: Vec<str> = []
+            for hz in poll_rates() { out.push(if hz == 0 { a.g.tr("Event") } else { "$hz" }) }
+            out
+        },
+        _ => [],
+    }
+}
+
+fn App.choice_index(a: App, it: SettingsItem) -> u64 {
+    match it {
+        .AudioRate => if a.cfg.audio_rate == 44100 { 0 } else { 1 },
+        .Bga => if !a.cfg.bga { 2 } else if a.cfg.bga_auto { 1 } else { 0 },
+        .Vsync => if a.cfg.vsync == 0 { 0 } else if a.cfg.vsync == 1 { 1 } else { 2 },
+        .Reflex => std.num.clamp(a.cfg.reflex, 0, 2).to_u64(),
+        .Language => a.g.lang.index(),
+        .InputPoll => {
+            let rates = poll_rates()
+            let best = if std.os.linux() { 4u64 } else { 0u64 }
+            for i in 0..rates.len() { if rates[i] <= a.cfg.input_poll_hz && rates[i] > rates[best] { best = i } }
+            best
+        },
+        _ => 0,
+    }
+}
+
+fn App.pick_choice(mut a: App, it: SettingsItem, i: u64) needs { Ui } {
+    match it {
+        .AudioRate => a.cfg.audio_rate = if i == 0 { 44100 } else { 48000 },
+        .Bga => {
+            a.cfg.bga = i != 2
+            a.cfg.bga_auto = i == 1
+        },
+        .Vsync => {
+            a.cfg.vsync = if i == 2 { -1 } else { i.to_i32() }
+            a.g.set_vsync(a.cfg.vsync)
+        },
+        .Reflex => {
+            a.cfg.reflex = i.to_i32()
+            a.g.set_reflex(a.cfg.reflex)
+        },
+        .Language => {
+            a.g.lang = actuon_client.i18n.LANGS[i]
+            a.cfg.language = a.g.lang.code()
+            a.reload()
+        },
+        .InputPoll => a.cfg.input_poll_hz = poll_rates()[i],
+        _ => return,
+    }
+    a.save_config()
+}
+
+fn SettingsItem.has_drop(it: SettingsItem) -> bool { it is .AudioFrames | .AudioDevice | .Skin | .BgmSet | .SoundSet | .RemoveRoot }
+
+fn App.setting_paths(a: App, it: SettingsItem) -> (Vec<str>, str) needs { Ui } {
+    let paths: Vec<str> = [""]
+    match it {
+        .AudioFrames => {
+            paths.clear()
+            for n in FRAME_COUNTS { paths.push("$n") }
+            (paths, "${a.cfg.audio_frames}")
+        },
+        .AudioDevice => {
+            for v in actuon_client.engine.output_names() { paths.push(v.clone()) }
+            (paths, a.cfg.audio_device.clone())
+        },
+        .Skin => (a.skin_paths(), a.cfg.skin.clone()),
+        .RemoveRoot => {
+            paths = a.cfg.roots.clone()
+            paths.push("")
+            (paths, "")
+        },
+        .BgmSet => {
+            for v in actuon_client.skin_sound.music_sets(a.cfg.bgm_root) { paths.push(v.clone()) }
+            (paths, a.cfg.bgm_path.clone())
+        },
+        .SoundSet => {
+            for v in actuon_client.skin_sound.sound_sets(a.cfg.sound_root) { paths.push(v.clone()) }
+            (paths, a.cfg.sound_path.clone())
+        },
+        _ => (paths, ""),
+    }
+}
+
+fn App.open_setting_drop(mut a: App, it: SettingsItem) needs { Ui } {
+    if it is .RemoveRoot && a.cfg.roots.is_empty() { return a.say("No library folders yet") }
+    let (values, current) = a.setting_paths(it)
+    let labels: Vec<str> = []
+    for v in values {
+        labels.push(match it {
+            .Skin => if v.is_empty() { a.g.tr("Built-in") } else { base_name(v) },
+            .AudioFrames => a.g.fill("{d} frames", [v.clone()]),
+            .AudioDevice => if v.is_empty() { a.g.tr("Default") } else { v.clone() },
+            .RemoveRoot => if v.is_empty() { a.g.tr("Remove all folders") } else { v.clone() },
+            _ => if v.is_empty() { a.g.tr("From the skin") } else { folder_and_name(v) },
+        })
+    }
+    if it is .BgmSet | .SoundSet { labels.push(a.g.tr("Pick a folder...")) }
+    let at = if it is .RemoveRoot { 0u64 } else { values.index_of(current) ?? 0 }
+    a.set.drop_for = it
+    a.set.values = values
+    a.set.drop.show(mut a.g, labels, at)
+}
+
+fn App.apply_path(mut a: App, it: SettingsItem, v: str) needs { Ui } {
+    match it {
+        .AudioFrames => a.cfg.audio_frames = std.num.parse_u32(v) ?? return,
+        .AudioDevice => a.cfg.audio_device = v.clone(),
+        .Skin => a.cfg.skin = v.clone(),
+        .BgmSet => a.cfg.bgm_path = v.clone(),
+        .SoundSet => a.cfg.sound_path = v.clone(),
+        .RemoveRoot => {
+            a.cfg.roots = a.cfg.roots.filter({ r => !v.is_empty() && r != v })
+            a.reload()
+        },
+        _ => return,
+    }
+    if it is .AudioFrames | .AudioDevice { a.wishes.push(.ReopenAudio) }
+    if it is .BgmSet | .SoundSet | .Skin { a.wishes.push(.FindSounds) }
+    a.save_config()
+}
+
+fn App.choose_setting(mut a: App, i: u64) needs { Ui } {
+    let it = a.set.drop_for
+    if i < a.set.values.len() { return a.apply_path(it, a.set.values[i].clone()) }
+    if it is .BgmSet | .SoundSet { a.pick_setting(it) }
+}
+
+fn App.pick_setting(mut a: App, it: SettingsItem) needs { Window } {
+    a.set.picker = .Some(it)
+    Window.pick_path(a.g.win, it is .AddRoot | .BgmSet | .SoundSet)
+}
+
+fn App.settings_picked(mut a: App, path: str) needs { Ui } {
+    let it = std.mem.take(mut a.set.picker) ?? return
+    if path.is_empty() { return }
+    match it {
+        .AddRoot => {
+            let dir = path.clone()
+            while dir.len() > 1 && (dir.ends_with("/") || dir.ends_with("\\")) && dir.byte(dir.len() - 2) != 58 { dir = dir[..dir.len() - 1].clone() }
+            for r in a.cfg.roots { if actuon_client.db.holds(r, dir) { return a.say("Already in the library under {s}", [r.clone()]) } }
+            a.cfg.roots = a.cfg.roots.filter({ r => !actuon_client.db.is_under(r, dir) })
+            a.cfg.roots.push(dir)
+            a.save_config()
+            a.reload()
+            a.start_scan()
+        },
+        .ImportBeatoraja | .ImportLr2 => {
+            let result = if it is .ImportLr2 { try actuon_client.db.import_lr2(a.db, path) } else { try actuon_client.db.import_beatoraja(a.db, path) }
+            match result {
+                .Err(e) => a.say("Import failed: {t}", ["$e"]),
+                .Ok(s) => {
+                    if it is .ImportLr2 { a.say("Imported {d} scores, {d} charts not in library", ["${s.imported}", "${s.skipped}"]) } else { a.say("Imported {d} scores", ["${s.imported}"]) }
+                    a.reload()
+                },
+            }
+        },
+        .BgmSet | .SoundSet => {
+            if it is .BgmSet { a.cfg.bgm_root = path.clone() } else { a.cfg.sound_root = path.clone() }
+            let (paths, _) = a.setting_paths(it)
+            for v in paths { if actuon_client.db.holds(path, v) { return a.apply_path(it, v.clone()) } }
+            a.save_config()
+            a.say("No sets in that folder")
+        },
+        _ => {},
+    }
+}
+
+fn App.table_choices(a: App) -> Vec<(str,str)> {
+    let rows: Vec<(str,str)> = []
+    for p in TABLE_PRESETS { rows.push(p.clone()) }
+    for url in a.cfg.tables {
+        let preset = false
+        for p in TABLE_PRESETS { if url == p.1 { preset = true } }
+        if !preset { rows.push((url.clone(), url.clone())) }
+    }
+    rows
+}
+
+fn remove_table(db: actuon_client.db.Db, url: str) needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    db.begin()?
+    let done = false
+    defer { if !done { db.rollback() } }
+    for sql in ["DELETE FROM table_song WHERE url=?1", "DELETE FROM course WHERE table_url=?1", "DELETE FROM bms_table WHERE url=?1"] { db.run(sql, [.Text(url.clone())])? }
+    db.commit()?
+    done = true
+}
+
+fn App.change_table(mut a: App, url: str, toggle: bool) needs { Ui } {
+    if a.sel.tables_busy { return a.say("Tables are still loading: try again in a moment") }
+    if !url.starts_with("http://") && !url.starts_with("https://") { return a.say("A table address starts with http:// or https://") }
+    if a.cfg.tables.contains(url) {
+        if !toggle { return a.say("That table is already added") }
+        remove_table(a.db, url) ?? { return a.say("Could not remove that table") }
+        a.cfg.tables = a.cfg.tables.filter({ t => t != url })
+        a.set.table_cursor = std.num.min(a.set.table_cursor, a.table_choices().len() - 1)
+        a.reload()
+        a.say("Table removed")
+    } else {
+        a.cfg.tables.push(url.clone())
+        a.start_table_fetch([url.clone()])
+        a.say("Loading table...")
+    }
+    a.save_config()
+}
+
+fn App.commit_setting(mut a: App, it: SettingsItem) needs { Ui } {
+    let raw = std.mem.take(mut a.text)
+    if std.mem.take(mut a.set.account_name) is .Some(name) {
+        a.wishes.push(.Account { name, secret: raw, action: if it is .IrSignup { .Register } else { .Login } })
+        return
+    }
+    let v = raw.trim().clone()
+    match it {
+        .Green => {
+            let n = std.num.parse_u32(v) ?? { return a.say("Type a number from {d} to {d}", ["30", "2000"]) }
+            a.cfg.green_ms = green_ms(n.to_i64())
+        },
+        .AddTable => if !v.is_empty() { return a.change_table(v, false) },
+        .IrUrl => {
+            if actuon_client.web.sends_in_clear(v) { return a.say("An IR on the internet needs https://") }
+            while v.ends_with("/") { v = v[..v.len() - 1].clone() }
+            if !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://") { v = "https://$v" }
+            if v != a.cfg.ir_url {
+                a.cfg.ir_token = ""
+                a.drop_board()
+            }
+            a.cfg.ir_url = v
+        },
+        .DownloadUrl => a.cfg.download_url = v,
+        .IrRename => if !v.is_empty() { a.wishes.push(.Account { name: v, secret: a.cfg.ir_token.clone(), action: .Rename }) },
+        .IrSignup | .IrSignin => if !v.is_empty() {
+            a.set.account_name = .Some(v)
+            a.set.editing = .Some(it)
+            a.start_text("")
+        },
+        _ => return,
+    }
+    a.save_config()
+}
+
+fn App.edit_setting(mut a: App, it: SettingsItem, sc: u32) needs { Ui } {
+    match sc {
+        KEY_ESCAPE | KEY_RETURN => {
+            a.set.editing = .None
+            a.stop_text()
+            if sc == KEY_RETURN { return a.commit_setting(it) }
+            a.set.account_name = .None
+            a.text = ""
+        },
+        KEY_BACKSPACE => a.backspace(),
+        KEY_V => if Window.mods() & KMOD_CTRL != 0 {
+            let ptr = Window.clipboard()
+            if ptr != 0 {
+                a.text.push(actuon_client.fs.copy_c_str(ptr))
+                actuon_client.fs.Sdl.free(ptr)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn SettingsItem.binding(it: SettingsItem) -> bool { it is .Bind4k | .Bind5k | .Bind6k | .Bind7k | .Bind10k | .Bind14k | .Bind9k | .BindStart }
+fn SettingsItem.mode(it: SettingsItem) -> actuon_core.Mode {
+    match it {
+        .Bind4k => .Beat4, .Bind5k => .Beat5, .Bind6k => .Beat6, .Bind10k => .Beat10,
+        .Bind14k => .Beat14, .Bind9k => .Popn9, _ => .Beat7,
+    }
+}
+
+fn App.activate_setting(mut a: App) needs { Ui } {
+    let it = a.set.item
+    if it is .LaneCover | .Lift | .Hidden | .JudgeOffset | .VisualOffset { return }
+    a.sfx(.Confirm)
+    if it.has_drop() { return a.open_setting_drop(it) }
+    if it.binding() {
+        a.set.capture_mode = it.mode()
+        return a.capture_next(0)
+    }
+    match it {
+        .AddRoot | .ImportLr2 | .ImportBeatoraja => a.pick_setting(it),
+        .OpenData => a.open_folder(a.data.clone()),
+        .UpdateTables => {
+            if a.sel.tables_busy { return a.say("Tables are still loading: try again in a moment") }
+            a.start_table_fetch(a.cfg.tables.clone())
+            a.say("Loading tables...")
+        },
+        .TableList => a.change_table(a.table_choices()[a.set.table_cursor].1.clone(), true),
+        .IrUpload | .IrDownload => {
+            if !a.signed_in() { return a.say("Sign in to an IR server first") }
+            a.wishes.push(.Sync { upload: it is .IrUpload })
+        },
+        .Update => a.wishes.push(.CheckUpdate),
+        .Green | .AddTable | .IrUrl | .DownloadUrl | .IrSignin | .IrSignup | .IrRename => {
+            if it is .IrSignup | .IrSignin | .IrRename {
+                if (!a.cfg.ir_url.starts_with("http://") && !a.cfg.ir_url.starts_with("https://")) || actuon_client.web.sends_in_clear(a.cfg.ir_url) { return a.say("Set an IR server first, like https://ir.actuon.app") }
+                if it is .IrRename && !a.signed_in() { return a.say("Sign in to an IR server first") }
+            }
+            a.set.editing = .Some(it)
+            let initial = match it {
+                .Green => a.setting_value(it), .IrUrl => a.cfg.ir_url.clone(), .DownloadUrl => a.cfg.download_url.clone(), _ => "",
+            }
+            a.start_text(initial)
+        },
+        _ => a.settings_adjust(1),
+    }
+}
+
+fn App.row_shown(a: App, it: SettingsItem) -> bool { it != .InputPoll || std.os.windows() || a.direct_keys }
+fn App.first_setting(a: App, sec: SettingsSection) -> SettingsItem {
+    for it in SETTINGS_ITEMS { if it.section() == sec && a.row_shown(it) { return it } }
+    .AddRoot
+}
+
+fn App.settings_step(mut a: App, dir: i32) {
+    let sec = a.set.item.section()
+    if !a.set.inside {
+        for i in 0..SETTINGS_SECTIONS.len() {
+            if SETTINGS_SECTIONS[i] == sec {
+                a.set.item = a.first_setting(SETTINGS_SECTIONS[cycle(i.to_u8(), SETTINGS_SECTIONS.len(), dir).to_u64()])
+                return
+            }
+        }
+        return
+    }
+    if a.set.item is .TableList {
+        let next = stepped(a.set.table_cursor, dir, a.table_choices().len())
+        if next != a.set.table_cursor {
+            a.set.table_cursor = next
+            return
+        }
+    }
+    let i = a.set.item.index().to_u8()
+    for _ in 0..SETTINGS_ITEMS.len() {
+        i = cycle(i, SETTINGS_ITEMS.len(), dir)
+        let it = SETTINGS_ITEMS[i.to_u64()]
+        if it.section() == sec && a.row_shown(it) {
+            a.set.item = it
+            if it is .TableList { a.set.table_cursor = if dir < 0 { a.table_choices().len() - 1 } else { 0 } }
+            return
+        }
+    }
+}
+
+fn App.key_settings(mut a: App, sc: u32) needs { Ui } {
+    if a.set.capture_slot.is_some() { return a.captured(sc.to_u16()) }
+    if a.set.editing is .Some(it) { return a.edit_setting(it, sc) }
+    if a.set.picker.is_some() { return }
+    if a.set.drop.open {
+        if a.set.drop.key(mut a.tones, sc) is .Some(i) { a.choose_setting(i) }
+        return
+    }
+    if a.skinslots.drop.open {
+        if a.skinslots.drop.key(mut a.tones, sc) is .Some(i) { a.choose_slot(i) }
+        return
+    }
+    if a.skinconf.is_open() { return a.key_skinconf(sc) }
+    if a.set.item is .Skin && a.set.inside { return a.key_skinslots(sc) }
+    match sc {
+        KEY_UP | KEY_DOWN => {
+            a.sfx(.Move)
+            a.settings_step(if sc == KEY_UP { -1 } else { 1 })
+        },
+        KEY_ESCAPE | KEY_F10 => {
+            a.sfx(.Back)
+            if a.set.inside && sc == KEY_ESCAPE {
+                a.set.inside = false
+                return
+            }
+            a.save_config()
+            a.wishes.push(.ReopenAudio)
+            a.close_skinconf()
+            a.close_skinslots()
+            a.set.drop = Drop {}
+            a.set.values.clear()
+            a.set.inside = false
+            a.set.dragging = .None
+            a.scene = .Select
+        },
+        KEY_LEFT | KEY_RIGHT | KEY_RETURN => {
+            if !a.set.inside {
+                if sc == KEY_LEFT { return }
+                a.sfx(.Confirm)
+                a.set.inside = true
+            } else if sc == KEY_RETURN { a.activate_setting() } else {
+                a.sfx(.Adjust)
+                a.settings_adjust(if sc == KEY_LEFT { -1 } else { 1 })
+            }
+        },
+        _ => {},
+    }
+}
+
+fn App.focus_inset(mut a: App, y: f32) -> f32 needs { Ticks } {
+    let now = Ticks.ms()
+    if y != a.set.focus_y {
+        a.set.focus_y = y
+        a.set.focus_at = now
+    }
+    (6.0 - 9.0 * fast(now - a.set.focus_at)) * a.g.unit()
+}
+
+fn App.draw_settings(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    let now = Ticks.ms()
+    if !a.g.down || a.set.drop.open || a.set.editing.is_some() || a.is_binding() { a.set.dragging = .None }
+    let click = a.set.drop.capture(mut a.g) || a.skinslots.drop.capture(mut a.g)
+    if a.set.editing.is_some() || a.is_binding() || a.set.picker.is_some() { a.g.hits_blocked = true }
+    a.g.rect(0.0, 0.0, a.g.w, a.g.h, BG)
+    a.g.text(a.g.tr("Settings"), 30.0 * u, 18.0 * u, a.g.scaled(32.0), WHITE)
+    let y = 76.0 * u
+    for sec in SETTINGS_SECTIONS {
+        let here = a.set.item.section() == sec
+        let hover = a.g.hit(14.0 * u, y, 196.0 * u, 38.0 * u)
+        if a.g.click_in(14.0 * u, y, 196.0 * u, 38.0 * u) {
+            a.sfx(.Confirm)
+            if sec != .Skin { a.close_skinconf() }
+            a.skinslots.drop = Drop {}
+            a.set.item = a.first_setting(sec)
+            a.set.inside = true
+            a.set.dragging = .None
+        }
+        let focused = here && !a.set.inside
+        if here || hover {
+            let inset = if focused { a.focus_inset(y) } else { 0.0 }
+            a.g.round(14.0 * u + inset, y, 196.0 * u - 2.0 * inset, 38.0 * u, 19.0 * u, if focused { ACCENT } else { PLATE })
+        }
+        a.g.text(a.g.tr(sec.title()), 30.0 * u, y + 7.0 * u, a.g.scaled(17.0), if focused { INK } else if here { ACCENT } else if hover { WHITE } else { DIM })
+        y += 42.0 * u
+    }
+    let sec = a.set.item.section()
+    let px = 224.0 * u
+    let pw = a.g.w - px - 14.0 * u
+    let bottom = a.g.h - 90.0 * u
+    a.g.rect(px - 4.0 * u, 18.0 * u, u, bottom - 36.0 * u, RULE)
+    if a.set.shown is .Some(prev) {
+        if prev != sec {
+            a.set.direction = if a.first_setting(prev).index() < a.set.item.index() { 1.0 } else { -1.0 }
+            a.set.section_at = now
+        }
+    }
+    a.set.shown = .Some(sec)
+    let age = now - a.set.section_at
+    let slide = a.g.slide(0.0, a.set.direction * 24.0 * u * (1.0 - space(age)))
+    if !a.skinconf.is_open() { a.g.text(a.g.tr(sec.title()), px + 20.0 * u, 22.0 * u, a.g.scaled(26.0), WHITE) }
+    if sec == .Skin {
+        if a.skinconf.is_open() { a.draw_skinconf(px, pw, bottom) } else { a.draw_skinslots(px, pw, bottom) }
+    } else { a.draw_setting_rows(sec, px + 8.0 * u, pw - 16.0 * u, bottom) }
+    a.g.end_slide(slide)
+    if a.set.direction != 0.0 { a.g.fade_in(px, 0.0, a.g.w - px, bottom, age, 155.0) }
+    a.draw_setting_help(bottom, now)
+    a.g.hits_blocked = false
+    if a.set.drop.draw(mut a.g, mut a.tones, click) is .Some(i) { a.choose_setting(i) }
+    if a.skinslots.drop.draw(mut a.g, mut a.tones, click) is .Some(i) { a.choose_slot(i) }
+}
+
+fn App.draw_setting_help(mut a: App, y: f32, now: u64) needs { Ui } {
+    let u = a.g.unit()
+    a.g.rect(0.0, y, a.g.w, a.g.h - y, PLATE)
+    a.g.rect(0.0, y, a.g.w, u, RULE)
+    let help = if a.set.picker.is_some() { a.g.tr("Waiting for the file dialog...") }
+        else if a.is_binding() { a.set.message.clone() }
+        else if a.skinconf.is_open() { a.g.tr("Left/Right changes the value. Changes show on song select and from the next play. Esc goes back.") }
+        else if a.set.inside && a.set.item is .Skin && a.skinslots.row > 0 { a.g.tr("Enter or click: pick a skin   Left/Right: step   O: its options   Esc: back") }
+        else if a.set.inside { a.g.tr(a.set.item.help()) } else { a.g.tr("Enter or click to open this tab.") }
+    if !a.is_binding() { a.set.message_fade.tick(mut a.set.message, now) }
+    let status = !a.is_binding() && !a.set.message.is_empty()
+    let gap = if status { 11.0 * u } else { 22.0 * u }
+    let w = a.g.w - 60.0 * u
+    a.g.text_clip(help, 30.0 * u, y + gap, w, a.g.scaled(15.0), WHITE)
+    if status { a.g.text_clip(a.set.message, 30.0 * u, y + 34.0 * u, w, a.g.scaled(15.0), SKY) }
+    let hint = if a.set.inside { "Up/Down select    Left/Right change    Enter edit    Esc or right click back" } else { "Up/Down choose a tab    Enter open    Esc or right click leave" }
+    a.g.text_clip(a.g.tr(hint), 30.0 * u, a.g.h - gap - 19.0 * u, w, a.g.scaled(14.0), DIM)
+}
+
+fn App.draw_setting_rows(mut a: App, sec: SettingsSection, x: f32, w: f32, bottom: f32) needs { Ui } {
+    let u = a.g.unit()
+    let y = 72.0 * u
+    let rows = 0.0f32
+    for it in SETTINGS_ITEMS { if it.section() == sec && a.row_shown(it) && it != .TableList { rows += 1.0 } }
+    let step = std.f32.min(54.0 * u, (bottom - 8.0 * u - y) / rows)
+    let h = step - 4.0 * u
+    for it in SETTINGS_ITEMS {
+        if it.section() != sec || !a.row_shown(it) { continue }
+        if it is .TableList { return a.draw_setting_tables(x, w, y, bottom - 12.0 * u) }
+        let on = a.set.inside && it == a.set.item
+        let hover = a.draw_row(x, y, w, h, on)
+        a.g.text(a.g.tr(it.name()), x + 12.0 * u, y + (h - 22.0 * u) / 2.0, a.g.scaled(16.0), if a.set.inside || hover { WHITE } else { DIM })
+        let clicked = hover && a.g.clicked
+        if clicked {
+            a.set.item = it
+            a.set.inside = true
+        }
+        a.draw_setting_value(it, x + 12.0 * u, x + w - 14.0 * u, y, h, on)
+        if clicked && a.g.clicked {
+            a.g.clicked = false
+            if on && it.click_acts() { a.click_key = .Some(KEY_RETURN) } else { a.sfx(.Move) }
+        }
+        y += step
+    }
+}
+
+fn App.draw_setting_tables(mut a: App, x: f32, w: f32, top: f32, bottom: f32) needs { Ui } {
+    let rows = a.table_choices()
+    let u = a.g.unit()
+    let fit = std.num.max(((bottom - top) / (40.0 * u)).to_u64(), 1)
+    let at = std.num.min(a.set.table_cursor, rows.len() - 1)
+    a.set.table_cursor = at
+    let first = std.num.min(std.num.max(std.num.min(a.set.table_first, at), (at + 1).saturating_sub(fit)), rows.len().saturating_sub(fit))
+    a.set.table_first = first
+    for i in first..std.num.min(rows.len(), first + fit) {
+        let y = top + (i - first).to_f32() * 40.0 * u
+        let on = a.set.inside && a.set.item is .TableList && at == i
+        let hover = a.draw_row(x, y, w, 36.0 * u, on)
+        let added = a.cfg.tables.contains(rows[i].1)
+        a.g.text_clip(rows[i].0, x + 12.0 * u, y + 7.0 * u, w - 140.0 * u, a.g.scaled(16.0), if added || on || hover { WHITE } else { DIM })
+        let label = if !added { "Add" } else if on { "Remove" } else { "Added" }
+        a.g.text_right(a.g.tr(label), x + w - 14.0 * u, y + 9.0 * u, a.g.scaled(14.0), if added && on { AMBER } else if added || on { SKY } else { DIM })
+        if a.g.click_in(x, y, w, 36.0 * u) {
+            a.set.item = .TableList
+            a.set.inside = true
+            a.set.table_cursor = i
+            if on { a.click_key = .Some(KEY_RETURN) } else { a.sfx(.Move) }
+        }
+    }
+}
+
+fn SettingsItem.stepper(it: SettingsItem) -> bool {
+    it is .Random | .Random2 | .DoubleOption | .Gauge | .GaugeAutoShift | .GasFloor | .HsFix | .LnMode | .JudgeAlgorithm | .PaceTarget | .Resolution | .FpsLimit | .Green | .LaneCover | .Lift | .Hidden | .JudgeOffset | .VisualOffset
+}
+fn SettingsItem.slider(it: SettingsItem) -> bool { it is .Volume | .KeyVolume | .BgVolume | .BgmVolume | .SfxVolume }
+fn SettingsItem.choices(it: SettingsItem) -> bool { it is .AudioRate | .Bga | .Vsync | .Reflex | .InputPoll | .Language }
+fn SettingsItem.click_acts(it: SettingsItem) -> bool { it is .Green | .RemoveRoot || (!it.stepper() && !it.slider() && !it.choices() && !it.has_drop()) }
+
+fn App.draw_setting_value(mut a: App, it: SettingsItem, x: f32, right: f32, y: f32, h: f32, on: bool) needs { Ui } {
+    let u = a.g.unit()
+    let cy = y + h / 2.0
+    let ty = cy - 11.0 * u
+    let size = a.g.scaled(16.0)
+    let fx = x + 260.0 * u
+    if a.set.editing == .Some(it) {
+        let text = match it {
+            .IrRename => a.g.fill("New name: {s}_", [a.text.clone()]),
+            .IrSignup | .IrSignin => if a.set.account_name.is_none() { a.g.fill("Name: {s}_", [a.text.clone()]) } else {
+                let stars = "****************************************************************"
+                a.g.fill("Password: {s}_", [stars[..std.num.min(stars.len(), a.text.len())].clone()])
+            },
+            _ => "${a.text}_",
+        }
+        a.g.round(fx, cy - 15.0 * u, right - fx, 30.0 * u, 10.0 * u, BG)
+        a.g.text_clip(text, fx + 10.0 * u, ty, right - fx - 10.0 * u, size, WHITE)
+        if it is .Green {
+            let parsed: Option<u32> = try std.num.parse_u32(a.text)
+            if parsed is .Some(n) { a.g.text_right("${green_ms(n.to_i64())} ms", right - 10.0 * u, ty + 2.0 * u, a.g.scaled(12.0), DIM) }
+        }
+        return
+    }
+    if it.binding() { return a.draw_setting_keys(it, right, cy, on) }
+    if it.choices() {
+        let names = a.choice_names(it)
+        let at = a.choice_index(it)
+        let cell = 92.0 * u
+        let left = right - cell * names.len().to_f32()
+        let top = cy - 15.0 * u
+        a.g.round(left, top, right - left, 30.0 * u, 15.0 * u, BG)
+        for i in 0..names.len() {
+            let xx = left + cell * i.to_f32()
+            let hover = a.g.hit(xx, top, cell, 30.0 * u)
+            if i == at || hover { a.g.round(xx, top, cell, 30.0 * u, 15.0 * u, if i == at { ACCENT } else { SLAB }) }
+            a.g.text_centered(names[i], xx + cell / 2.0, top + 5.0 * u, a.g.scaled(14.0), if i == at { INK } else if on || hover { WHITE } else { DIM })
+            if a.g.click_in(xx, top, cell, 30.0 * u) {
+                a.sfx(.Adjust)
+                a.pick_choice(it, i)
+            }
+        }
+        return
+    }
+    let value = a.setting_value(it)
+    if it.slider() { return a.draw_setting_slider(it, right, y, h, on, value) }
+    if it.has_drop() {
+        let w = std.f32.min(a.g.measure(value, size), std.f32.max(0.0, right - x - 330.0 * u))
+        let active = a.set.drop_for == it
+        a.set.drop.chevron(mut a.g, active, right - 6.0 * u, cy, 11.0 * u, 2.0 * u, if on { ACCENT } else { DIM })
+        a.g.text_clip(value, right - 30.0 * u - w, ty, w, size, WHITE)
+        if active && a.set.drop.open { a.set.drop.anchor(y, h, right) }
+        if a.g.click_in(right - 38.0 * u - w, y, w + 46.0 * u, h) {
+            a.sfx(.Confirm)
+            a.open_setting_drop(it)
+        }
+    } else if it.stepper() {
+        a.g.text_centered(value, right - 110.0 * u, ty, size, WHITE)
+        if it is .Green { a.g.text_centered("${a.cfg.green_ms} ms", right - 110.0 * u, y + h - 17.0 * u, a.g.scaled(12.0), if on { SKY } else { DIM }) }
+        for dir in [-1i32, 1] {
+            let edge = if dir < 0 { right - 200.0 * u } else { right }
+            let cx = edge - 10.0 * u
+            let dx = dir.to_f32() * 2.5 * u
+            let hover = a.g.hit(edge - 28.0 * u, y, 36.0 * u, h)
+            if hover { a.g.disc(cx, cy, 14.0 * u, SLAB) }
+            let color = if hover { WHITE } else if on { ACCENT } else { DIM }
+            a.g.stroke(cx - dx, cy - 5.0 * u, cx + dx, cy, 2.0 * u, color)
+            a.g.stroke(cx - dx, cy + 5.0 * u, cx + dx, cy, 2.0 * u, color)
+            if a.g.click_in(edge - 28.0 * u, y, 36.0 * u, h) {
+                a.sfx(.Adjust)
+                a.settings_adjust(dir)
+            }
+        }
+    } else if a.setting_flag(it) is .Some(enabled) {
+        a.g.round(right - 48.0 * u, cy - 13.0 * u, 48.0 * u, 26.0 * u, 13.0 * u, if enabled { ACCENT } else { BG })
+        if !enabled { a.g.outline(right - 48.0 * u, cy - 13.0 * u, 48.0 * u, 26.0 * u, 13.0 * u, 1.5 * u, if on { SKY } else { STEEL }) }
+        a.g.disc(if enabled { right - 13.0 * u } else { right - 35.0 * u }, cy, if enabled { 9.0 * u } else { 7.0 * u }, if enabled { INK } else if on { WHITE } else { DIM })
+    } else {
+        let s = a.g.scaled(14.0)
+        let color = if on { WHITE } else { DIM }
+        if a.g.measure(value, s) > right - fx { a.g.text_clip(value, fx, ty + u, right - fx, s, color) } else { a.g.text_right(value, right, ty + u, s, color) }
+    }
+}
+
+fn App.draw_setting_keys(mut a: App, it: SettingsItem, right: f32, cy: f32, on: bool) needs { Ui } {
+    let keys = if it is .BindStart { a.cfg.start_select.clone() } else { a.cfg.keys(it.mode()) }
+    let u = a.g.unit()
+    let size = a.g.scaled(12.0)
+    let x = right
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        let name = key_name(keys[i])
+        let w = std.f32.max(30.0 * u, a.g.measure(name, size) + 14.0 * u)
+        x -= w
+        let hot = on && a.set.capture_slot == .Some(i)
+        a.g.round(x, cy - 13.0 * u, w, 26.0 * u, 6.0 * u, if hot { ACCENT } else { BG })
+        if !hot { a.g.outline(x, cy - 13.0 * u, w, 26.0 * u, 6.0 * u, u, if on { SKY } else { STEEL }) }
+        a.g.text_centered(name, x + w / 2.0, cy - 8.0 * u, size, if hot { INK } else { WHITE })
+        x -= 4.0 * u
+    }
+}
+
+fn App.draw_setting_slider(mut a: App, it: SettingsItem, right: f32, y: f32, h: f32, on: bool, value: str) needs { Ui } {
+    let u = a.g.unit()
+    let v = a.setting_volume(it)
+    let x = right - 292.0 * u
+    let w = 220.0 * u
+    let cy = y + h / 2.0
+    a.g.round(x, cy - 3.0 * u, w, 6.0 * u, 3.0 * u, STEEL)
+    a.g.round(x, cy - 3.0 * u, std.f32.max(w * v, 6.0 * u), 6.0 * u, 3.0 * u, ACCENT)
+    if on { a.g.disc(x + w * v, cy, 12.0 * u, ACCENT.alpha(90)) }
+    a.g.disc(x + w * v, cy, 8.0 * u, WHITE)
+    a.g.text_right(value, right, cy - 11.0 * u, a.g.scaled(16.0), WHITE)
+    if a.set.dragging.is_none() && a.g.click_in(x - 10.0 * u, y, w + 20.0 * u, h) { a.set.dragging = .Some(it) }
+    if a.set.dragging != .Some(it) { return }
+    let next = (std.f32.clamp((a.g.mx - x) / w, 0.0, 1.0) * 20.0).round() / 20.0
+    if next != v { a.set_volume(it, next) }
+}
+
+fn App.setting_volume(a: App, it: SettingsItem) -> f32 {
+    match it {
+        .Volume => a.cfg.volume,
+        .KeyVolume => a.cfg.key_volume,
+        .BgVolume => a.cfg.bg_volume,
+        .BgmVolume => a.cfg.bgm_volume,
+        _ => a.cfg.sfx_volume,
+    }
+}
+
+fn App.set_volume(mut a: App, it: SettingsItem, next: f32) {
+    match it {
+        .Volume => a.cfg.volume = next,
+        .KeyVolume => a.cfg.key_volume = next,
+        .BgVolume => a.cfg.bg_volume = next,
+        .BgmVolume => a.cfg.bgm_volume = next,
+        .SfxVolume => a.cfg.sfx_volume = next,
+        _ => return,
+    }
+    if it is .Volume | .KeyVolume | .BgVolume { a.wishes.push(.Gains) }
+    if it is .BgmVolume { a.wishes.push(.MenuGain) }
+}

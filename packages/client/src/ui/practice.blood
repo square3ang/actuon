@@ -1,0 +1,96 @@
+// Practice plays are never recorded.
+namespace actuon_client.ui
+
+const STEP_MS: i64 = 1000
+const PRACTICE_ROWS: u64 = 5
+
+@derive(std.Default)
+struct PracticeState {
+    open: bool = false
+    opened_at: u64 = 0
+    row: u64 = 0
+    sha256: str = ""
+    length_ms: i64 = 0
+    start_ms: i64 = 0
+    end_ms: i64 = 0
+    freq: u32 = 100
+    /// Percent; 0 keeps the chart's own.
+    judgerank: i32 = 0
+}
+
+fn App.open_practice(mut a: App, song: actuon_client.db.Song) needs { Ticks } {
+    if a.practice.sha256 != song.sha256 {
+        let length_ms = std.num.max(song.length_ms, 0)
+        a.practice = PracticeState { length_ms, end_ms: length_ms, sha256: song.sha256.clone() }
+    }
+    a.practice.open = true
+    a.practice.opened_at = Ticks.ms()
+    a.practice.row = 0
+}
+
+fn App.adjust_practice(mut a: App, dir: i32) {
+    let p = std.mem.take(mut a.practice)
+    let step = dir.to_i64() * STEP_MS
+    match p.row {
+        0 => p.start_ms = std.num.clamp(p.start_ms + step, 0, std.num.max(p.end_ms - STEP_MS, 0)),
+        1 => p.end_ms = std.num.clamp(p.end_ms + step, std.num.min(p.start_ms + STEP_MS, p.length_ms), p.length_ms),
+        2 => p.freq = std.num.clamp(p.freq.to_i32() + dir * 5, 50, 200).to_u32(),
+        3 => a.cfg.gauge_type = cycle(a.cfg.gauge_type, GAUGE_NAMES.len(), dir),
+        _ => p.judgerank = std.num.clamp(p.judgerank + dir * 5, 0, 200),
+    }
+    a.practice = p
+    a.sfx(.Adjust)
+}
+
+fn PracticeState.section(p: PracticeState) -> actuon_client.session.Practice {
+    // Through the end of that millisecond: the chart's length was cut down to it, and its last note may be just past.
+    actuon_client.session.Practice { start_us: p.start_ms * 1000, end_us: p.end_ms * 1000 + 999, freq: p.freq, judgerank: p.judgerank }
+}
+
+fn App.key_practice(mut a: App, sc: u32) needs { Ui } {
+    match sc {
+        KEY_ESCAPE => {
+            a.practice.open = false
+            a.sfx(.Back)
+        },
+        KEY_UP => a.practice.row = (a.practice.row + PRACTICE_ROWS - 1) % PRACTICE_ROWS,
+        KEY_DOWN => a.practice.row = (a.practice.row + 1) % PRACTICE_ROWS,
+        KEY_LEFT => a.adjust_practice(-1),
+        KEY_RIGHT => a.adjust_practice(1),
+        KEY_RETURN => {
+            a.practice.open = false
+            a.start_practice(a.practice.section())
+        },
+        _ => {},
+    }
+}
+
+fn App.draw_practice(mut a: App) needs { Ui } {
+    if !a.practice.open { return }
+    let u = a.g.unit()
+    let w = 460.0 * u
+    let row_h = 52.0 * u
+    let h = 140.0 * u + row_h * PRACTICE_ROWS.to_f32()
+    let since = Ticks.ms() - a.practice.opened_at
+    let x = (a.g.w - w) / 2.0
+    let y = (a.g.h - h) / 2.0 + (1.0 - space(since)) * 32.0 * u
+    a.g.rect(0.0, 0.0, a.g.w, a.g.h, WELL.alpha((180.0 * fade(since)).to_u8()))
+    a.g.round(x, y, w, h, 28.0 * u, PLATE)
+    a.g.text(a.g.tr("PRACTICE"), x + 32.0 * u, y + 24.0 * u, a.g.scaled(32.0), WHITE)
+    let judge = if a.practice.judgerank == 0 { a.g.tr("CHART") } else { "${a.practice.judgerank}%" }
+    let rows: Vec<(str, str)> = [
+        (a.g.tr("START"), clock_text(a.practice.start_ms * 1000)),
+        (a.g.tr("END"), clock_text(a.practice.end_ms * 1000)),
+        (a.g.tr("Speed"), "${a.practice.freq}%"),
+        (a.g.tr("Gauge"), GAUGE_NAMES[a.cfg.gauge_type.to_u64()].clone()),
+        (a.g.tr("Judge"), judge),
+    ]
+    for i in 0..rows.len() {
+        let ry = y + 80.0 * u + i.to_f32() * row_h
+        let on = i == a.practice.row
+        if on { a.g.round(x + 18.0 * u, ry, w - 36.0 * u, row_h - 4.0 * u, 16.0 * u, SLAB) }
+        a.g.text(rows[i].0, x + 34.0 * u, ry + 13.0 * u, a.g.scaled(17.0), if on { WHITE } else { DIM })
+        a.g.text_right(rows[i].1, x + w - 34.0 * u, ry + 11.0 * u, a.g.scaled(20.0), if on { SKY } else { WHITE })
+    }
+    a.g.text_centered(a.g.tr("Left and right change a value. Enter starts."), x + w / 2.0, y + h - 40.0 * u, a.g.scaled(15.0), DIM)
+}

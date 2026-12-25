@@ -1,0 +1,307 @@
+namespace actuon_server
+
+const MAX_ROOMS: u64 = 1000
+const MAX_PLAYERS: u64 = 8
+const SECOND_NS: u64 = 1_000_000_000
+const START_DELAY_NS: u64 = 8_000_000_000
+/// Clients report several times a second, so this much silence means gone.
+const PLAYER_TIMEOUT_NS: u64 = 30_000_000_000
+const PRUNE_GAP_NS: u64 = 1_000_000_000
+const CODE_LEN: u64 = 6
+/// No 0, O, 1 or I: a code is read out loud.
+const CODE_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const MAX_REPORTED: u32 = 16_777_216
+
+@derive(Copy, std.Eq, std.Show)
+enum RoomError { NotFound, Full, NotHost, TooMany, Busy, BadRequest }
+
+fn RoomError.status(e: RoomError) -> (u16, str) {
+    match e {
+        .NotFound => (404, "no such room"),
+        .Full => (409, "room is full"),
+        .NotHost => (403, "only the host can do that"),
+        .TooMany => (503, "too many rooms"),
+        .Busy => (409, "a round is about to start"),
+        .BadRequest => (400, "bad request"),
+    }
+}
+
+/// Live reports are only shown: the winner is `final_ex`, set only by a verified replay.
+struct Player {
+    user: i64,
+    name: str,
+    has_chart: bool = false,
+    ex: u32 = 0,
+    judged: u32 = 0,
+    gauge: f32 = 0.0,
+    done: bool = false,
+    final_ex: Option<u32> = .None,
+    seen: u64,
+}
+
+struct Room {
+    host: i64,
+    sha256: str,
+    title: str,
+    round: u32 = 0,
+    round_sha256: str = "",
+    seed: u64 = 0,
+    starts_at: Option<u64> = .None,
+    players: Vec<Player>,
+    final_scores: Map<i64, u32> = Map.new<i64, u32>(),
+}
+
+struct Rooms {
+    rooms: Map<str, Room>,
+    user_room: Map<i64, str>,
+    last_prune: Option<u64>,
+}
+
+@derive(Copy)
+struct Report { round: u32, has_chart: bool, ex: u32, judged: u32, gauge: f32, done: bool }
+
+@derive(std.Json)
+struct PlayerView {
+    id: u32,
+    name: str,
+    you: bool,
+    host: bool,
+    has_chart: bool,
+    ex: u32,
+    judged: u32,
+    gauge: f32,
+    done: bool,
+    final_ex: Option<u32>,
+}
+
+@derive(std.Json)
+struct RoomView {
+    @std.Json(rename: "type")
+    kind: str,
+    code: str,
+    sha256: str,
+    title: str,
+    round: u32,
+    // A string: JSON numbers lose the top bits.
+    seed: str,
+    starts_in_ms: Option<u64>,
+    host: bool,
+    players: Vec<PlayerView>,
+}
+
+fn code_from(raw: [u8]) -> str {
+    let out = ""
+    for b in raw {
+        let at = b.to_u64() % CODE_ALPHABET.len()
+        out.push(CODE_ALPHABET[at..at + 1])
+    }
+    out
+}
+
+fn valid_code(code: str) -> bool {
+    if code.len() != CODE_LEN { return false }
+    for b in std.bytes.of_str(code) {
+        if std.bytes.of_str(CODE_ALPHABET).contains(b) { continue }
+        return false
+    }
+    true
+}
+
+/// Clamped: the numbers end up on other players' screens.
+fn Player.apply(mut p: Player, r: Report, current: u32, now: u64) {
+    p.seen = now
+    p.has_chart = r.has_chart
+    // A report sent before a new round started or after a verified final score must not overwrite it.
+    if r.round == current && p.final_ex.is_none() {
+        p.ex = std.num.min(r.ex, MAX_REPORTED)
+        p.judged = std.num.min(r.judged, MAX_REPORTED)
+        p.gauge = if !r.gauge.is_finite() || r.gauge < 0.0 { 0.0 } else if r.gauge > 100.0 { 100.0 } else { r.gauge }
+        p.done = r.done
+    }
+}
+
+fn Room.holds(room: Room, user: i64) -> bool {
+    room.players.any({ p => p.user == user })
+}
+
+fn Room.is_starting(room: Room, now: u64) -> bool {
+    if room.starts_at is .Some(at) { at > now } else { false }
+}
+
+/// Drops silent players and hands a gone host's room over. False when nobody is left.
+fn Room.prune(mut room: Room, mut user_room: Map<i64, str>, now: u64) -> bool {
+    for p in room.players {
+        if now >= p.seen + PLAYER_TIMEOUT_NS { let _ = user_room.remove(p.user) }
+    }
+    room.players.retain({ p => now < p.seen + PLAYER_TIMEOUT_NS })
+    room.settle_host()
+}
+
+fn Room.settle_host(mut room: Room) -> bool {
+    if room.players.is_empty() { return false }
+    if !room.holds(room.host) { room.host = room.players[0].user }
+    true
+}
+
+fn Rooms.new() -> Rooms {
+    Rooms { rooms: Map.new(), user_room: Map.new(), last_prune: .None }
+}
+
+fn Rooms.prune_one(mut r: Rooms, code: str, now: u64) {
+    let .Some(room) = r.rooms.remove(code) else { return }
+    if room.prune(mut r.user_room, now) { r.rooms.insert(code.clone(), move room) }
+}
+
+fn Rooms.prune(mut r: Rooms, now: u64) {
+    r.last_prune = .Some(now)
+    for code in r.rooms.keys() { r.prune_one(code, now) }
+}
+
+fn Rooms.prune_if_due(mut r: Rooms, now: u64) {
+    if r.last_prune is .Some(at) && now < at + PRUNE_GAP_NS { return }
+    r.prune(now)
+}
+
+fn Rooms.refuses(r: Rooms, code: str) -> bool {
+    r.rooms.len() >= MAX_ROOMS || r.rooms.contains(code)
+}
+
+fn Rooms.create(mut r: Rooms, code: str, user: i64, name: str, sha256: str, title: str, now: u64) fails { RoomError } {
+    // One room at a time: leaving the old one keeps a player from filling the table.
+    r.leave(user)
+    if r.refuses(code) { r.prune(now) } else { r.prune_if_due(now) }
+    if r.refuses(code) { fail RoomError.TooMany }
+    r.user_room.insert(user, code.clone())
+    r.rooms.insert(code.clone(), Room {
+        host: user,
+        sha256: sha256.clone(),
+        title: title.clone(),
+        players: [Player { user, name: name.clone(), seen: now }],
+    })
+}
+
+fn Rooms.join(mut r: Rooms, code: str, user: i64, name: str, now: u64) fails { RoomError } {
+    r.prune_if_due(now)
+    r.prune_one(code, now)
+    let at = r.index(code)?
+    if r.rooms.values_view()[at].holds(user) { return }
+    if r.rooms.values_view()[at].players.len() >= MAX_PLAYERS { fail RoomError.Full }
+    r.leave(user)
+    let known = r.rooms.modify(code, { mut room =>
+        let joined = Player { user, name: name.clone(), seen: now }
+        if room.final_scores.lookup(user) is .Some(ex) {
+            joined.final_ex = .Some(ex)
+            joined.ex = ex
+            joined.done = true
+        }
+        room.players.push(move joined)
+    })
+    if !known { fail RoomError.NotFound }
+    r.user_room.insert(user, code.clone())
+}
+
+fn Rooms.leave(mut r: Rooms, user: i64) {
+    let .Some(code) = r.user_room.remove(user) else { return }
+    let .Some(room) = r.rooms.remove(code) else { return }
+    room.players.retain({ p => p.user != user })
+    if room.settle_host() { r.rooms.insert(move code, move room) }
+}
+
+fn Rooms.index(r: Rooms, code: str) -> u64 fails { RoomError } {
+    r.rooms.index_of_opt(code) ?? fail RoomError.NotFound
+}
+
+fn Rooms.check_host(r: Rooms, code: str, user: i64) fails { RoomError } {
+    if r.rooms.values_view()[r.index(code)?].host != user { fail RoomError.NotHost }
+}
+
+fn Rooms.set_chart(mut r: Rooms, code: str, user: i64, sha256: str, title: str, now: u64) fails { RoomError } {
+    r.check_host(code, user)?
+    // Players are already loading the round's chart.
+    if r.rooms.values_view()[r.index(code)?].is_starting(now) { fail RoomError.Busy }
+    let _ = r.rooms.modify(code, { mut room =>
+        room.sha256 = sha256.clone()
+        room.title = title.clone()
+        room.starts_at = .None
+        for p in mut room.players { p.has_chart = false }
+    })
+}
+
+fn Rooms.start(mut r: Rooms, code: str, user: i64, seed: u64, now: u64) fails { RoomError } {
+    r.check_host(code, user)?
+    let at = r.index(code)?
+    if r.rooms.values_view()[at].sha256.is_empty() { fail RoomError.BadRequest }
+    // A start replaces the clock, so repeating it could keep players on the loading screen.
+    if r.rooms.values_view()[at].is_starting(now) { fail RoomError.Busy }
+    let _ = r.rooms.modify(code, { mut room =>
+        room.round += 1
+        room.round_sha256 = room.sha256.clone()
+        room.seed = seed
+        room.starts_at = .Some(now + START_DELAY_NS)
+        room.final_scores.clear()
+        for p in mut room.players {
+            p.ex = 0
+            p.judged = 0
+            p.gauge = 0.0
+            p.done = false
+            p.final_ex = .None
+        }
+    })
+}
+
+fn Rooms.report(mut r: Rooms, code: str, user: i64, report: Report, now: u64) -> RoomView fails { RoomError } {
+    r.prune_if_due(now)
+    if !r.rooms.values_view()[r.index(code)?].holds(user) { fail RoomError.NotFound }
+    let _ = r.rooms.modify(code, { mut room =>
+        let current = room.round
+        for p in mut room.players {
+            if p.user == user { p.apply(report, current, now) }
+        }
+    })
+    r.view_for(code, user, now)?
+}
+
+fn Rooms.view_for(r: Rooms, code: str, me: i64, now: u64) -> RoomView fails { RoomError } {
+    let room = r.rooms.values_view()[r.index(code)?]
+    let players = [PlayerView {
+        id: p.user.to_u32(),
+        name: p.name.clone(),
+        you: p.user == me,
+        host: p.user == room.host,
+        has_chart: p.has_chart,
+        ex: p.ex,
+        judged: p.judged,
+        gauge: p.gauge,
+        done: p.done,
+        final_ex: p.final_ex,
+    } for p in room.players]
+    // A delay, not a time: the clients' clocks are not this server's.
+    let starts_in_ms: Option<u64> = if room.starts_at is .Some(at) && at > now { .Some((at - now) / 1_000_000) } else { .None }
+    RoomView {
+        kind: "room",
+        code: code.clone(),
+        sha256: room.sha256.clone(),
+        title: room.title.clone(),
+        round: room.round,
+        seed: "${room.seed}",
+        starts_in_ms,
+        host: room.host == me,
+        players,
+    }
+}
+
+/// Only the replay check calls this. The seed ties a replay to this round and the first counts, so no old best or retry wins.
+fn Rooms.record_final(mut r: Rooms, code: str, user: i64, sha256: str, seed: u64, ex: u32) {
+    let _ = r.rooms.modify(code, { mut room =>
+        if room.round != 0 && room.round_sha256 == sha256 && room.seed == seed && room.holds(user) && !room.final_scores.contains(user) {
+            room.final_scores.insert(user, ex)
+            for p in mut room.players {
+                if p.user == user {
+                    p.final_ex = .Some(ex)
+                    p.ex = ex
+                    p.done = true
+                }
+            }
+        }
+    })
+}

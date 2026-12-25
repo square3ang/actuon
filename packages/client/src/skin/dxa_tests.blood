@@ -1,0 +1,93 @@
+namespace actuon_client.dxa
+
+struct Body { name: str, data: Vec<u8>, packed: bool = false, size: u64 = 0 }
+
+/// A version 4 archive of root files. A packed body gives its unpacked size.
+priv fn archive(files: Vec<Body>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let names: Vec<u8> = []
+    let heads: Vec<u8> = []
+    for f in files {
+        let units = (f.name.len() + 4) / 4
+        let head = Vec.zeroed_u8(44)
+        head.put_u32_le(0, names.len().to_u32())
+        head.put_u32_le(32, data.len().to_u32())
+        head.put_u32_le(36, (if f.packed { f.size } else { f.data.len() }).to_u32())
+        head.put_u32_le(40, if f.packed { f.data.len().to_u32() } else { STORED })
+        heads.push_bytes(head)
+        names.push_u16_le(units.to_u16())
+        names.push_u16_le(0)
+        for _ in 0..2 {
+            names.push_str(f.name)
+            for _ in f.name.len()..units * 4 { names.push(0) }
+        }
+        data.push_bytes(f.data)
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(b"DX")
+    out.push_u16_le(4)
+    out.push_u32_le((names.len() + heads.len() + 16).to_u32())
+    out.push_u32_le(28)
+    out.push_u32_le((28 + data.len()).to_u32())
+    out.push_u32_le(names.len().to_u32())
+    out.push_u32_le((names.len() + heads.len()).to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(data)
+    out.push_bytes(names)
+    out.push_bytes(heads)
+    let dir = Vec.zeroed_u8(16)
+    dir.put_u32_le(8, files.len().to_u32())
+    out.push_bytes(dir)
+    apply_key(mut out, DEFAULT_KEY)
+    out
+}
+
+/// For the font reader's tests.
+fn test_archive() -> Vec<u8> {
+    archive([Body { name: "f.lr2font", data: b"#S,24\n#T,0,page.png\n#R,65,0,1,2,3,4\n" }, Body { name: "page.png", data: [] }])
+}
+
+priv fn refused(move bytes: Vec<u8>) -> bool { (try members(move bytes)).is_err() }
+
+priv fn one(name: str) -> Vec<u8> { archive([Body { name: name.clone(), data: b"#S,24\n" }]) }
+
+test "an archive's stored and packed files are read back" {
+    // "abc", a copy of 9 from 3 back, then a doubled keycode for a literal 0xff.
+    let packed: Vec<u8> = b"\x0d\x00\x00\x00\x11\x00\x00\x00\xffabc\xff\x28\x02\xff\xff"
+    let got = members(archive([Body { name: "font.lr2font", data: b"#S,24\n" }, Body { name: "page.png", data: move packed, packed: true, size: 13 }]))?
+    assert got.len() == 2
+    assert got[0].name == "font.lr2font"
+    assert got[0].data.view_of() == b"#S,24\n"
+    assert got[1].name == "page.png"
+    assert got[1].data.view_of() == b"abcabcabcabc\xff"
+}
+
+test "copies one back, clear of the output and overlapping it all unpack" {
+    let packed: Vec<u8> = b"\x1b\x00\x00\x00\x1b\x00\x00\x00\xffabcd\xff\x10\x00\xff\x00\x03xyz\xff\x28\x02\xff\xff"
+    let got = members(archive([Body { name: "lz.bin", data: move packed, packed: true, size: 27 }]))?
+    assert got[0].data.view_of() == b"abcdddddddddddxyzxyzxyzxyz\xff"
+}
+
+test "bad headers, names, sizes and copies are refused" {
+    assert refused(b"not an archive at all, really")
+    assert refused(b"DX")
+    assert refused(one("../x"))
+    assert refused(one("a\\b"))
+    let version = one("a")
+    version[2] = version[2] ^ 1
+    assert refused(move version)
+    let cut = one("a")
+    cut.truncate(cut.len() - 4)
+    assert refused(move cut)
+    // A copy from before the start of the output, then one past the size it claims.
+    assert refused(archive([Body { name: "b", data: b"\x08\x00\x00\x00\x0d\x00\x00\x00\xffa\xff\x20\x05", packed: true, size: 8 }]))
+    assert refused(archive([Body { name: "b", data: b"\x03\x00\x00\x00\x0d\x00\x00\x00\xffa\xff\x20\x00", packed: true, size: 3 }]))
+}
+
+test "the number of files is bounded" {
+    let few: Vec<Body> = []
+    for _ in 0..MAX_COUNT { few.push(Body { name: "a", data: [] }) }
+    assert members(archive(few))?.len() == MAX_COUNT.to_u64()
+    few.push(Body { name: "a", data: [] })
+    assert refused(archive(few))
+}

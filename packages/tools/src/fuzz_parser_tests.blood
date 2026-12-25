@@ -1,0 +1,17 @@
+namespace actuon_tools.fuzz_parser
+
+const BMSON: str = r#"{"version":"1.0.0","info":{"title":"t","artist":"a","init_bpm":120,"level":1,"resolution":240},"lines":[{"y":0},{"y":960}],"sound_channels":[{"name":"a.wav","notes":[{"x":1,"y":240,"l":0,"c":false},{"x":2,"y":480,"l":240,"c":false}]}]}"#
+
+fn parsed_runs(mut r: std.rand.Rng, seed: Seed) -> u64 {
+    let parsed: u64 = 0
+    for _ in 0..30 { if run_once(mut r, seed).is_some() { parsed += 1 } }
+    parsed
+}
+
+test "mutated charts of both kinds reach the simulator" {
+    provide { std.sys.Host } {
+        let r = std.rand.seeded(1)
+        assert parsed_runs(mut r, Seed { bytes: std.sys.Fs.read("tests/charts/stop.bms")?, bmson: false }) > 0
+        assert parsed_runs(mut r, Seed { bytes: std.bytes.of_str(BMSON), bmson: true }) > 0
+    }
+}

@@ -1,0 +1,68 @@
+/// Clients never report scores: the score comes from re-simulating their uploaded replay with the shared core.
+namespace actuon_server
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Sqlite, Limits, SocketOptions } {
+        let args = std.os.args()
+        let first = args.get(0) ?? ""
+        if first == "--verify" { return verify_main(args) }
+        if first == "--backup" { return backup_main(args) }
+        run_server(if first.is_empty() { "127.0.0.1:8730" } else { first }, args.get(1) ?? "ir-data")
+    }
+}
+
+fn backup_main(args: Vec<str>) -> u8 needs { Sqlite, std.sys.Stdio } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: actuon-ir --backup DB COPY")
+        return 2
+    }
+    try { backup(args[1], args[2])?; 0 } catch {
+        DbError { code } => {
+            std.sys.Stdio.eprintln("backup ${args[1]}: sqlite code $code")
+            1
+        },
+    }
+}
+
+fn open_pool(ctx: Ctx, path: str) needs { Sqlite } fails { DbError } {
+    let db = Db.open(path)?
+    initialize(db)?
+    ctx.return_db(db)
+    for _ in 1..DB_CONNECTIONS { ctx.return_db(Db.open(path)?) }
+}
+
+fn run_server(addr: str, data: str) -> u8 needs { Sqlite, SocketOptions, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let ctx = Ctx.new()
+    defer Ctx.close(move ctx)
+    let listener = try {
+        std.sys.Fs.make_dir_all(data)?
+        open_pool(ctx, std.path.join(data, "ir.db"))?
+        std.sys.Net.listen(std.sys.SocketAddr.parse(addr)?, std.sys.ListenOptions { backlog: 1024 })?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("actuon-ir: $path: $kind")
+            return 1
+        },
+        DbError { code } => {
+            std.sys.Stdio.eprintln("open database: sqlite code $code")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bad address: $addr")
+            return 1
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("actuon IR on http://$addr")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        tasks.push(fork { run_plays(ctx) })
+        for _ in 0..HTTP_WORKERS { tasks.push(fork { accept_connections(listener, ctx) }) }
+        tasks.drain_with({ move task => std.tasks.Task.join_ok(move task) })
+    }
+    0
+}
+
+fn run_plays(ctx: Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try { serve_plays(ctx)? } catch { e => std.sys.Stdio.eprintln("rooms stopped: $e") }
+}

@@ -1,0 +1,449 @@
+// Follows jbms-parser's BMSONDecoder.
+namespace actuon_core
+
+/// A JSON number that may be written as a whole float, such as `240.0`, or as a string.
+@derive(Copy)
+struct JInt { v: i64 }
+
+@derive(Copy)
+struct JFloat { v: f64 }
+
+fn number_text(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let n = raw.len()
+    if n >= 2 && raw.byte(0) == '"' { raw[1..n - 1].clone() } else { raw }
+}
+
+fn bad_number(at: u64) -> std.json.Bad { std.json.Bad { at, field: .None, expected: "a number", found: .Other } }
+
+impl std.Json for JInt {
+    fn to_json(x: JInt, mut out: [u8], mut at: u64) { x.v.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> JInt fails { std.json.Bad } { JInt.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JInt fails { std.json.Bad } {
+        let start = at
+        let text = number_text(bytes, mut at, depth)?
+        let whole: Option<i64> = try std.num.parse_i64(text)
+        if whole is .Some(v) { return JInt { v } }
+        let f = std.num.parse_f64(text) ?? std.f64.NAN
+        if !(f >= -9223372036854775808.0 && f < 9223372036854775808.0) || f.trunc() != f { fail bad_number(start) }
+        JInt { v: f.to_i64() }
+    }
+    fn absent() -> JInt fails { std.json.Bad } { fail bad_number(0) }
+}
+
+impl std.Json for JFloat {
+    fn to_json(x: JFloat, mut out: [u8], mut at: u64) { x.v.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> JFloat fails { std.json.Bad } { JFloat.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JFloat fails { std.json.Bad } {
+        let start = at
+        let text = number_text(bytes, mut at, depth)?
+        JFloat { v: std.num.parse_f64(text) catch { std.Malformed { .. } => fail bad_number(start) } }
+    }
+    fn absent() -> JFloat fails { std.json.Bad } { fail bad_number(0) }
+}
+
+const J0: JInt = JInt { v: 0 }
+const F0: JFloat = JFloat { v: 0.0 }
+
+@derive(Copy, std.Json)
+struct JNote { x: JInt = J0, y: JInt = J0, l: JInt = J0, c: bool = false, t: JInt = J0, up: bool = false }
+@derive(Copy, std.Json)
+struct JMine { x: JInt = J0, y: JInt = J0, damage: JFloat = F0 }
+@derive(std.Json)
+struct JSound { name: str = "", notes: Vec<JNote> = [] }
+@derive(std.Json)
+struct JMineChannel { name: str = "", notes: Vec<JMine> = [] }
+@derive(Copy, std.Json)
+struct JBpm { y: JInt = J0, bpm: JFloat = F0 }
+@derive(Copy, std.Json)
+struct JStop { y: JInt = J0, duration: JInt = J0 }
+@derive(Copy, std.Json)
+struct JScroll { y: JInt = J0, rate: JFloat = JFloat { v: 1.0 } }
+@derive(Copy, std.Json)
+struct JLine { y: JInt = J0 }
+@derive(std.Json)
+struct JBgaHeader { id: JInt = J0, name: str = "" }
+@derive(Copy, std.Json)
+struct JBgaEvent { y: JInt = J0, id: JInt = J0 }
+@derive(std.Json)
+struct JBga {
+    bga_header: Vec<JBgaHeader> = []
+    bga_events: Vec<JBgaEvent> = []
+    layer_events: Vec<JBgaEvent> = []
+    poor_events: Vec<JBgaEvent> = []
+}
+@derive(std.Json)
+struct JInfo {
+    title: str = ""
+    subtitle: str = ""
+    artist: str = ""
+    subartists: Vec<str> = []
+    genre: str = ""
+    mode_hint: str = "beat-7k"
+    chart_name: str = ""
+    level: JInt = J0
+    init_bpm: JFloat = F0
+    judge_rank: JFloat = JFloat { v: 100.0 }
+    total: JFloat = JFloat { v: 100.0 }
+    back_image: str = ""
+    eyecatch_image: str = ""
+    banner_image: str = ""
+    preview_music: str = ""
+    resolution: JInt = JInt { v: 240 }
+    ln_type: JInt = J0
+}
+@derive(std.Json)
+struct JRoot {
+    info: JInfo = JInfo {}
+    lines: Vec<JLine> = []
+    bpm_events: Vec<JBpm> = []
+    stop_events: Vec<JStop> = []
+    scroll_events: Vec<JScroll> = []
+    sound_channels: Vec<JSound> = []
+    key_channels: Vec<JMineChannel> = []
+    mine_channels: Vec<JMineChannel> = []
+    bga: JBga = JBga {}
+}
+
+@derive(Copy)
+struct PulsePoint { y: i64, time: f64, micro: i64, bpm: f64, stop: i64 = 0, scroll: f64 = 1.0, bar: bool = false }
+
+/// The first point is y 0, below every point made after it.
+struct PulseMap { res: f64, items: Vec<PulsePoint> }
+
+fn PulseMap.lower(m: PulseMap, y: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = m.items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.items[mid].y < y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Index 0 when no point sits at `y`.
+fn PulseMap.find(m: PulseMap, y: i64) -> u64 {
+    let i = m.lower(y)
+    if i < m.items.len() && m.items[i].y == y { i } else { 0 }
+}
+
+fn PulseMap.micro(m: PulseMap, y: i64) -> i64 { m.items[m.find(y)].micro }
+
+fn point_above(lo: PulsePoint, y: i64, res: f64) -> PulsePoint {
+    let time = lo.time + lo.stop.to_f64() + 240000000.0 * ((y - lo.y).to_f64() / res) / lo.bpm
+    PulsePoint { y, time, micro: trunc_micro(time), bpm: lo.bpm, scroll: lo.scroll }
+}
+
+/// Tempo events come in ascending order, so a new point always goes last.
+fn PulseMap.point(mut m: PulseMap, y: i64) -> u64 {
+    let last = m.items[m.items.len() - 1]
+    if y > last.y { m.items.push(point_above(last, y, m.res)) }
+    m.find(y)
+}
+
+/// Adds every y at once: one insert per y would take minutes on a hostile file of reversed positions.
+fn PulseMap.add_all(mut m: PulseMap, move ys: Vec<i64>) {
+    ys.sort_unstable()
+    let old = std.mem.take(mut m.items)
+    let merged: Vec<PulsePoint> = Vec.with_capacity(old.len() + ys.len())
+    merged.push(old[0])
+    let i: u64 = 1
+    for y in ys {
+        while i < old.len() && old[i].y <= y {
+            merged.push(old[i])
+            i += 1
+        }
+        let lo = merged[merged.len() - 1]
+        // Negative y has no point of its own; duplicates land on the point already there.
+        if lo.y < y { merged.push(point_above(lo, y, m.res)) }
+    }
+    while i < old.len() {
+        merged.push(old[i])
+        i += 1
+    }
+    m.items = merged
+}
+
+/// Real charts, keysounds included, hold a few ten thousand.
+const MAX_BMSON_NOTES: u64 = 262144
+
+/// Takes `y..=end` on a lane holding each placed y with its LN end; false when a note is there. Nothing else lands inside an LN, so only the y just below can hold another.
+fn take_span(mut taken: SortedMap<i64, i64>, y: i64, end: i64) -> bool {
+    let pos = taken.lower(y)
+    let above = taken.at(pos)
+    if above is .Some(e) && (e.0 == y || (end > y && e.0 <= end)) { return false }
+    if taken.before(pos) is .Some(p) && taken.at(p) is .Some(below) && y <= below.1 { return false }
+    taken.set(y, end)
+    if end > y { taken.set(end, end) }
+    true
+}
+
+/// The lane of a 1-based BMSON x, or `.None` for a background sound.
+fn bmson_lane(x: i64, mode: Mode) -> Option<u8> {
+    if x <= 0 || x > 16 { return .None }
+    let i = x.to_u8() - 1
+    let lane: u8 = match mode {
+        .Beat5 | .Beat10 if i % 8 == 5 || i % 8 == 6 => return .None,
+        .Beat5 | .Beat10 => i / 8 * 6 + (if i % 8 == 7 { 5 } else { i % 8 }),
+        _ => i,
+    }
+    if lane < mode.keys() { .Some(lane) } else { .None }
+}
+
+@derive(Copy)
+struct Placed { y: i64, note: Note }
+
+@derive(Copy)
+struct ReleaseSound { wav: i32, start: i64, dur: i64 }
+
+struct BmsonNotes {
+    taken: Vec<SortedMap<i64, i64>>
+    placed: Vec<Placed> = []
+    /// Per lane, the sound an `up` note gives the LN end at its y.
+    ups: Vec<SortedMap<i64, ReleaseSound>>
+}
+
+pub fn parse_bmson(data: [u8]) -> Chart fails { ParseError } {
+    let root: JRoot = std.json.decode_bytes(data) catch { std.json.Bad { .. } => fail .BadJson }
+    let note_count: u64 = 0
+    for c in root.sound_channels { note_count += c.notes.len() }
+    for c in root.key_channels { note_count += c.notes.len() }
+    for c in root.mine_channels { note_count += c.notes.len() }
+    if note_count > MAX_BMSON_NOTES { fail .TooBig }
+    if !valid_bpm(root.info.init_bpm.v) { fail .NoBpm }
+
+    let chart = bmson_header(root.info)
+    chart.sha256 = std.enc.hex_str(std.crypto.sha256(data))
+    let map = PulseMap { res: if root.info.resolution.v > 0 { root.info.resolution.v.to_f64() * 4.0 } else { 960.0 }, items: [] }
+    map.items.push(PulsePoint { y: 0, time: 0.0, micro: 0, bpm: chart.bpm })
+    chart.has_stop = bmson_tempo(mut map, mut root)
+    map.add_all(bmson_positions(root, note_count))
+    for l in root.lines {
+        let i = map.find(l.y.v)
+        map.items[i].bar = true
+    }
+
+    let out = BmsonNotes {
+        taken: Vec.from_fn(MAX_LANES) { _ => SortedMap.new() },
+        ups: Vec.from_fn(MAX_LANES) { _ => SortedMap.new() },
+    }
+    for channel in mut root.sound_channels { sound_channel(mut chart, mut out, map, mut channel, root.info.ln_type.v) }
+    for channel in root.key_channels {
+        let wav = chart.wavs.len().to_i32()
+        chart.wavs.push(channel.name.clone())
+        for n in channel.notes {
+            if bmson_lane(n.x.v, chart.mode) is .Some(lane) { chart.hidden.push(Hidden { time_us: map.micro(n.y.v), wav, lane }) }
+        }
+    }
+    for channel in root.mine_channels {
+        let wav = chart.wavs.len().to_i32()
+        chart.wavs.push(channel.name.clone())
+        for n in channel.notes {
+            let .Some(lane) = bmson_lane(n.x.v, chart.mode) else { continue }
+            if !take_span(mut out.taken[lane], n.y.v, n.y.v) { continue }
+            let damage: f32 = if n.damage.v > 0.0 && n.damage.v <= std.f32.MAX.to_f64() { n.damage.v.to_f32() } else { 0.0 }
+            out.placed.push(Placed { y: n.y.v, note: Note { time_us: map.micro(n.y.v), wav, lane, kind: .Mine, damage } })
+            chart.has_mine = true
+        }
+    }
+    bmson_bga(mut chart, map, root.bga)
+    bmson_timelines(mut chart, map)
+    pair_notes(mut chart, mut out, map)
+
+    // BMSON total is a percentage of the default gauge rate.
+    let total = default_total(chart.total_notes)
+    chart.total = if root.info.total.v > 0.0 { root.info.total.v / 100.0 * total } else { total }
+    chart.total_defined = true
+    finish_chart(mut chart)
+    chart
+}
+
+fn bmson_header(info: JInfo) -> Chart {
+    let mode: Mode = match info.mode_hint {
+        "beat-5k" => .Beat5,
+        "beat-10k" => .Beat10,
+        "beat-14k" => .Beat14,
+        "popn-9k" => .Popn9,
+        _ => .Beat7,
+    }
+    let subtitle = info.subtitle.clone()
+    if !info.chart_name.is_empty() {
+        if !subtitle.is_empty() { subtitle.push(" ") }
+        subtitle.push("[${info.chart_name}]")
+    }
+    let rank = info.judge_rank.v
+    Chart {
+        title: info.title.clone(),
+        subtitle,
+        artist: info.artist.clone(),
+        subartist: std.text.join(info.subartists, ","),
+        genre: info.genre.clone(),
+        playlevel: "${info.level.v}",
+        banner: info.banner_image.clone(),
+        backbmp: info.back_image.clone(),
+        stagefile: info.eyecatch_image.clone(),
+        preview: info.preview_music.clone(),
+        bpm: info.init_bpm.v,
+        judgerank: if rank >= 0.0 && rank < 5.0 { RANK_PERCENT[rank.to_u64()] } else if rank >= 5.0 && rank < 100000.0 { rank.to_i32() } else { 100 },
+        mode,
+        is_pms: mode == .Popn9,
+    }
+}
+
+/// Places scroll, BPM and stop events in y order, in that order at one y; true when one is a stop.
+fn bmson_tempo(mut map: PulseMap, mut root: JRoot) -> bool {
+    root.bpm_events.sort_by_key { e => e.y.v }
+    root.stop_events.sort_by_key { e => e.y.v }
+    root.scroll_events.sort_by_key { e => e.y.v }
+    let ib: u64 = 0
+    let ist: u64 = 0
+    let isc: u64 = 0
+    let stopped = false
+    while true {
+        let has_b = ib < root.bpm_events.len()
+        let has_st = ist < root.stop_events.len()
+        let has_sc = isc < root.scroll_events.len()
+        if !has_b && !has_st && !has_sc { break }
+        let by = if has_b { root.bpm_events[ib].y.v } else { std.i64.MAX }
+        let sty = if has_st { root.stop_events[ist].y.v } else { std.i64.MAX }
+        let scy = if has_sc { root.scroll_events[isc].y.v } else { std.i64.MAX }
+        if has_sc && (!has_st || scy <= sty) && (!has_b || scy <= by) {
+            let i = map.point(scy)
+            map.items[i].scroll = root.scroll_events[isc].rate.v
+            isc += 1
+        } else if has_b && (!has_st || by <= sty) {
+            let bpm = root.bpm_events[ib].bpm.v
+            if valid_bpm(bpm) {
+                let i = map.point(by)
+                map.items[i].bpm = bpm
+            }
+            ib += 1
+        } else {
+            let duration = root.stop_events[ist].duration.v
+            if duration >= 0 {
+                let i = map.point(sty)
+                map.items[i].stop = trunc_micro(240000000.0 * duration.to_f64() / (map.items[i].bpm * map.res))
+                stopped = true
+            }
+            ist += 1
+        }
+    }
+    stopped
+}
+
+fn bmson_positions(root: JRoot, note_count: u64) -> Vec<i64> {
+    let ys: Vec<i64> = Vec.with_capacity(root.lines.len() + note_count * 2)
+    for l in root.lines { ys.push(l.y.v) }
+    for c in root.sound_channels {
+        for n in c.notes {
+            ys.push(n.y.v)
+            if n.l.v != 0 && (try n.y.v.checked_add(n.l.v)) is .Ok(end) { ys.push(end) }
+        }
+    }
+    for c in root.key_channels { for n in c.notes { ys.push(n.y.v) } }
+    for c in root.mine_channels { for n in c.notes { ys.push(n.y.v) } }
+    for e in root.bga.bga_events { ys.push(e.y.v) }
+    for e in root.bga.layer_events { ys.push(e.y.v) }
+    for e in root.bga.poor_events { ys.push(e.y.v) }
+    ys
+}
+
+fn sound_channel(mut chart: Chart, mut out: BmsonNotes, map: PulseMap, mut channel: JSound, ln_mode: i64) {
+    let wav = chart.wavs.len().to_i32()
+    chart.wavs.push(channel.name.clone())
+    channel.notes.sort_by_key { n => n.y.v }
+    let start: i64 = 0
+    let later: u64 = 0
+    for n in channel.notes {
+        let y = n.y.v
+        let end = y.checked_add(n.l.v) catch { std.Overflow { .. } => continue }
+        while later < channel.notes.len() && channel.notes[later].y.v <= y { later += 1 }
+        if !n.c { start = 0 }
+        let time_us = map.micro(y)
+        // saturate: hostile y/bpm push micro near i64 limits, and offsets add up per note
+        let dur: i64 = if later < channel.notes.len() && channel.notes[later].c { map.micro(channel.notes[later].y.v).saturating_sub(time_us) } else { 0 }
+        let free = false
+        if bmson_lane(n.x.v, chart.mode) is .Some(lane) {
+            if n.up {
+                out.ups[lane].set(y, ReleaseSound { wav, start, dur })
+                free = true
+            } else {
+                let held = n.l.v > 0
+                free = take_span(mut out.taken[lane], y, if held { end } else { y })
+                if free {
+                    let ln_type: LnType = match if n.t.v >= 1 && n.t.v <= 3 { n.t.v } else { ln_mode } {
+                        2 if held => .Cn,
+                        3 if held => .Hcn,
+                        _ => .Ln,
+                    }
+                    let ln_open = held && n.t.v == 0 && ln_mode == 0
+                    let kind: NoteKind = if held { .LnStart } else { .Normal }
+                    out.placed.push(Placed { y, note: Note { time_us, wav, lane, kind, ln_type, ln_open, wav_start_us: start, wav_dur_us: dur } })
+                    if held {
+                        out.placed.push(Placed { y: end, note: Note { time_us: map.micro(end), wav: -2, lane, kind: .LnEnd, ln_type, ln_open } })
+                        chart.has_ln = true
+                    }
+                }
+            }
+        }
+        if !free { chart.bg.push(BgSound { time_us, wav, wav_start_us: start, wav_dur_us: dur }) }
+        start = start.saturating_add(dur)
+    }
+}
+
+fn bmson_bga(mut chart: Chart, map: PulseMap, bga: JBga) {
+    let ids: std.BTreeMap<i64, i32> = std.BTreeMap.new()
+    for h in bga.bga_header {
+        ids.insert(h.id.v, chart.bmps.len().to_i32())
+        chart.bmps.push(h.name.clone())
+    }
+    for e in bga.bga_events { chart.bga.push(BgaEvent { time_us: map.micro(e.y.v), id: ids.get_cloned(e.id.v) ?? -1, layer: .Base }) }
+    for e in bga.layer_events { chart.bga.push(BgaEvent { time_us: map.micro(e.y.v), id: ids.get_cloned(e.id.v) ?? -1, layer: .Layer }) }
+    for e in bga.poor_events { chart.bga.push(BgaEvent { time_us: map.micro(e.y.v), id: ids.get_cloned(e.id.v) ?? -1, layer: .Poor }) }
+}
+
+fn bmson_timelines(mut chart: Chart, map: PulseMap) {
+    let y = 0.0
+    chart.min_bpm = chart.bpm
+    chart.max_bpm = chart.bpm
+    for i in 0..map.items.len() {
+        let p = map.items[i]
+        if i > 0 { y += (p.y - map.items[i - 1].y).to_f64() / map.res * map.items[i - 1].scroll }
+        chart.timelines.push(Timeline { time_us: p.micro, y, section: p.y.to_f64() / map.res, bpm: p.bpm, stop_us: p.stop, scroll: p.scroll, speed: 1.0, bar: p.bar })
+        chart.min_bpm = std.f64.min(chart.min_bpm, p.bpm)
+        chart.max_bpm = std.f64.max(chart.max_bpm, p.bpm)
+    }
+}
+
+fn pair_notes(mut chart: Chart, mut out: BmsonNotes, map: PulseMap) {
+    out.placed.sort_by { a, b => if a.y != b.y { a.y.cmp(b.y) } else { a.note.lane.cmp(b.note.lane) } }
+    let open = [-1i32; 18]
+    for p in out.placed {
+        let n = p.note
+        let index = chart.notes.len().to_i32()
+        let at = map.find(p.y)
+        n.y = if map.items[at].y == p.y { chart.timelines[at].y } else { 0.0 }
+        match n.kind {
+            .LnStart => {
+                open[n.lane] = index
+                chart.total_notes += 1
+            }
+            .LnEnd => {
+                if open[n.lane] >= 0 {
+                    n.pair = open[n.lane]
+                    chart.notes[n.pair.to_u64()].pair = index
+                    open[n.lane] = -1
+                }
+                if n.ln_type != .Ln { chart.total_notes += 1 }
+                if out.ups[n.lane].get(p.y) is .Some(u) {
+                    n.wav = u.wav
+                    n.wav_start_us = u.start
+                    n.wav_dur_us = u.dur
+                }
+            }
+            .Normal => chart.total_notes += 1,
+            .Mine => {}
+        }
+        chart.notes.push(n)
+    }
+}

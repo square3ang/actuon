@@ -1,0 +1,26 @@
+namespace actuon_tools.mkreplay
+
+fn perfect_events(chart: actuon_core.Chart) -> Vec<actuon_core.Event> {
+    let events: Vec<actuon_core.Event> = []
+    for n in chart.notes {
+        if n.kind == .Mine { continue }
+        events.push(actuon_core.Event { time_us: n.time_us, lane: n.lane, down: n.kind != .LnEnd })
+        if n.kind == .Normal { events.push(actuon_core.Event { time_us: n.time_us + 1000, lane: n.lane, down: false }) }
+    }
+    events.sort_by_key { e => e.time_us }
+    events
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, actuon_core.ParseError } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: mkreplay <chart> <replay> [seed]")
+        return 2
+    }
+    let chart = actuon_core.parse_bms(std.sys.Fs.read(args[0])?, false, actuon_core.ParseOptions {})?
+    let seed = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 0 }
+    let replay = actuon_core.Replay { sha256: chart.sha256.clone(), seed, bms_random: chart.random.clone(), events: perfect_events(chart) }
+    std.sys.Fs.write(args[1], actuon_core.encode_replay(replay))?
+    std.sys.Stdio.eprintln("${chart.sha256} ${chart.total_notes} notes")
+    0
+}

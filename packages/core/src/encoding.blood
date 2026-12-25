@@ -1,0 +1,127 @@
+namespace actuon_core
+
+@derive(Copy, Eq, Show)
+pub enum Encoding { Utf8, Utf16Le, Utf16Be, EucKr, Sjis }
+
+const UTF8_BOM: [u8; 3] = b"\xEF\xBB\xBF"
+
+fn cp932_at(lead: u8, trail: u8) -> u16 {
+    if lead < 0x81 || lead > 0xFC || trail < 0x40 || trail > 0xFC { return 0 }
+    CP932[(lead - 0x81).to_u64() * 189 + (trail - 0x40).to_u64()]
+}
+
+fn cp949_at(lead: u8, trail: u8) -> u16 {
+    if lead < 0x81 || lead > 0xFE || trail < 0x41 || trail > 0xFE { return 0 }
+    CP949[(lead - 0x81).to_u64() * 190 + (trail - 0x41).to_u64()]
+}
+
+fn is_strict_euc_kr(bytes: [u8], truncated: bool) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        i = std.bytes.find_non_ascii(bytes, i, n)
+        if i >= n { return true }
+        // a truncated sample may cut a character in half
+        if i + 1 >= n { return truncated }
+        let c = bytes[i]
+        let t = bytes[i + 1]
+        if c < 0xA1 || c > 0xFE || t < 0xA1 || t > 0xFE || cp949_at(c, t) == 0 { return false }
+        i += 2
+    }
+    true
+}
+
+/// beatoraja's order (EUC-KR before MS932), after UTF-8, which legacy text almost never passes as.
+pub fn detect_encoding(bytes: [u8]) -> Encoding {
+    if bytes.starts_with(UTF8_BOM) { return .Utf8 }
+    if bytes.starts_with(b"\xFF\xFE") { return .Utf16Le }
+    if bytes.starts_with(b"\xFE\xFF") { return .Utf16Be }
+    let size = std.num.min<u64>(bytes.len(), 65536)
+    let sample = bytes[0..size]
+    let truncated = size < bytes.len()
+    let first = std.bytes.find_non_ascii(sample, 0, size)
+    if first == size { return .Utf8 }
+    let end = size
+    // a truncated sample may split a UTF-8 sequence
+    if truncated {
+        let back: u64 = 0
+        while back < 3 && end > first && sample[end - 1] & 0xC0 == 0x80 {
+            end -= 1
+            back += 1
+        }
+        if end > first && sample[end - 1] >= 0xC0 { end -= 1 }
+    }
+    if std.bytes.is_valid_utf8(sample[first..end]) { return .Utf8 }
+    if is_strict_euc_kr(sample[first..size], truncated) { return .EucKr }
+    .Sjis
+}
+
+fn repair_utf8(src: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < src.len() {
+        let n = std.bytes.utf8_step(src, i) ?? 0
+        if n == 0 {
+            let _ = out.push_scalar(0xFFFD)
+            i += 1
+        } else {
+            out.push_bytes(src[i..i + n])
+            i += n
+        }
+    }
+}
+
+fn utf16_unit(bytes: [u8], i: u64, enc: Encoding) -> u32 {
+    let a = bytes[i].to_u32()
+    let b = bytes[i + 1].to_u32()
+    if enc == .Utf16Le { a | b << 8 } else { a << 8 | b }
+}
+
+fn decode_utf16(bytes: [u8], enc: Encoding, mut out: std.bytes.Bytes) {
+    let i: u64 = 2
+    while i + 1 < bytes.len() {
+        let u = utf16_unit(bytes, i, enc)
+        i += 2
+        if u >= 0xD800 && u < 0xE000 {
+            let low: u32 = if u < 0xDC00 && i + 1 < bytes.len() { utf16_unit(bytes, i, enc) } else { 0 }
+            if low >= 0xDC00 && low < 0xE000 {
+                u = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            } else {
+                u = 0xFFFD
+            }
+        }
+        let _ = out.push_scalar(u)
+    }
+}
+
+fn decode_double_byte(bytes: [u8], enc: Encoding, mut out: std.bytes.Bytes) {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c < 0x80 {
+            let end = std.bytes.find_non_ascii(bytes, i, n)
+            out.push_bytes(bytes[i..end])
+            i = end
+        } else if enc == .Sjis && c >= 0xA1 && c <= 0xDF {
+            // half-width katakana
+            let _ = out.push_scalar(0xFF61 + (c - 0xA1).to_u32())
+            i += 1
+        } else {
+            let u: u16 = if i + 1 >= n { 0 } else if enc == .Sjis { cp932_at(c, bytes[i + 1]) } else { cp949_at(c, bytes[i + 1]) }
+            let _ = out.push_scalar(if u == 0 { 0xFFFD } else { u.to_u32() })
+            i += if u == 0 { 1 } else { 2 }
+        }
+    }
+}
+
+pub fn decode_text(bytes: [u8], enc: Encoding) -> str {
+    let src = if enc == .Utf8 && bytes.starts_with(UTF8_BOM) { bytes[3..bytes.len()] } else { bytes[0..bytes.len()] }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 16)
+    match enc {
+        .Utf8 => repair_utf8(src, mut out),
+        .Utf16Le | .Utf16Be => decode_utf16(src, enc, mut out),
+        .EucKr | .Sjis => decode_double_byte(src, enc, mut out),
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
