@@ -11,7 +11,7 @@ The next-generation BMS player.
 
 [![CI](https://github.com/square3ang/actuon/actions/workflows/ci.yml/badge.svg)](https://github.com/square3ang/actuon/actions/workflows/ci.yml)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-489CFF)](LICENSE)
-[![Blood 0.0.22](https://img.shields.io/badge/blood-0.0.22-5C6A86)](https://github.com/anomalyco/blood)
+[![Blood 0.0.23](https://img.shields.io/badge/blood-0.0.23-5C6A86)](https://github.com/anomalyco/blood)
 
 [Quick start](#quick-start) · [Controls](#controls) · [Features](#features) · [Docs](#documents)
 
@@ -59,7 +59,7 @@ Download the package for your OS from [Releases](https://github.com/square3ang/a
 1. Press <kbd>F10</kbd> for settings and add a library folder. Charts are scanned in the background.
 2. <kbd>Enter</kbd> opens a folder or starts a chart. <kbd>Esc</kbd> leaves play.
 
-To build from source, you need [Blood 0.0.22](https://github.com/anomalyco/blood) and these libraries: SDL3 3.4 or newer, SDL3_ttf, PortAudio, SQLite, Lua 5.4,
+To build from source, you need [Blood 0.0.23](https://github.com/anomalyco/blood) and these libraries: SDL3 3.4 or newer, SDL3_ttf, PortAudio, SQLite, Lua 5.4,
 libarchive, libcurl and FFmpeg (avformat, avcodec, avfilter, avutil, swscale). Linux also needs Vulkan and ALSA (libasound).
 On Arch Linux, install `lua54` and pass `CPATH=/usr/include/lua5.4`.
 

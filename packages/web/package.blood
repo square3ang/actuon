@@ -2,6 +2,7 @@ Package {
     name: "actuon_web"
     entry: "actuon_web.main"
     deps: [
+        Dep { name: "html", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

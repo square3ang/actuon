@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.22
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - name: Build release binaries
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.22
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
@@ -111,7 +111,7 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
-          pwsh -File "$env:RUNNER_TEMP\install.ps1" -Version 0.0.22
+          pwsh -File "$env:RUNNER_TEMP\install.ps1" -Version 0.0.23
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Build Windows binary
