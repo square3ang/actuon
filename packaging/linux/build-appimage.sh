@@ -15,6 +15,9 @@ install -Dm644 LICENSE "$appdir/usr/share/licenses/actuon/LICENSE"
 install -Dm644 assets/fonts/LICENSE-SUITE.txt "$appdir/usr/share/licenses/actuon/LICENSE-SUITE.txt"
 install -Dm644 assets/fonts/LICENSE-NotoCJK.txt "$appdir/usr/share/licenses/actuon/LICENSE-NotoCJK.txt"
 install -Dm644 docs/licenses.md "$appdir/usr/share/licenses/actuon/licenses.md"
-# linuxdeploy's bundled strip cannot read .relr.dyn.
-NO_STRIP=1 linuxdeploy --appdir "$appdir" --output appimage
+# linuxdeploy's bundled strip cannot read .relr.dyn, and its patchelf breaks libleancrypto.so.1.9.
+if [ -e /usr/lib/libleancrypto.so.1.9 ]; then
+    install -Dm755 "$(readlink -f /usr/lib/libleancrypto.so.1.9)" "$appdir/usr/lib/libleancrypto.so.1.9"
+fi
+NO_STRIP=1 linuxdeploy --appdir "$appdir" --exclude-library 'libleancrypto.so*' --output appimage
 test -s ./actuon-x86_64.AppImage
