@@ -592,7 +592,12 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                     a.view = .Some(move v)
                 }
                 a.draw_play_board()
-                if a.pause.open { a.draw_pause() }
+                if a.pause.open {
+                    a.draw_pause()
+                } else if s.can_skip() {
+                    let key = a.guide_key(a.cfg.start_select[0], "ENTER")
+                    a.g.text_centered(a.g.fill("{s}: SKIP", [key]), a.g.w / 2.0, a.g.h * 0.5, a.g.scaled(28.0), WHITE)
+                }
                 if a.retrying {
                     a.retrying = false
                     a.pause = PauseState {}

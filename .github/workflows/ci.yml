@@ -21,6 +21,7 @@ jobs:
         run: |
           curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test packages/core packages/tools packages/server packages/web packages/client
       - run: node tests/site_lang.mjs
@@ -30,6 +31,7 @@ jobs:
           blood build actuon_tools.chartdump.main --release -o out/chartdump
           blood build actuon_tools.mkreplay.main --release -o out/mkreplay
           blood build actuon_tools.fuzz_parser.main --release -o out/fuzz_parser
+          blood build actuon_tools.release_sign.main --release -o out/release_sign
           blood build actuon_server.main --release -o out/actuon-ir
           blood build actuon_web.main --release -o out/actuon-web
           blood build actuon_client.main --release -o out/actuon
