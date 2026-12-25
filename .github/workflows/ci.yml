@@ -8,20 +8,15 @@ on:
 permissions: { contents: read }
 jobs:
   blood:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    container: archlinux:latest
     steps:
-      - uses: actions/checkout@v4
       - name: Install native deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang pkg-config libsqlite3-dev libarchive-dev liblua5.4-dev \
-            libsdl3-dev libsdl3-ttf-dev portaudio19-dev libasound2-dev \
-            libvulkan-dev libcurl4-openssl-dev \
-            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libavfilter-dev \
-            python3 rclone
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+          pacman -Syu --noconfirm git clang pkgconf sqlite libarchive lua portaudio \
+            sdl3 sdl3_ttf alsa-lib vulkan-headers vulkan-icd-loader curl ffmpeg \
+            python rclone nodejs base-devel
+      - uses: actions/checkout@v4
       - name: Install Blood toolchain
         run: |
           curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
