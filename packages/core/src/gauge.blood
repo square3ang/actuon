@@ -1,0 +1,99 @@
+// LR2 gauges ported from lr2oraja-endlessdream's GrooveGauge (GPLv3); f32 so the rounding matches.
+namespace actuon_core
+
+@derive(Copy, Eq, Ord, Show, std.arena.Ordinal)
+pub enum GaugeType { AssistEasy, Easy, Normal, Hard, ExHard, Hazard, Class, ExClass, ExHardClass }
+
+pub const GAUGE_COUNT: u64 = 9
+
+@derive(Copy)
+enum GaugeModifier { None, Total, ModifyDamage }
+
+@derive(Copy)
+struct GaugeRule {
+    modifier: GaugeModifier
+    min: f32
+    init: f32
+    border: f32
+    death: f32
+    value: [f32; 6]
+    /// Below this value damage is multiplied by `guts_rate`.
+    guts_below: f32 = 0.0
+    guts_rate: f32 = 1.0
+    clear: Clear
+}
+
+const GAUGE_RULES: [GaugeRule; 9] = [
+    GaugeRule { modifier: .Total, min: 2.0, init: 20.0, border: 60.0, death: 0.0, value: [1.2, 1.2, 0.6, -3.2, -4.8, -1.6], clear: .LightAssistEasy },
+    GaugeRule { modifier: .Total, min: 2.0, init: 20.0, border: 80.0, death: 0.0, value: [1.2, 1.2, 0.6, -3.2, -4.8, -1.6], clear: .Easy },
+    GaugeRule { modifier: .Total, min: 2.0, init: 20.0, border: 80.0, death: 0.0, value: [1.0, 1.0, 0.5, -4.0, -6.0, -2.0], clear: .Normal },
+    GaugeRule { modifier: .ModifyDamage, min: 0.0, init: 100.0, border: 0.0, death: 2.0, value: [0.1, 0.1, 0.05, -6.0, -10.0, -2.0], guts_below: 32.0, guts_rate: 0.6, clear: .Hard },
+    GaugeRule { modifier: .ModifyDamage, min: 0.0, init: 100.0, border: 0.0, death: 2.0, value: [0.1, 0.1, 0.05, -12.0, -20.0, -2.0], clear: .ExHard },
+    GaugeRule { modifier: .None, min: 0.0, init: 100.0, border: 0.0, death: 2.0, value: [0.15, 0.06, 0.0, -100.0, -100.0, -10.0], clear: .FullCombo },
+    GaugeRule { modifier: .None, min: 0.0, init: 100.0, border: 0.0, death: 2.0, value: [0.1, 0.1, 0.05, -2.0, -3.0, -2.0], guts_below: 32.0, guts_rate: 0.6, clear: .Normal },
+    GaugeRule { modifier: .None, min: 0.0, init: 100.0, border: 0.0, death: 2.0, value: [0.1, 0.1, 0.05, -6.0, -10.0, -2.0], guts_below: 32.0, guts_rate: 0.6, clear: .Hard },
+    GaugeRule { modifier: .None, min: 0.0, init: 100.0, border: 0.0, death: 2.0, value: [0.1, 0.1, 0.05, -12.0, -20.0, -2.0], clear: .ExHard },
+]
+
+fn damage_rate(total: f64, notes: u32) -> f32 {
+    let by_total = (10.0 / std.f64.min(10.0, std.f64.max(1.0, (total / 16.0).floor() - 5.0))).to_f32()
+    let n = notes.to_f32()
+    let by_notes: f32 = if notes <= 20 {
+        10.0
+    } else if notes < 30 {
+        8.0 + 0.2 * (30.0 - n)
+    } else if notes < 60 {
+        5.0 + 0.2 * (60.0 - n) / 3.0
+    } else if notes < 125 {
+        4.0 + (125.0 - n) / 65.0
+    } else if notes < 250 {
+        3.0 + 0.008 * (250.0 - n)
+    } else if notes < 500 {
+        2.0 + 0.004 * (500.0 - n)
+    } else if notes < 1000 {
+        1.0 + 0.002 * (1000.0 - n)
+    } else {
+        1.0
+    }
+    std.f32.max(by_total, by_notes)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Gauge {
+    pub value: f32
+    pub kind: GaugeType
+    pub inc: [f32; 6]
+}
+
+pub fn Gauge.new(kind: GaugeType, total: f64, notes: u32) -> Gauge {
+    let rule = GAUGE_RULES[kind.index()]
+    let inc = rule.value
+    for i in 0..6u64 {
+        let v = inc[i]
+        inc[i] = match rule.modifier {
+            .Total if v > 0.0 => (v.to_f64() * total / std.num.max<u32>(notes, 1).to_f64()).to_f32(),
+            .ModifyDamage if v < 0.0 => v * damage_rate(total, notes),
+            _ => v,
+        }
+    }
+    Gauge { value: rule.init, kind, inc }
+}
+
+pub fn Gauge.set(mut g: Gauge, v: f32) {
+    if g.value <= 0.0 { return }
+    let death = GAUGE_RULES[g.kind.index()].death
+    g.value = std.f32.clamp(v, GAUGE_RULES[g.kind.index()].min, 100.0)
+    if g.value < death { g.value = 0.0 }
+}
+
+pub fn Gauge.update(mut g: Gauge, judge: u8, rate: f32) {
+    let inc = g.inc[judge] * rate
+    if inc < 0.0 && g.value < GAUGE_RULES[g.kind.index()].guts_below { inc *= GAUGE_RULES[g.kind.index()].guts_rate }
+    g.set(g.value + inc)
+}
+
+pub fn Gauge.qualified(g: Gauge) -> bool {
+    g.value > 0.0 && g.value >= GAUGE_RULES[g.kind.index()].border
+}
+
+pub fn GaugeType.clear(kind: GaugeType) -> Clear { GAUGE_RULES[kind.index()].clear }

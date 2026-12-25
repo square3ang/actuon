@@ -1,0 +1,86 @@
+namespace actuon_core
+
+const CHUNK_MAX: u64 = 512
+
+/// Ordered keys in chunks, so a hostile file of reversed positions costs a short move per insert, and one in order only appends.
+struct SortedMap<K, V> { chunks: Vec<Vec<(K, V)>>, len: u64 }
+
+@derive(Copy)
+struct Pos { chunk: u64, at: u64 }
+
+fn SortedMap.new<K, V>() -> SortedMap<K, V> { SortedMap { chunks: [], len: 0 } }
+
+/// The first entry at or above `key`; `at` gives `.None` past the end.
+fn SortedMap.lower<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, key: K) -> Pos {
+    let n = m.chunks.len()
+    if n == 0 || m.chunks[n - 1][m.chunks[n - 1].len() - 1].0 < key { return Pos { chunk: n, at: 0 } }
+    let lo: u64 = 0
+    let hi = n - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.chunks[mid][m.chunks[mid].len() - 1].0 < key { lo = mid + 1 } else { hi = mid }
+    }
+    let from: u64 = 0
+    let to = m.chunks[lo].len()
+    while from < to {
+        let mid = (from + to) / 2
+        if m.chunks[lo][mid].0 < key { from = mid + 1 } else { to = mid }
+    }
+    Pos { chunk: lo, at: from }
+}
+
+fn SortedMap.at<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, p: Pos) -> Option<(K, V)> {
+    if p.chunk < m.chunks.len() { .Some(m.chunks[p.chunk][p.at]) } else { .None }
+}
+
+fn SortedMap.get<K: std.Ord + std.Eq + std.Copy, V: std.Copy>(m: SortedMap<K, V>, key: K) -> Option<V> {
+    if m.at(m.lower(key)) is .Some(e) && e.0 == key { .Some(e.1) } else { .None }
+}
+
+fn SortedMap.before<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, p: Pos) -> Option<Pos> {
+    if p.at > 0 { return .Some(Pos { chunk: p.chunk, at: p.at - 1 }) }
+    if p.chunk == 0 { return .None }
+    .Some(Pos { chunk: p.chunk - 1, at: m.chunks[p.chunk - 1].len() - 1 })
+}
+
+fn SortedMap.after<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, p: Pos) -> Pos {
+    if p.at + 1 < m.chunks[p.chunk].len() { Pos { chunk: p.chunk, at: p.at + 1 } } else { Pos { chunk: p.chunk + 1, at: 0 } }
+}
+
+fn SortedMap.set<K: std.Ord + std.Eq + std.Copy, V: std.Copy>(mut m: SortedMap<K, V>, key: K, value: V) {
+    let p = m.lower(key)
+    if m.at(p) is .Some(e) && e.0 == key {
+        m.chunks[p.chunk][p.at] = (key, value)
+        return
+    }
+    m.len += 1
+    if p.chunk == m.chunks.len() {
+        if p.chunk > 0 && m.chunks[p.chunk - 1].len() < CHUNK_MAX {
+            m.chunks[p.chunk - 1].push((key, value))
+        } else {
+            m.chunks.push([(key, value)])
+        }
+        return
+    }
+    if m.chunks[p.chunk].len() == CHUNK_MAX {
+        let half = m.chunks[p.chunk].slice(CHUNK_MAX / 2, CHUNK_MAX)
+        m.chunks[p.chunk].truncate(CHUNK_MAX / 2)
+        let _ = try m.chunks.insert(p.chunk + 1, move half)
+        if p.at > CHUNK_MAX / 2 {
+            let _ = try m.chunks[p.chunk + 1].insert(p.at - CHUNK_MAX / 2, (key, value))
+            return
+        }
+    }
+    let _ = try m.chunks[p.chunk].insert(p.at, (key, value))
+}
+
+/// Gives the position of the entry that followed.
+fn SortedMap.remove<K: std.Ord + std.Copy, V: std.Copy>(mut m: SortedMap<K, V>, p: Pos) -> Pos {
+    let _ = try m.chunks[p.chunk].remove(p.at)
+    m.len -= 1
+    if m.chunks[p.chunk].is_empty() {
+        let _ = try m.chunks.remove(p.chunk)
+        return p
+    }
+    if p.at < m.chunks[p.chunk].len() { p } else { Pos { chunk: p.chunk + 1, at: 0 } }
+}

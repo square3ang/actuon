@@ -6,3 +6,5 @@ server/.env
 web/target/
 .wrangler/
 __pycache__/
+.blood/
+/actuon

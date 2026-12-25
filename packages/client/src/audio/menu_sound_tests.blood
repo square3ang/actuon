@@ -1,0 +1,29 @@
+namespace actuon_client.menu_sound
+
+priv fn peak(data: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for x in data { top = std.f32.max(top, x.abs()) }
+    top
+}
+
+test "menu effects start promptly and end at silence" {
+    provide { Access } {
+        for which in [Sfx.Move, Sfx.Adjust, Sfx.Confirm, Sfx.Back, Sfx.Start, Sfx.Clear, Sfx.Fail] {
+            let data = load_sfx(which, 48000)?
+            assert peak(data) > 0.15 && peak(data) < 0.6
+            assert peak(data.view_of()[0..960]) > 0.01
+            assert peak(data.view_of()[data.len() - 2..]) < 0.001
+        }
+    }
+}
+
+test "menu music loops after 64 beats at 126 BPM at either device rate" {
+    provide { Access } {
+        for rate in [44100u32, 48000] {
+            let bgm = load_bgm(rate)?
+            assert bgm.len() / 2 == (rate.to_u64() * 3840 + 125) / 126
+            assert peak(bgm) > 0.4 && peak(bgm) < 0.65
+            for ch in 0..2 { assert (bgm[ch] - bgm[bgm.len() - 2 + ch]).abs() < 0.02 }
+        }
+    }
+}

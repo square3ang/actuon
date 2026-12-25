@@ -1,0 +1,222 @@
+namespace actuon_client.download
+
+shareable extern service Archive {
+    fn read_new() -> u64 = "archive_read_new";
+    fn read_free(ar: u64) -> i32 = "archive_read_free";
+    fn support_filter(ar: u64, code: i32) -> i32 = "archive_read_support_filter_by_code";
+    fn support_format(ar: u64, code: i32) -> i32 = "archive_read_support_format_by_code";
+    fn open_filename(ar: u64, @ptr path: [u8], block: std.ffi.CSize) -> i32 = "archive_read_open_filename";
+    fn next_header(ar: u64, mut entry: u64) -> i32 = "archive_read_next_header";
+    fn read_data(ar: u64, @ptr mut out: [u8], len: std.ffi.CSize) -> i64 = "archive_read_data";
+    fn pathname_utf8(entry: u64) -> u64 = "archive_entry_pathname_utf8";
+    fn pathname(entry: u64) -> u64 = "archive_entry_pathname";
+    fn filetype(entry: u64) -> u32 = "archive_entry_filetype";
+}
+
+shareable extern service Locale {
+    fn setlocale(category: i32, @ptr name: [u8]) -> u64 = "setlocale";
+}
+
+pub bundle Access = { Archive, actuon_client.fs.Libc, std.sys.Fs }
+
+@derive(Eq, Show)
+pub enum ExtractError { BadArchive, TooLarge, TooManyEntries, Empty, NotSaved { why: str } }
+
+fn saved<T>(move got: Result<T, std.sys.IoError>) -> T fails { ExtractError } {
+    match got {
+        .Ok(v) => v,
+        .Err(err) => fail ExtractError.NotSaved("$err"),
+    }
+}
+
+const ARCHIVE_EOF: i32 = 1
+const ARCHIVE_OK: i32 = 0
+const ARCHIVE_WARN: i32 = -20
+/// gzip, bzip2, lzma, xz, lz4, zstd. Not every filter: lrzip, lzop and grzip would run a program from PATH on the untrusted bytes.
+const FILTERS: [i32; 6] = [1, 2, 5, 6, 13, 14]
+/// tar, zip, lha, rar, 7zip, rar5.
+const FORMATS: [i32; 6] = [0x30000, 0x50000, 0xb0000, 0xd0000, 0xe0000, 0x100000]
+const REGULAR_FILE: u32 = 0x8000
+const FOLDER: u32 = 0x4000
+const CHUNK: u64 = 65536
+/// Larger than any lookup answer, smaller than any package.
+const MAX_ANSWER: u64 = 1_048_576
+
+@derive(Copy)
+struct Limits { bytes: u64 = 8_589_934_592, entries: u32 = 200_000 }
+
+/// libarchive converts archive names through the C locale, which drops anything non-ASCII by default.
+pub fn init_locale() needs { Locale } {
+    let ctype: i32 = if std.os.linux() { 0 } else { 2 }
+    for name in ["C.UTF-8", ".UTF8", "UTF-8"] {
+        if Locale.setlocale(ctype, actuon_client.fs.c_bytes(name)) != 0 { return }
+    }
+}
+
+pub fn expand(template: str, md5: str) -> str { template.replace("{md5}", md5) }
+
+/// Archives are untrusted: nothing may land outside the extraction folder.
+fn safe_entry(name: str) -> bool {
+    if name.is_empty() || actuon_client.fs.is_sep(name.byte(0)) { return false }
+    if name.len() >= 2 && name.byte(1) == ':' { return false }
+    !actuon_client.fs.climbs(name)
+}
+
+/// Extracts regular files and folders only: links and devices are skipped, never followed. Answers how many files it wrote.
+pub fn extract(archive: str, dest: str) -> u32 needs { Access } fails { ExtractError } {
+    extract_within(archive, dest, Limits {})?
+}
+
+fn extract_within(archive: str, dest: str, limits: Limits) -> u32 needs { Access } fails { ExtractError } {
+    let ar = open_archive(archive)?
+    defer { let _ = Archive.read_free(ar) }
+    let room = limits.bytes
+    let files: u32 = 0
+    let seen: u32 = 0
+    loop {
+        let entry: u64 = 0
+        let rc = Archive.next_header(ar, mut entry)
+        if rc == ARCHIVE_EOF { return files }
+        // A name the locale cannot convert only warns; stopping there would truncate the package silently.
+        if rc != ARCHIVE_OK && rc != ARCHIVE_WARN { fail ExtractError.BadArchive }
+        seen += 1
+        if seen > limits.entries { fail ExtractError.TooManyEntries }
+        let kind = Archive.filetype(entry)
+        let name = entry_name(entry)
+        if !safe_entry(name) || (kind != REGULAR_FILE && kind != FOLDER) { continue }
+        let path = std.path.join(dest, name.replace("\\", "/"))
+        // An empty folder can still matter, such as a macOS bundle's Contents/Resources.
+        if kind == FOLDER {
+            saved(try std.sys.Fs.make_dir_all(path))?
+            continue
+        }
+        saved(try std.sys.Fs.make_dir_all(std.path.parent(path) ?? dest.clone()))?
+        room -= save_entry(ar, path, room)?
+        files += 1
+    }
+}
+
+fn open_archive(path: str) -> u64 needs { Access } fails { ExtractError } {
+    let ar = Archive.read_new()
+    if ar == 0 { fail ExtractError.BadArchive }
+    errdefer { let _ = Archive.read_free(ar) }
+    let probe = Archive.read_new()
+    if probe == 0 { fail ExtractError.BadArchive }
+    defer { let _ = Archive.read_free(probe) }
+    for code in FILTERS {
+        // A libarchive built without a filter's library warns and would run that program from PATH instead, so a throwaway reader asks first.
+        if Archive.support_filter(probe, code) == ARCHIVE_OK { let _ = Archive.support_filter(ar, code) }
+    }
+    for code in FORMATS { let _ = Archive.support_format(ar, code) }
+    if Archive.open_filename(ar, actuon_client.fs.c_bytes(path), std.ffi.CSize.from_u64(CHUNK)) != ARCHIVE_OK { fail ExtractError.BadArchive }
+    ar
+}
+
+fn entry_name(entry: u64) -> str needs { Access } {
+    let addr = Archive.pathname_utf8(entry)
+    actuon_client.fs.copy_c_str(if addr != 0 { addr } else { Archive.pathname(entry) })
+}
+
+/// Answers the bytes written, never more than `room`.
+fn save_entry(ar: u64, path: str, room: u64) -> u64 needs { Access } fails { ExtractError } {
+    let fd = try { std.sys.Fs.open(path, .Truncate)? } catch { err => fail ExtractError.NotSaved("$err") }
+    defer std.sys.close_quiet(move fd)
+    let buf = Vec.zeroed_u8(CHUNK)
+    let written: u64 = 0
+    loop {
+        let n = Archive.read_data(ar, mut buf, std.ffi.CSize.from_u64(CHUNK))
+        if n < 0 { fail ExtractError.BadArchive }
+        if n == 0 { return written }
+        written += n.to_u64()
+        if written > room { fail ExtractError.TooLarge }
+        try { std.sys.Fs.write_all(fd, buf[..n.to_u64()])? } catch { err => fail ExtractError.NotSaved("$err") }
+    }
+}
+
+fn unpack(archive: str, dest: str, limits: Limits) needs { Access } fails { ExtractError } {
+    let fresh = !actuon_client.fs.exists(dest)
+    errdefer { if fresh { actuon_client.fs.remove_tree(dest) } }
+    if extract_within(archive, dest, limits)? == 0 { fail ExtractError.Empty }
+}
+
+/// The archive address in a lookup answer: Konmai's `data.song_url` or Ginger's `downloadURL`.
+fn package_url(json: str) -> Option<str> {
+    let doc = try { std.json.Doc.parse(json)? } catch { _ => return .None }
+    let root = doc.root()
+    let found = if root.get("downloadURL") is .Some(direct) { direct } else { root.get("data")?.get("song_url")? }
+    let url = found.as_str()?
+    if url.starts_with("https://") || url.starts_with("http://") { .Some(url) } else { .None }
+}
+
+fn megabytes(n: u64) -> str {
+    let tenths = (n * 10 + 524_288) / 1_048_576
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn progress_text(done: u64, total: u64) -> str {
+    if total > 0 { "Downloading ${megabytes(done)} / ${megabytes(total)} MB" } else { "Downloading ${megabytes(done)} MB" }
+}
+
+pub const RUNNING: u8 = 0
+pub const DONE: u8 = 1
+pub const FAILED: u8 = 2
+
+/// `run` fills it in from a forked task while the UI reads it.
+pub struct Job {
+    pub url: str
+    /// The address the player chose, whose host skips the home-network check when written as a home host.
+    pub own_url: str
+    pub root: str
+    pub id: str
+    pub state: Atomic<u8>
+    pub extracting: Atomic<bool>
+    pub progress: actuon_client.web.Progress
+}
+
+/// `id` names the folder, so `.None` unless it could be a chart hash.
+pub fn Job.new(url: str, own_url: str, root: str, id: str) -> Option<Job> {
+    if id.is_empty() || !std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) }) { return .None }
+    .Some(Job {
+        url: url.clone(),
+        own_url: own_url.clone(),
+        root: root.clone(),
+        id: id.clone(),
+        state: Atomic.new(RUNNING),
+        extracting: Atomic.new(false),
+        progress: actuon_client.web.Progress.new(),
+    })
+}
+
+pub fn Job.run(job: Job) needs { Access, actuon_client.web.Net, std.sys.Stdio } {
+    try {
+        job.fetch()?
+        job.state.store(DONE, .Release)
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("download ${job.url}: $err")
+            job.state.store(FAILED, .Release)
+        },
+    }
+}
+
+fn Job.fetch(job: Job) needs { Access, actuon_client.web.Net } fails { actuon_client.web.Error } {
+    let downloads = std.path.join(job.root, "downloads")
+    try { std.sys.Fs.make_dir_all(downloads)? } catch { err => fail actuon_client.web.Error.Failed("$err") }
+    let dest = std.path.join(downloads, job.id)
+    // Per job: a job left behind can wake later and remove its file while a retry downloads.
+    let archive = "$dest.${std.sys.Clock.now()}.part"
+    defer actuon_client.fs.remove(archive)
+    actuon_client.web.download(job.url, job.own_url, archive, job.progress)?
+    // Lookup services answer with JSON naming the archive. Anything too big to read here is the archive.
+    if small_text(archive) is .Some(head) && head.starts_with("{") {
+        let real = package_url(head) ?? fail actuon_client.web.Error.Failed("the server names no package")
+        actuon_client.web.download(real, job.own_url, archive, job.progress)?
+    }
+    job.extracting.store(true, .Release)
+    try { unpack(archive, dest, Limits {})? } catch { err => fail actuon_client.web.Error.Failed("$err") }
+}
+
+fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_ANSWER)).ok()?
+    .Some(std.text.from_utf8_lossy(bytes))
+}

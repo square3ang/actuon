@@ -1,0 +1,137 @@
+// A short faded piece of a chart, mixed from its own sounds, for charts that ship no preview file.
+namespace actuon_client.clip
+
+pub bundle Access = { std.sys.Fs, actuon_client.decode.Decoders, std.tasks.Tasks }
+
+const CLIP_US: i64 = 12_000_000
+const FADE_IN_US: i64 = 300_000
+const FADE_OUT_US: i64 = 1_500_000
+const MAX_SOUND_BYTES: u64 = 67_108_864
+
+@derive(Copy, Eq, Show)
+pub enum ClipError { Unreadable, BadChart, Canceled, Silent }
+
+pub struct Clip { pub data: Vec<f32>, pub density: Vec<u32> }
+
+@derive(Copy)
+struct Hit { time_us: i64, wav: i32, start_us: i64, dur_us: i64 }
+
+@derive(Copy, Eq, Show)
+struct Span { from_us: i64, len_us: i64 }
+
+/// Hits `from` to `to`, all of one sound.
+@derive(Copy)
+struct Group { from: u64, to: u64 }
+
+/// Blocking: call it from a forked task.
+pub fn render(path: str, rate: u32, cancel: Atomic<bool>) -> Clip needs { Access } fails { ClipError } {
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? fail ClipError.Unreadable
+    let chart = (try actuon_core.parse_chart(actuon_core.Format.of(path), bytes, actuon_core.ParseOptions {})).ok() ?? fail ClipError.BadChart
+    let start_us = std.num.max(chart.last_note_us, 0) / 3
+    let hits = collect_hits(chart, start_us.saturating_add(CLIP_US))
+    let groups = group_hits(hits)
+    let dir = std.path.parent(path) ?? "."
+    let out: std.sync.Mutex<Vec<f32>> = std.sync.Mutex.new(Vec.filled(actuon_client.mixer.us_to_frames(CLIP_US, rate).to_u64() * 2, 0.0f32))
+    let heard = Atomic.new(false)
+    std.tasks.par_for(groups) { g =>
+        if !cancel.load(.Acquire) && mix_group(out, hits.view_of()[g.from..g.to], chart.wavs, dir, start_us, rate) { heard.store(true, .Release) }
+    }
+    let data = std.sync.Mutex.into_inner(move out)
+    if cancel.load(.Acquire) { fail ClipError.Canceled }
+    if !heard.load(.Acquire) { fail ClipError.Silent }
+    fade(mut data, rate)
+    Clip { data: move data, density: actuon_client.session.note_density(chart) }
+}
+
+/// False when the clip never hears the sound, or it cannot be read.
+fn mix_group(out: std.sync.Mutex<Vec<f32>>, all: [Hit], wavs: Vec<str>, dir: str, start_us: i64, rate: u32) -> bool needs { std.sys.Fs, actuon_client.decode.Decoders } {
+    let hits = heard_hits(all, start_us)
+    let span = sound_span(hits, start_us, start_us.saturating_add(CLIP_US))
+    let s = load_sound(dir, wavs[hits[0].wav.to_u64()], rate, span) ?? return false
+    out.with({ mut buf => mix_hits(mut buf, s.data, hits, start_us, rate, span.from_us) })
+    true
+}
+
+fn load_sound(dir: str, name: str, rate: u32, span: Span) -> Option<actuon_client.decode.Sample> needs { std.sys.Fs, actuon_client.decode.Decoders } {
+    let path = actuon_client.fs.resolve_asset(if dir.is_empty() { "." } else { dir }, name, actuon_client.session.AUDIO_EXTS)?
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_SOUND_BYTES)).ok()?
+    if actuon_client.decode.length_us(bytes) is .Some(len) && len <= span.from_us { return .None }
+    (try actuon_client.decode.decode_span(bytes, path, rate, span.from_us, span.len_us)).ok()
+}
+
+/// By sound, then time.
+fn collect_hits(chart: actuon_core.Chart, end_us: i64) -> Vec<Hit> {
+    let known = chart.wavs.len().to_i32()
+    let hits: Vec<Hit> = []
+    for b in chart.bg {
+        if b.time_us < end_us && b.wav >= 0 && b.wav < known { hits.push(Hit { time_us: b.time_us, wav: b.wav, start_us: b.wav_start_us, dur_us: b.wav_dur_us }) }
+    }
+    for n in chart.notes {
+        if n.time_us < end_us && n.wav >= 0 && n.wav < known && n.graphed() { hits.push(Hit { time_us: n.time_us, wav: n.wav, start_us: n.wav_start_us, dur_us: n.wav_dur_us }) }
+    }
+    hits.sort_by_key({ h => (h.wav, h.time_us) })
+    hits
+}
+
+fn group_hits(hits: [Hit]) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let from: u64 = 0
+    for i in 1..hits.len() + 1 {
+        if i > hits.len() || (i < hits.len() && hits[i].wav == hits[from].wav) { continue }
+        if from < hits.len() { out.push(Group { from, to: i }) }
+        from = i
+    }
+    out
+}
+
+/// The last hit before the clip may still sound in it.
+fn heard_hits(hits: [Hit], start_us: i64) -> [Hit] from { hits } {
+    let i = std.slice.partition_point(hits, { h => h.time_us < start_us })
+    hits[i.saturating_sub(1)..]
+}
+
+/// The part of the sound any of its hits plays inside the clip.
+fn sound_span(hits: [Hit], start_us: i64, end_us: i64) -> Span {
+    let lo = std.i64.MAX
+    let hi: i64 = 0
+    for k in 0..hits.len() {
+        let h = hits[k]
+        let off = std.num.max(h.start_us, 0)
+        let stop = if k + 1 < hits.len() { std.num.min(hits[k + 1].time_us, end_us) } else { end_us }
+        lo = std.num.min(lo, off.saturating_add(std.num.max(h.time_us, start_us).saturating_sub(h.time_us)))
+        hi = std.num.max(hi, off.saturating_add(stop.saturating_sub(h.time_us)))
+    }
+    Span { from_us: lo, len_us: std.num.max(hi.saturating_sub(lo), 0) }
+}
+
+/// `data` starts `skip_us` into the sound.
+fn mix_hits(mut out: Vec<f32>, data: Vec<f32>, hits: [Hit], start_us: i64, rate: u32, skip_us: i64) {
+    let total = (data.len() / 2).to_i64()
+    for k in 0..hits.len() {
+        let h = hits[k]
+        let at = actuon_client.mixer.us_to_frames(h.time_us.saturating_sub(start_us), rate)
+        let src = actuon_client.mixer.us_to_frames(std.num.max(h.start_us, 0).saturating_sub(skip_us), rate)
+        let to = std.num.min((out.len() / 2).to_i64(), at.saturating_sub(src).saturating_add(total))
+        if h.dur_us > 0 { to = std.num.min(to, at.saturating_add(actuon_client.mixer.us_to_frames(h.dur_us, rate))) }
+        if k + 1 < hits.len() { to = std.num.min(to, at.saturating_add(actuon_client.mixer.us_to_frames(hits[k + 1].time_us.saturating_sub(h.time_us), rate))) }
+        let from = std.num.max(std.num.max(at, 0), at.saturating_sub(src))
+        if from >= to { continue }
+        let s = (src + from - at).to_u64() * 2
+        let n = (to - from).to_u64() * 2
+        let dst = out.slice_mut(from.to_u64() * 2, from.to_u64() * 2 + n)
+        actuon_client.mixer.mix_add(mut dst, data.view_of()[s..s + n], 1.0)
+    }
+}
+
+fn fade(mut out: Vec<f32>, rate: u32) {
+    let frames = out.len() / 2
+    let fade_in = actuon_client.mixer.us_to_frames(FADE_IN_US, rate).to_u64()
+    let fade_out = actuon_client.mixer.us_to_frames(FADE_OUT_US, rate).to_u64()
+    for f in 0..frames {
+        let g: f32 = 1.0
+        if f < fade_in { g = f.to_f32() / fade_in.to_f32() }
+        if frames - 1 - f < fade_out { g = std.f32.min(g, (frames - 1 - f).to_f32() / fade_out.to_f32()) }
+        out[f * 2] = out[f * 2] * g
+        out[f * 2 + 1] = out[f * 2 + 1] * g
+    }
+}

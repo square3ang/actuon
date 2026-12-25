@@ -1,0 +1,186 @@
+// Never stores results, so the IR re-simulates every score.
+namespace actuon_core
+
+const REPLAY_MAGIC: [u8; 4] = b"ACTR"
+/// 2 adds a byte each for the gauge shift, the 2P random and DP flip, and the judge algorithm.
+const REPLAY_VERSION: u8 = 2
+const MAX_EVENTS: u64 = 4000000
+/// Version 1 set this on the gauge byte for select-to-under GAS.
+const GAS_BIT: u8 = 0x80
+const FLIP_BIT: u8 = 0x80
+
+/// Only options a verifier can rank: assists and battle are never recorded.
+pub struct Replay {
+    /// 64 bytes, as in the chart.
+    pub sha256: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    pub gauge: GaugeType = .Normal
+    pub gas: Gas = .None
+    pub gas_floor: GaugeType = .AssistEasy
+    pub random: Random = .Off
+    pub random2: Random = .Off
+    pub flip: bool = false
+    pub ln_mode: LnMode = .Ln
+    pub algorithm: Algorithm = .Combo
+    pub seed: u64 = 0
+    /// Resolved #RANDOM/#SWITCH values the chart was played with.
+    pub bms_random: Vec<i32> = []
+    pub events: Vec<Event> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayError { BadMagic, BadVersion, BadField, BadVarint, Truncated }
+
+fn put_var(mut out: Vec<u8>, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        out.push(x.to_u8() | 0x80)
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+pub fn encode_replay(r: Replay) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(128 + r.bms_random.len() * 5 + r.events.len() * 5)
+    for b in REPLAY_MAGIC { out.push(b) }
+    out.push(REPLAY_VERSION)
+    for i in 0..r.sha256.len() { out.push(r.sha256.byte(i)) }
+    out.push(r.gauge.index().to_u8())
+    // The LN mode sits above the random option: old replays read as plain LN.
+    out.push(r.random.index().to_u8() | r.ln_mode.index().to_u8() << 6)
+    out.push(r.gas.index().to_u8() | r.gas_floor.index().to_u8() << 4)
+    out.push(r.random2.index().to_u8() | (if r.flip { FLIP_BIT } else { 0 }))
+    out.push(r.algorithm.index().to_u8())
+    put_var(mut out, r.seed)
+    put_var(mut out, r.bms_random.len())
+    for v in r.bms_random { put_var(mut out, v.to_u32().to_u64()) }
+    put_var(mut out, r.events.len())
+    let prev: i64 = 0
+    for e in r.events {
+        let delta = e.time_us - prev
+        prev = e.time_us
+        put_var(mut out, delta.to_u64() << 1 ^ (delta >> 63).to_u64())
+        out.push(e.lane | (e.key & 1) << 6 | (if e.down { 0x80 } else { 0 }))
+    }
+    out
+}
+
+fn next_byte(b: [u8], mut at: u64) -> u8 fails { ReplayError } {
+    if at >= b.len() { fail .Truncated }
+    at += 1
+    b[at - 1]
+}
+
+fn next_var(b: [u8], mut at: u64) -> u64 fails { ReplayError } {
+    let v: u64 = 0
+    let shift: u32 = 0
+    while shift < 64 {
+        let c = next_byte(b, mut at)?
+        v = v | (c & 0x7F).to_u64() << shift
+        if c < 0x80 { return v }
+        shift += 7
+    }
+    fail .BadVarint
+}
+
+fn field<T: std.arena.Ordinal>(v: u8, count: u64) -> T fails { ReplayError } {
+    if v.to_u64() >= count { fail .BadField }
+    T.of(v.to_u64())
+}
+
+/// The bytes are untrusted.
+pub fn decode_replay(bytes: [u8]) -> Replay fails { ReplayError } {
+    if bytes.len() < 71 || !bytes.starts_with(REPLAY_MAGIC) { fail .BadMagic }
+    let old = bytes[4] == 1
+    if !old && bytes[4] != REPLAY_VERSION { fail .BadVersion }
+    let out = Replay { sha256: decode_text(bytes[5..69], .Utf8) }
+    let gauge = bytes[69]
+    if old && gauge & GAS_BIT != 0 {
+        out.gas = .SelectToUnder
+        gauge = gauge ^ GAS_BIT
+    }
+    out.gauge = field(gauge, GAUGE_COUNT)?
+    out.random = field(bytes[70] & 63, 10)?
+    out.ln_mode = field(bytes[70] >> 6, 3)?
+    let at: u64 = 71
+    if !old {
+        let gas = next_byte(bytes, mut at)?
+        out.gas = field(gas & 15, 5)?
+        // beatoraja offers A-EASY, EASY and NORMAL.
+        out.gas_floor = field(gas >> 4, 3)?
+        let side = next_byte(bytes, mut at)?
+        out.random2 = field(side & 0x7F, 10)?
+        out.flip = side & FLIP_BIT != 0
+        out.algorithm = field(next_byte(bytes, mut at)?, 3)?
+    }
+    out.seed = next_var(bytes, mut at)?
+    let randoms = next_var(bytes, mut at)?
+    if randoms > 4096 { fail .BadField }
+    for _ in 0..randoms { out.bms_random.push(next_var(bytes, mut at)?.to_i32()) }
+    let count = next_var(bytes, mut at)?
+    if count > MAX_EVENTS || count > bytes.len() { fail .BadField }
+    out.events.reserve(count)
+    let t: i64 = 0
+    for i in 0..count {
+        let z = next_var(bytes, mut at)?
+        let half = (z >> 1).to_i64()
+        let delta = if z & 1 == 0 { half } else { -half - 1 }
+        // Ordered, against time travel; only the first may be negative, a key pressed in the lead-in.
+        if (delta < 0 && i > 0) || delta < -3600000000 || delta > 3600000000 { fail .BadField }
+        t += delta
+        let f = next_byte(bytes, mut at)?
+        out.events.push(Event { time_us: t, lane: f & 0x3F, key: f >> 6 & 1, down: f & 0x80 != 0 })
+    }
+    out
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct ReplayResult {
+    pub ok: bool = false
+    pub clear: u8 = 0
+    pub gauge_type: u8 = 0
+    pub ex_score: u32 = 0
+    pub max_combo: u32 = 0
+    pub miss: u32 = 0
+    pub total_notes: u32 = 0
+    pub counts: [u32; 6] = [0; 6]
+    pub gauge_value: f32 = 0.0
+    /// The replay's own, for a versus round to tell its play from an older one.
+    pub seed: u64 = 0
+}
+
+/// `chart` must have been parsed with `r.bms_random`; options modify it.
+pub fn resimulate(mut chart: Chart, r: Replay) -> ReplayResult {
+    let _ = apply_ln_mode(mut chart, r.ln_mode)
+    apply_lanes(mut chart, r)
+    let s = Sim.new(chart, r.sim_config())
+    for e in r.events { s.input(e) }
+    s.advance(chart.last_time_us + 2000000)
+    ReplayResult { seed: r.seed, ..s.summarize() }
+}
+
+/// The order the client plays them in.
+pub fn apply_lanes(mut chart: Chart, r: Replay) {
+    apply_random(mut chart, [r.random, r.random2], r.seed)
+    if r.flip { flip(mut chart) }
+}
+
+pub fn Replay.sim_config(r: Replay) -> SimConfig {
+    SimConfig { gauge: r.gauge, gas: r.gas, gas_floor: r.gas_floor, algorithm: r.algorithm }
+}
+
+pub fn Sim.summarize(s: Sim) -> ReplayResult {
+    let counts = [0u32; 6]
+    for i in 0..6u64 { counts[i] = s.score.counts[i][0] + s.score.counts[i][1] }
+    ReplayResult {
+        ok: true,
+        clear: s.clear(true).index().to_u8(),
+        gauge_type: s.gauge_type.index().to_u8(),
+        ex_score: s.score.ex_score(),
+        max_combo: s.score.max_combo,
+        miss: s.score.bp(s.total_notes),
+        total_notes: s.total_notes,
+        counts,
+        gauge_value: s.gauge().value,
+    }
+}

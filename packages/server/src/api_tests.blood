@@ -1,0 +1,152 @@
+namespace actuon_server
+
+fn test_ctx() -> Ctx needs { Sqlite } fails { DbError } {
+    let db = test_db()?
+    let ctx = Ctx.new()
+    ctx.return_db(db)
+    ctx
+}
+
+fn request(method: http.Method, path: str, token: str, body: str) -> Req {
+    let out = Req { method, path: path.clone(), authorization: .Some("Bearer $token"), real_ip: .Some("198.51.100.7") }
+    if (try path.split_once("?")) is .Ok(q) {
+        out.path = q.before.clone()
+        out.query = q.after.clone()
+    }
+    out.body.push_str(body)
+    out
+}
+
+fn call(ctx: Ctx, method: http.Method, path: str, token: str, body: str) -> Reply needs { Sqlite, std.sys.Random, std.sys.Clock, std.sys.Process } fails { DbError } {
+    try { Reply { code: 200, body: dispatch(request(method, path, token, body), ctx)? } } catch {
+        ApiError { code, msg } => Reply { code, body: msg },
+        _ => ?,
+    }
+}
+
+fn sign_up(ctx: Ctx, name: str) -> str needs { Sqlite, std.sys.Random, std.sys.Clock, std.sys.Process } fails { DbError, std.Malformed } {
+    let r = call(ctx, .Post, "/register", "", "{\"name\":\"$name\",\"password\":\"longenough\"}")?
+    let t = std.json.decode<TokenResp>(r.body) ?? fail std.Malformed { at: 0 }
+    t.token
+}
+
+fn checked(ex: u32, miss: u32) -> Checked {
+    Checked { ok: true, clear: 5, gauge_type: 2, ex_score: ex, max_combo: 10, miss, total_notes: 100, seed: 7, title: "t", artist: "a" }
+}
+
+test "an account signs up, signs in and is renamed" {
+    provide { std.sys.Host, Sqlite } {
+        let ctx = test_ctx()?
+        defer Ctx.close(move ctx)
+        let first = sign_up(ctx, "alice")?
+        assert call(ctx, .Post, "/register", "", r#"{"name":"alice","password":"longenough"}"#)?.code == 409
+        assert call(ctx, .Post, "/register", "", r#"{"name":"bob","password":"short"}"#)?.code == 400
+        assert call(ctx, .Post, "/register", "", "nonsense")?.code == 400
+        assert call(ctx, .Post, "/login", "", r#"{"name":"alice","password":"wrong one"}"#)?.code == 401
+        assert call(ctx, .Post, "/login", "", r#"{"name":"nobody","password":"longenough"}"#)?.code == 401
+        assert call(ctx, .Get, "/me/scores", first, "")?.code == 200
+        let r = call(ctx, .Post, "/login", "", r#"{"name":"alice","password":"longenough"}"#)?
+        let second = std.json.decode<TokenResp>(r.body)?.token
+        assert call(ctx, .Get, "/me/scores", first, "")?.code == 401
+        assert call(ctx, .Post, "/me/name", second, r#"{"name":"alicia"}"#)?.body == r#"{"name":"alicia"}"#
+        let _ = sign_up(ctx, "bob")?
+        assert call(ctx, .Post, "/me/name", second, r#"{"name":"bob"}"#)?.code == 409
+    }
+}
+
+test "routes reject what they do not know" {
+    provide { std.sys.Host, Sqlite } {
+        let ctx = test_ctx()?
+        defer Ctx.close(move ctx)
+        assert call(ctx, .Get, "/health", "", "")?.body == r#"{"ok":true}"#
+        assert call(ctx, .Get, "/nope", "", "")?.code == 404
+        assert call(ctx, .Delete, "/recent", "", "")?.code == 404
+        assert call(ctx, .Get, "/scores/abc", "", "")?.code == 400
+        assert call(ctx, .Post, "/scores/abc", "", "")?.code == 400
+        assert call(ctx, .Get, "/rivals", "bad", "")?.code == 401
+        let sha = "a".repeat(64)
+        assert call(ctx, .Post, "/scores/$sha", "", "x")?.code == 400
+        assert call(ctx, .Post, "/scores/$sha?format=1", "", "x")?.code == 400
+        assert call(ctx, .Post, "/scores/$sha?format=1&chart=2", "", "x")?.code == 400
+        assert call(ctx, .Post, "/scores/$sha?format=1&chart=1", "", "x")?.code == 401
+        let token = sign_up(ctx, "alice")?
+        assert call(ctx, .Post, "/scores/$sha?format=1&chart=1", token, "x")?.body == "chart does not match its hash"
+    }
+}
+
+test "only a score upload gets the large body limit" {
+    let sha = "a".repeat(64)
+    assert body_limit(.Post, "/scores/$sha") == MAX_CHART + MAX_REPLAY
+    assert body_limit(.Get, "/scores/$sha") == MAX_JSON
+    assert body_limit(.Post, "/scores/$sha/rivals") == MAX_JSON
+    assert body_limit(.Post, "/register") == MAX_JSON
+}
+
+test "rankings put claims below verified scores and keep each best" {
+    provide { std.sys.Host, Sqlite } {
+        let ctx = test_ctx()?
+        defer Ctx.close(move ctx)
+        let sha = "c".repeat(64)
+        let alice = sign_up(ctx, "alice")?
+        let bob = sign_up(ctx, "bob")?
+        let db = ctx.lend_db()?
+        assert store_score(db, 1, sha, checked(100, 3), 50)? == 0
+        assert store_score(db, 1, sha, checked(90, 1), 60)? == 1
+        ctx.return_db(db)
+        let claim = "{\"scores\":[{\"sha256\":\"$sha\",\"clear\":7,\"ex\":150,\"max_combo\":9,\"miss\":0,\"date\":10}]}"
+        assert call(ctx, .Post, "/me/claims", bob, claim)?.body == r#"{"stored":1}"#
+        let page = std.json.decode<RankingResp>(call(ctx, .Get, "/scores/$sha", bob, "")?.body)?
+        assert page.total == 2 && page.rank == 2 && page.title == "t"
+        assert page.scores[0].name == "alice" && page.scores[0].ex == 100 && page.scores[0].miss == 1 && page.scores[0].date == 50
+        assert page.scores[1].name == "bob" && !page.scores[1].verified && page.scores[1].you
+        let tail = std.json.decode<RankingResp>(call(ctx, .Get, "/scores/$sha?offset=1&limit=1", "", "")?.body)?
+        assert tail.scores.len() == 1 && tail.scores[0].name == "bob" && tail.rank == 0 && tail.offset == 1
+        // Verified now, so the claim is hidden.
+        let db = ctx.lend_db()?
+        assert store_score(db, 2, sha, checked(120, 0), 70)? == 2
+        ctx.return_db(db)
+        let page = std.json.decode<RankingResp>(call(ctx, .Get, "/scores/$sha", alice, "")?.body)?
+        assert page.total == 2 && page.rank == 2 && page.scores[0].ex == 120
+        assert std.json.decode<RecentResp>(call(ctx, .Get, "/recent", "", "")?.body)?.scores.len() == 2
+        let table = std.json.decode<TableResp>(call(ctx, .Post, "/table-ranking", "", "{\"sha256\":[\"$sha\"]}")?.body)?
+        assert table.players.len() == 2 && table.players[0].name == "bob" && table.players[0].clears == 1
+        assert call(ctx, .Post, "/table-ranking", "", r#"{"sha256":["x"]}"#)?.code == 400
+    }
+}
+
+test "rivals are added, compared and removed" {
+    provide { std.sys.Host, Sqlite } {
+        let ctx = test_ctx()?
+        defer Ctx.close(move ctx)
+        let sha = "d".repeat(64)
+        let alice = sign_up(ctx, "alice")?
+        let _ = sign_up(ctx, "b b")?
+        let db = ctx.lend_db()?
+        let _ = store_score(db, 2, sha, checked(10, 0), 1)?
+        ctx.return_db(db)
+        assert call(ctx, .Put, "/rivals/nobody", alice, "")?.code == 404
+        assert call(ctx, .Put, "/rivals/b%20b", alice, "")?.body == r#"{"added":"b b"}"#
+        assert call(ctx, .Get, "/rivals", alice, "")?.body == r#"{"rivals":["b b"]}"#
+        let seen = std.json.decode<RivalScoresResp>(call(ctx, .Get, "/scores/$sha/rivals", alice, "")?.body)?
+        assert seen.scores.len() == 1 && seen.scores[0].name == "b b" && seen.scores[0].verified
+        assert call(ctx, .Delete, "/rivals/b%20b", alice, "")?.code == 200
+        assert call(ctx, .Get, "/rivals", alice, "")?.body == r#"{"rivals":[]}"#
+    }
+}
+
+test "a player holds few checks and few connections" {
+    let ctx = Ctx.new()
+    defer Ctx.close(move ctx)
+    assert code_of(try ctx.take_check(1)) == 200
+    assert code_of(try ctx.take_check(1)) == 503
+    assert code_of(try ctx.take_check(2)) == 200
+    assert code_of(try ctx.take_check(3)) == 503
+    ctx.end_check(1)
+    assert code_of(try ctx.take_check(3)) == 200
+    for _ in 0..MAX_CONNECTIONS_PER_PLAYER { assert code_of(try ctx.open_play(1)) == 200 }
+    assert code_of(try ctx.open_play(1)) == 429
+    ctx.close_play(1)
+    assert code_of(try ctx.open_play(1)) == 200
+    for user in 1i64..=255 { for _ in 0..4 { let _ = try ctx.open_play(1 + user) } }
+    assert code_of(try ctx.open_play(999)) == 503
+}

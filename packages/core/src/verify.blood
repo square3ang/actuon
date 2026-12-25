@@ -1,0 +1,72 @@
+// The IR server re-simulates replays with the same code the client plays with.
+namespace actuon_core
+
+/// The judge steps every ms to the end, so a longer chart could hold a check slot; one hour simulates in ~0.1 s.
+const MAX_SONG_US: i64 = 3600000000
+/// Keys still held on the result screen come after the end, but nothing that late can change a score.
+const MAX_OVERRUN_US: i64 = 600000000
+
+@derive(Copy, Eq, Show)
+pub enum VerifyError {
+    /// Malformed replay or disallowed mode/gauge.
+    BadReplay
+    /// Malformed chart or one PMS parsing cuts notes from.
+    BadChart
+    HashMismatch
+}
+
+pub struct Verified {
+    pub result: ReplayResult
+    /// UTF-8, cut to 255 bytes.
+    pub title: str
+    pub artist: str
+}
+
+fn cut_text(text: str) -> str {
+    let n = std.num.min<u64>(text.len(), 255)
+    while n < text.len() && text.byte(n) & 0xC0 == 0x80 { n -= 1 }
+    text[0..n].clone()
+}
+
+/// `format`: 1 = BMS, 2 = PMS, 3 = BMSON; anything else reads as BMS.
+pub fn verify(chart: [u8], replay: [u8], format: u8) -> Verified fails { VerifyError } {
+    let r = decode_replay(replay) catch { _ => fail .BadReplay }
+    // A CN or HCN play changes the note count, so it cannot rank against the chart's own board.
+    // Course gauges ignore chart damage scaling and cannot rank on a single chart's board.
+    if r.ln_mode != .Ln || r.gauge > .Hazard { fail .BadReplay }
+    let kind: Format = if format == 2 { .Pms } else if format == 3 { .Bmson } else { .Bms }
+    let c = parse_chart(kind, chart, ParseOptions { selected_random: r.bms_random.clone() }) catch { _ => fail .BadChart }
+    if c.sha256 != r.sha256 { fail .HashMismatch }
+    // HARD and EXHARD start full, so a play with nothing to hit would still clear as MAX.
+    if c.total_notes == 0 || c.last_time_us > MAX_SONG_US { fail .BadChart }
+    if !r.events.is_empty() && r.events[r.events.len() - 1].time_us > c.last_time_us + MAX_OVERRUN_US { fail .BadReplay }
+    // PMS drops lane-less channels, so a BMS chart named PMS could MAX the rest; a real PMS chart reads the same as BMS.
+    if kind == .Pms {
+        let whole = parse_bms(chart, false, ParseOptions { selected_random: r.bms_random.clone() }) catch { _ => fail .BadChart }
+        if whole.total_notes != c.total_notes { fail .BadChart }
+    }
+    Verified { result: resimulate(mut c, r), title: cut_text(c.title), artist: cut_text(c.artist) }
+}
+
+/// Both fields are UTF-8 and NUL-terminated.
+@repr(C)
+pub struct ActuonChartInfo { pub title: [u8; 256], pub artist: [u8; 256] }
+
+fn copy_text(mut out: [u8; 256], text: str) {
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    out[text.len()] = 0
+}
+
+/// 0 on success, else -1, -2 or -3 in `VerifyError`'s order.
+@export("actuon_verify")
+pub fn actuon_verify(chart: [u8], replay: [u8], format: u8, mut out: ReplayResult, mut info: ActuonChartInfo) -> i32 {
+    let v = verify(chart, replay, format) catch {
+        VerifyError.BadReplay => return -1,
+        VerifyError.BadChart => return -2,
+        VerifyError.HashMismatch => return -3,
+    }
+    out = v.result
+    copy_text(mut info.title, v.title)
+    copy_text(mut info.artist, v.artist)
+    0
+}

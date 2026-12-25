@@ -1,0 +1,1020 @@
+// What the screens draw with: shapes, sprites and text batched into one buffer a frame. gpu.c sends it.
+namespace actuon_client.ui
+
+/// Only the window's thread may call these; the layer is not `shareable`, which holds tasks to that.
+extern service Gpu {
+    fn open(win: u64) -> bool = "actuon_gpu_open";
+    fn close() = "actuon_gpu_close";
+    fn max_texture() -> i32 = "actuon_gpu_max_texture";
+    fn vsync(mode: i32) = "actuon_gpu_vsync";
+    fn reflex(mode: i32) = "actuon_gpu_reflex";
+    fn wait() = "actuon_gpu_wait";
+    fn present() = "actuon_gpu_present";
+    fn shot() -> u64 = "actuon_gpu_shot";
+    fn draw(verts: [Vertex], idx: [u32], cmds: [Cmd], w: f32, h: f32, clear: u32, hold_present: bool) -> bool = "actuon_gpu_draw";
+    fn texture_new(w: i32, h: i32) -> u64 = "actuon_texture_new";
+    fn texture_free(tex: u64) = "actuon_texture_free";
+    fn texture_update(tex: u64, px: [u8]) -> bool = "actuon_texture_update";
+    fn texture_update_raw(tex: u64, px: u64, len: u64) -> bool = "actuon_texture_update";
+    fn texture_stream(tex: u64, @ptr px: [u8], y: i32, h: i32) -> bool = "actuon_texture_stream";
+    fn texture_stream_raw(tex: u64, px: u64, y: i32, h: i32) -> bool = "actuon_texture_stream";
+    fn prepare_upscaler() -> bool = "actuon_gpu_prepare_upscaler";
+    fn upscale_new(src: u64) -> u64 = "actuon_upscale_new";
+    fn upscale_run(src: u64, out: u64) = "actuon_upscale_run";
+    fn window_pixels(win: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSizeInPixels";
+    fn pixel_density(win: u64) -> f32 = "SDL_GetWindowPixelDensity";
+}
+
+extern service Fonts {
+    fn init() -> bool = "TTF_Init";
+    fn quit() = "TTF_Quit";
+    fn open(which: u32, size: f32) -> u64 = "actuon_font_open";
+    fn open_file(@ptr path: [u8], size: f32) -> u64 = "TTF_OpenFont";
+    fn close(font: u64) = "TTF_CloseFont";
+    fn add_fallback(font: u64, other: u64) -> bool = "TTF_AddFallbackFont";
+    fn has_glyph(font: u64, cp: u32) -> bool = "TTF_FontHasGlyph";
+    fn height(font: u64) -> i32 = "TTF_GetFontHeight";
+    fn ascent(font: u64) -> i32 = "TTF_GetFontAscent";
+    fn size(font: u64, text: [u8], mut w: i32, mut h: i32) -> bool = "TTF_GetStringSize";
+    fn render(font: u64, text: [u8]) -> u64 = "actuon_text_render";
+    fn canvas(w: i32, h: i32) -> u64 = "actuon_text_canvas";
+    fn paste(run: u64, canvas: u64, x: i32, y: i32) = "actuon_text_paste";
+}
+
+shareable extern service Surfaces {
+    fn info(@ptr bytes: [u8], len: i32, mut w: i32, mut h: i32, mut channels: i32) -> i32 = "stbi_info_from_memory";
+    fn decode(bytes: [u8]) -> u64 = "actuon_image_decode";
+    fn size(surface: u64, mut w: i32, mut h: i32) = "actuon_surface_size";
+    fn copy(surface: u64, mut out: [u8], out_w: i32, x: i32, y: i32) -> bool = "actuon_surface_copy";
+    fn save_bmp(surface: u64, @ptr path: [u8]) -> bool = "SDL_SaveBMP";
+    fn save_png(surface: u64, @ptr path: [u8]) -> bool = "SDL_SavePNG";
+    fn destroy(surface: u64) = "SDL_DestroySurface";
+}
+
+pub bundle Access = { Gpu, Fonts, Surfaces }
+
+pub fn rgb(value: u32) -> actuon_client.skin.Color { actuon_client.skin.Color { r: (value >> 16).to_u8(), g: (value >> 8).to_u8(), b: value.to_u8() } }
+
+pub const WHITE: actuon_client.skin.Color = actuon_client.skin.Color { r: 0xec, g: 0xf0, b: 0xf8 }
+pub const DIM: actuon_client.skin.Color = actuon_client.skin.Color { r: 0xa7, g: 0xb4, b: 0xcf }
+pub const BG: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x0a, g: 0x0e, b: 0x18 }
+pub const WELL: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x05, g: 0x08, b: 0x10 }
+pub const RULE: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x26, g: 0x30, b: 0x44 }
+pub const PLATE: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x14, g: 0x1b, b: 0x2b }
+pub const SHEET: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x1a, g: 0x24, b: 0x38 }
+pub const SLAB: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x24, g: 0x2f, b: 0x46 }
+pub const ACCENT: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x48, g: 0x9c, b: 0xff }
+pub const INK: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x04, g: 0x15, b: 0x2e }
+pub const HOVER: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x78, g: 0xb6, b: 0xff }
+pub const SKY: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x88, g: 0xbf, b: 0xff }
+pub const CYAN: actuon_client.skin.Color = actuon_client.skin.Color { r: 0xb0, g: 0xd4, b: 0xff }
+pub const STEEL: actuon_client.skin.Color = actuon_client.skin.Color { r: 0x69, g: 0x7a, b: 0x9b }
+pub const DANGER: actuon_client.skin.Color = actuon_client.skin.Color { r: 0xff, g: 0x71, b: 0x79 }
+pub const AMBER: actuon_client.skin.Color = actuon_client.skin.Color { r: 0xff, g: 0xc9, b: 0x68 }
+const OPAQUE: actuon_client.skin.Color = actuon_client.skin.Color { r: 255, g: 255, b: 255 }
+
+// Unit step from rest, evaluated at elapsed time so a dropped frame cannot change the trajectory.
+fn spring(ms: u64, damping: f32, stiffness: f32) -> f32 {
+    let t = ms.to_f32() * (stiffness.sqrt() / 1000.0)
+    let envelope = std.f32.exp(-damping * t)
+    if damping == 1.0 { return 1.0 - envelope * (1.0 + t) }
+    let freq = (1.0 - damping * damping).sqrt()
+    1.0 - envelope * (std.f32.cos(freq * t) + damping / freq * std.f32.sin(freq * t))
+}
+
+pub fn fast(ms: u64) -> f32 { if ms >= 320 { 1.0 } else { spring(ms, 0.6, 800.0) } }
+pub fn space(ms: u64) -> f32 { if ms >= 460 { 1.0 } else { spring(ms, 0.8, 380.0) } }
+pub fn slow_space(ms: u64) -> f32 { if ms >= 640 { 1.0 } else { spring(ms, 0.8, 200.0) } }
+pub fn fade(ms: u64) -> f32 { if ms >= 190 { 1.0 } else { spring(ms, 1.0, 1600.0) } }
+pub fn fast_fade(ms: u64) -> f32 { if ms >= 125 { 1.0 } else { spring(ms, 1.0, 3800.0) } }
+
+pub fn mix(a: actuon_client.skin.Color, b: actuon_client.skin.Color, t: f32) -> actuon_client.skin.Color {
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    actuon_client.skin.Color { r: mix_byte(a.r, b.r, k), g: mix_byte(a.g, b.g, k), b: mix_byte(a.b, b.b, k), a: mix_byte(a.a, b.a, k) }
+}
+
+fn mix_byte(x: u8, y: u8, k: f32) -> u8 { (x.to_f32() + (y.to_f32() - x.to_f32()) * k).to_u8() }
+
+/// A handle: whoever made it gives it back once with `Gfx.destroy`.
+@derive(Copy, Eq, Show)
+pub struct Texture { id: u64, pub w: f32, pub h: f32 }
+
+@repr(C) @derive(Copy)
+pub struct Vertex { x: f32, y: f32, u: f32, v: f32, r: u8, g: u8, b: u8, a: u8 }
+
+/// `clip_w` below 0 is no clip.
+@repr(C) @derive(Copy)
+pub struct Cmd { tex: u64, first: u32, count: u32, add: u32, nearest: u32, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32 }
+
+@derive(Copy, Eq)
+struct Box { x: i32, y: i32, w: i32, h: i32 }
+
+const NO_CLIP: Box = Box { x: 0, y: 0, w: -1, h: -1 }
+
+@derive(Copy)
+struct State { add: bool = false, nearest: bool = false, clip: Box = NO_CLIP }
+
+/// Negative U is an untextured shape.
+fn vert(x: f32, y: f32, c: actuon_client.skin.Color) -> Vertex { Vertex { x, y, u: -1.0, v: -1.0, r: c.r, g: c.g, b: c.b, a: c.a } }
+
+struct Batch { verts: Vec<Vertex> = [], idx: Vec<u32> = [], cmds: Vec<Cmd> = [] }
+
+fn Batch.reset(mut b: Batch) {
+    b.verts.clear()
+    b.idx.clear()
+    b.cmds.clear()
+}
+
+fn Batch.quad(mut b: Batch, tex: u64, state: State, v: [Vertex; 4]) {
+    let base = b.verts.len().to_u32()
+    let first = b.idx.len().to_u32()
+    for i in 0..4 { b.verts.push(v[i]) }
+    for i in [0u32, 1, 2, 0, 2, 3] { b.idx.push(base + i) }
+    b.finish(tex, state, first)
+}
+
+/// A convex outline, as a fan about its first corner.
+fn Batch.fan(mut b: Batch, tex: u64, state: State, v: [Vertex]) {
+    let base = b.verts.len().to_u32()
+    let first = b.idx.len().to_u32()
+    for p in v { b.verts.push(p) }
+    for i in 2..v.len() {
+        b.idx.push(base)
+        b.idx.push(base + i.to_u32() - 1)
+        b.idx.push(base + i.to_u32())
+    }
+    b.finish(tex, state, first)
+}
+
+/// The strip between two outlines of the same length; `closed` joins the last pair to the first.
+fn Batch.band(mut b: Batch, state: State, outer: [Vertex], inner: [Vertex], closed: bool = true) {
+    let n = outer.len().to_u32()
+    let base = b.verts.len().to_u32()
+    let first = b.idx.len().to_u32()
+    for p in outer { b.verts.push(p) }
+    for p in inner { b.verts.push(p) }
+    for i in 0..if closed { n } else { n - 1 } {
+        let j = (i + 1) % n
+        for k in [i, j, i + n, j, j + n, i + n] { b.idx.push(base + k) }
+    }
+    b.finish(0, state, first)
+}
+
+fn Batch.finish(mut b: Batch, tex: u64, state: State, first: u32) {
+    let count = b.idx.len().to_u32() - first
+    if !b.cmds.is_empty() {
+        let at = b.cmds.len() - 1
+        let last = b.cmds[at]
+        let fits_tex = tex == 0 || last.tex == 0 || last.tex == tex
+        // A shape ignores the sampler, so it never decides one: the first texture after it does.
+        let same_sampler = tex == 0 || last.tex == 0 || (last.nearest == 1) == state.nearest
+        let same_clip = last.clip_x == state.clip.x && last.clip_y == state.clip.y && last.clip_w == state.clip.w && last.clip_h == state.clip.h
+        if fits_tex && same_sampler && same_clip && (last.add == 1) == state.add {
+            if last.tex == 0 && tex != 0 {
+                b.cmds[at].tex = tex
+                b.cmds[at].nearest = flag(state.nearest)
+            }
+            b.cmds[at].count = last.count + count
+            return
+        }
+    }
+    b.cmds.push(Cmd { tex, first, count, add: flag(state.add), nearest: flag(state.nearest), clip_x: state.clip.x, clip_y: state.clip.y, clip_w: state.clip.w, clip_h: state.clip.h })
+}
+
+fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+fn sprite_verts(t: Texture, src: actuon_client.skin.Rect, dst: actuon_client.skin.Rect, o: actuon_client.skin.Look) -> [Vertex; 4] {
+    let (x0, x1) = (src.x / t.w, (src.x + src.w) / t.w)
+    let (y0, y1) = (src.y / t.h, (src.y + src.h) / t.h)
+    let (left, right) = if o.flip_x { (x1, x0) } else { (x0, x1) }
+    let (top, bottom) = if o.flip_y { (y1, y0) } else { (y0, y1) }
+    let c = o.color
+    let (sn, cs) = if o.angle == 0.0 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(o.angle * std.f32.PI / 180.0) }
+    [turned(0.0, 0.0, left, top, dst, o, sn, cs), turned(dst.w, 0.0, right, top, dst, o, sn, cs), turned(dst.w, dst.h, right, bottom, dst, o, sn, cs), turned(0.0, dst.h, left, bottom, dst, o, sn, cs)]
+}
+
+fn turned(x: f32, y: f32, u: f32, v: f32, dst: actuon_client.skin.Rect, o: actuon_client.skin.Look, sn: f32, cs: f32) -> Vertex {
+    let px = x - o.pivot_x
+    let py = y - o.pivot_y
+    let c = o.color
+    Vertex { x: dst.x + o.pivot_x + px * cs - py * sn, y: dst.y + o.pivot_y + px * sn + py * cs, u, v, r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+const PER_CORNER: u64 = 9
+
+/// A rounded box's edge, clockwise from the bottom right.
+fn rim(x: f32, y: f32, w: f32, h: f32, radius: f32, inset: f32, c: actuon_client.skin.Color) -> Vec<Vertex> {
+    let r = std.f32.max(0.0, std.f32.min(radius, std.f32.min(w / 2.0, h / 2.0)) - inset)
+    let out = Vec.with_capacity<Vertex>(4 * PER_CORNER)
+    for side in 0..4u64 {
+        for i in 0..PER_CORNER {
+            let (sn, cs) = std.f32.sin_cos(std.f32.HALF_PI * i.to_f32() / (PER_CORNER - 1).to_f32())
+            let dx = inset + r * (1.0 - cs)
+            let dy = inset + r * (1.0 - sn)
+            out.push(match side {
+                0 => vert(x + w - dx, y + h - dy, c),
+                1 => vert(x + dy, y + h - dx, c),
+                2 => vert(x + dx, y + dy, c),
+                _ => vert(x + w - dy, y + dx, c),
+            })
+        }
+    }
+    out
+}
+
+const FONT_SIZES: [u32; 20] = [12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 28, 32, 36, 40, 48, 56, 64, 72, 96, 144]
+const HEAVY_FROM_SIZE: u32 = 20
+const ATLAS_W: i32 = 2048
+const ATLAS_H: i32 = 1024
+
+fn font_index(size: u32) -> u64 {
+    for i in 0..FONT_SIZES.len() { if FONT_SIZES[i] >= size { return i } }
+    FONT_SIZES.len() - 1
+}
+
+@derive(Copy)
+struct TextEntry { tex: Texture, x: f32, y: f32, w: f32, h: f32, frame: u64, in_atlas: bool }
+
+/// Every short line of text shares this texture. Rows from `dirty_from` to `dirty_to` have changed since it was sent.
+struct Atlas {
+    tex: Option<Texture> = .None
+    pixels: Vec<u8> = []
+    pen_x: i32 = 1
+    pen_y: i32 = 1
+    shelf_h: i32 = 0
+    dirty_from: i32 = ATLAS_H
+    dirty_to: i32 = 0
+    used_frame: u64 = 0
+    needs_reset: bool = false
+}
+
+pub struct Gfx {
+    win: u64 = 0
+    pub lang: actuon_client.i18n.Lang = .En
+    pub upscale_on: bool = false
+    upscale_tried: bool = false
+    upscale_ready: bool = false
+    vsync_wanted: Option<i32> = .None
+    reflex_wanted: Option<i32> = .None
+    batch: Batch = Batch {}
+    state: State = State {}
+    /// Freed once the frame that may draw them is sent.
+    dead: Vec<Texture> = []
+    /// Widest side the device takes.
+    max_texture: i32 = 8192
+    fonts: Vec<u64> = []
+    cjk_fonts: Vec<u64> = []
+    /// The file the next text is set in, empty for the built-in fonts.
+    pub text_font: str = ""
+    /// 0 remembers a file that would not open.
+    file_fonts: Map<(str, u32), u64> = Map.new()
+    text_cache: Map<(str, str, u32), TextEntry> = Map.new()
+    size_cache: Map<(str, str, u32), (f32, f32)> = Map.new()
+    atlas: Atlas = Atlas {}
+    pub frame: u64 = 0
+    pub w: f32 = 1280.0
+    pub h: f32 = 720.0
+    /// In render pixels.
+    pub mx: f32 = -1.0
+    pub my: f32 = -1.0
+    offset_x: f32 = 0.0
+    offset_y: f32 = 0.0
+    pub down: bool = false
+    pub clicked: bool = false
+    pub hits_blocked: bool = false
+    pub right_clicked: bool = false
+    pub wheel: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpenError { Ttf, Device }
+
+pub fn Gfx.open(win: u64) -> Gfx needs { Access } fails { OpenError } {
+    if !Fonts.init() { fail OpenError.Ttf }
+    if !Gpu.open(win) { fail OpenError.Device }
+    let g = Gfx { win, max_texture: Gpu.max_texture() }
+    g.open_fonts()
+    g
+}
+
+fn Gfx.open_fonts(mut g: Gfx) needs { Fonts } {
+    for size in FONT_SIZES {
+        let heavy = if size >= HEAVY_FROM_SIZE { 1u32 } else { 0 }
+        g.fonts.push(Fonts.open(heavy, size.to_f32()))
+        g.cjk_fonts.push(Fonts.open(2 + heavy, size.to_f32()))
+    }
+}
+
+pub fn Gfx.close(move g: Gfx) needs { Access } {
+    g.close_file_fonts()
+    for f in g.fonts { if f != 0 { Fonts.close(f) } }
+    for f in g.cjk_fonts { if f != 0 { Fonts.close(f) } }
+    Fonts.quit()
+    let drop: Vec<Texture> = []
+    g.text_cache.for_each { _, e => if !e.in_atlas { drop.push(e.tex) } }
+    for t in drop { g.destroy(t) }
+    if g.atlas.tex is .Some(t) { g.destroy(t) }
+    g.reap()
+    Gpu.close()
+}
+
+/// 0 off, 1 on, anything else adaptive.
+pub fn Gfx.set_vsync(mut g: Gfx, mode: i32) { g.vsync_wanted = .Some(mode) }
+
+/// 0 off, 1 on, 2 on with Boost.
+pub fn Gfx.set_reflex(mut g: Gfx, mode: i32) { g.reflex_wanted = .Some(mode) }
+
+/// Call before anything the frame samples, so input and the song clock are read at a steady phase of the refresh.
+pub fn Gfx.wait_frame(mut g: Gfx) needs { Gpu } {
+    if g.vsync_wanted is .Some(mode) { Gpu.vsync(mode) }
+    g.vsync_wanted = .None
+    if g.reflex_wanted is .Some(mode) { Gpu.reflex(mode) }
+    g.reflex_wanted = .None
+    Gpu.wait()
+}
+
+pub fn Gfx.begin_frame(mut g: Gfx) needs { Gpu } {
+    g.frame += 1
+    let w: i32 = 0
+    let h: i32 = 0
+    let _ = Gpu.window_pixels(g.win, mut w, mut h)
+    g.w = std.num.max(w, 1).to_f32()
+    g.h = std.num.max(h, 1).to_f32()
+    g.batch.reset()
+    g.state = State {}
+    if g.atlas.needs_reset { g.reset_atlas() }
+    if g.text_cache.len() > 2048 { g.evict() }
+    if g.size_cache.len() > 4096 { g.size_cache = Map.new() }
+}
+
+pub fn Gfx.pixel_density(g: Gfx) -> f32 needs { Gpu } { Gpu.pixel_density(g.win) }
+
+fn Gfx.reset_atlas(mut g: Gfx) {
+    g.atlas = Atlas { tex: g.atlas.tex, pixels: std.mem.take(mut g.atlas.pixels), used_frame: g.atlas.used_frame }
+    let drop: Vec<(str, str, u32)> = []
+    g.text_cache.for_each { k, e => if e.in_atlas { drop.push(k.clone()) } }
+    for k in drop { let _ = g.text_cache.remove(k) }
+}
+
+fn Gfx.evict(mut g: Gfx) {
+    let drop: Vec<(str, str, u32)> = []
+    let now = g.frame
+    g.text_cache.for_each { k, e => if !e.in_atlas && e.frame + 120 < now { drop.push(k.clone()) } }
+    for k in drop { if g.text_cache.remove(k) is .Some(e) { g.dead.push(e.tex) } }
+}
+
+pub fn Gfx.sprite(mut g: Gfx, t: Texture, src: actuon_client.skin.Rect, dst: actuon_client.skin.Rect, look: actuon_client.skin.Look = actuon_client.skin.Look {}) {
+    g.batch.quad(t.id, State { add: look.add, nearest: look.nearest, clip: g.state.clip }, sprite_verts(t, src, dst, look))
+}
+
+pub fn Texture.whole(t: Texture) -> actuon_client.skin.Rect { actuon_client.skin.Rect { x: 0.0, y: 0.0, w: t.w, h: t.h } }
+
+/// Drawn as white until it has pixels.
+pub fn Gfx.texture(g: Gfx, w: i32, h: i32) -> Option<Texture> needs { Gpu } {
+    if w <= 0 || h <= 0 || w > g.max_texture || h > g.max_texture { return .None }
+    let id = Gpu.texture_new(w, h)
+    if id == 0 { .None } else { .Some(Texture { id, w: w.to_f32(), h: h.to_f32() }) }
+}
+
+/// Tightly packed RGBA. Waits for the GPU to go idle under Vulkan, so per-frame pixels belong in `stream`.
+pub fn Gfx.texture_from(g: Gfx, px: [u8], w: i32, h: i32) -> Option<Texture> needs { Gpu } {
+    let .Some(t) = g.texture(w, h) else { return .None }
+    if Gpu.texture_update(t.id, px) { return .Some(t) }
+    Gpu.texture_free(t.id)
+    .None
+}
+
+/// Sokol's per-frame upload space is 16 MB, shared with the vertices.
+const STREAM_LIMIT: u64 = 12_582_912
+
+/// `px` is the address of a whole RGBA frame. At most once a frame for each texture, before `present`.
+pub fn Gfx.stream(g: Gfx, t: Texture, px: u64) needs { Gpu } {
+    let len = (t.w * t.h).to_u64() * 4
+    let _ = if len > STREAM_LIMIT { Gpu.texture_update_raw(t.id, px, len) } else { Gpu.texture_stream_raw(t.id, px, 0, t.h.to_i32()) }
+}
+
+pub fn Gfx.destroy(mut g: Gfx, t: Texture) { g.dead.push(t) }
+
+fn Gfx.reap(mut g: Gfx) needs { Gpu } {
+    for t in g.dead { Gpu.texture_free(t.id) }
+    g.dead.clear()
+}
+
+/// Builds the model's shaders, slow on Windows, so call it while loading rather than mid-song.
+pub fn Gfx.prepare_upscaler(mut g: Gfx) needs { Gpu } {
+    if g.upscale_tried { return }
+    g.upscale_tried = true
+    g.upscale_ready = Gpu.prepare_upscaler()
+}
+
+/// Below this the model's doubled frame would mostly be thrown away again.
+const MIN_ENLARGEMENT: f32 = 1.3
+
+/// What to draw for `src`, itself or its enlarged copy kept in `scaled`. `stale` says `src` has new pixels.
+pub fn Gfx.upscaled(g: Gfx, src: Texture, mut scaled: Option<Texture>, mut stale: bool, from: actuon_client.skin.Rect, to: actuon_client.skin.Rect) -> Texture needs { Gpu } {
+    if !g.upscale_on || !g.upscale_ready || from.w <= 0.0 || from.h <= 0.0 { return src }
+    if to.w / from.w < MIN_ENLARGEMENT || to.h / from.h < MIN_ENLARGEMENT { return src }
+    if scaled.is_none() {
+        let id = Gpu.upscale_new(src.id)
+        if id == 0 { return src }
+        scaled = .Some(Texture { id, w: src.w, h: src.h })
+        stale = true
+    }
+    let .Some(out) = scaled else { return src }
+    if stale {
+        stale = false
+        Gpu.upscale_run(src.id, out.id)
+    }
+    out
+}
+
+pub fn Gfx.rect(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, c: actuon_client.skin.Color) { g.vgrad(x, y, w, h, c, c) }
+
+pub fn Gfx.vgrad(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, top: actuon_client.skin.Color, bottom: actuon_client.skin.Color) {
+    g.batch.quad(0, g.state, [vert(x, y, top), vert(x + w, y, top), vert(x + w, y + h, bottom), vert(x, y + h, bottom)])
+}
+
+pub fn Gfx.hgrad(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, left: actuon_client.skin.Color, right: actuon_client.skin.Color) {
+    g.batch.quad(0, g.state, [vert(x, y, left), vert(x + w, y, right), vert(x + w, y + h, right), vert(x, y + h, left)])
+}
+
+/// Lines `half` thick either side of a path, given as points and unit normals, fading over one pixel.
+fn Gfx.ribbon(mut g: Gfx, points: [(f32, f32, f32, f32)], half: f32, c: actuon_client.skin.Color) {
+    let aa = std.f32.min(0.5, half)
+    let offsets: [f32; 4] = [half + aa, half - aa, aa - half, -half - aa]
+    let edges: Vec<Vec<Vertex>> = []
+    for j in 0..4u64 {
+        let color = if j == 0 || j == 3 { c.alpha(0) } else { c }
+        let edge = Vec.with_capacity<Vertex>(points.len())
+        for p in points { edge.push(vert(p.0 + p.2 * offsets[j], p.1 + p.3 * offsets[j], color)) }
+        edges.push(move edge)
+    }
+    for j in 0..3u64 { g.batch.band(g.state, edges[j], edges[j + 1], false) }
+}
+
+const ARC_STEPS: u64 = 48
+
+/// `from`, `to` in radians.
+pub fn Gfx.ring(mut g: Gfx, cx: f32, cy: f32, r: f32, thick: f32, from: f32, to: f32, c: actuon_client.skin.Color) {
+    if r <= 0.0 || thick <= 0.0 || from == to { return }
+    if (to - from).abs() >= std.f32.TAU { return g.outline(cx - r, cy - r, 2.0 * r, 2.0 * r, r, thick, c) }
+    let mid = r - thick / 2.0
+    let points = Vec.with_capacity<(f32, f32, f32, f32)>(ARC_STEPS + 1)
+    for i in 0..=ARC_STEPS {
+        let (sn, cs) = std.f32.sin_cos(from + (to - from) * i.to_f32() / ARC_STEPS.to_f32())
+        points.push((cx + cs * mid, cy + sn * mid, cs, sn))
+        if i == 0 || i == ARC_STEPS { g.disc(cx + cs * mid, cy + sn * mid, thick / 2.0, c) }
+    }
+    g.ribbon(points, thick / 2.0, c)
+}
+
+/// The right half, as two cubic curves from the notch to the tip.
+const HEART: [[(f32, f32); 4]; 2] = [
+    [(0.0, -0.42), (0.32, -1.01), (0.92, -0.81), (0.92, -0.30)],
+    [(0.92, -0.30), (0.92, 0.13), (0.46, 0.48), (0.0, 0.86)],
+]
+const CURVE_STEPS: u64 = 24
+
+/// A point on a cubic curve and the unit normal there.
+fn on_curve(k: [(f32, f32); 4], t: f32) -> (f32, f32, f32, f32) {
+    let s = 1.0 - t
+    let (a, b, c) = (s * s, 2.0 * s * t, t * t)
+    let px = k[0].0 * a + k[1].0 * b + k[2].0 * c
+    let py = k[0].1 * a + k[1].1 * b + k[2].1 * c
+    let vx = k[1].0 * a + k[2].0 * b + k[3].0 * c - px
+    let vy = k[1].1 * a + k[2].1 * b + k[3].1 * c - py
+    let len = std.f32.hypot(vx, vy)
+    (px + vx * t, py + vy * t, vy / len, -vx / len)
+}
+
+pub fn Gfx.heart(mut g: Gfx, cx: f32, cy: f32, r: f32, c: actuon_client.skin.Color) {
+    let half = 0.09 * r
+    // One continuous stroke per half avoids overlapping round caps along the lobes.
+    for sign in [-1.0f32, 1.0] {
+        let points = Vec.with_capacity<(f32, f32, f32, f32)>(2 * CURVE_STEPS + 1)
+        for i in 0..=2 * CURVE_STEPS {
+            let k = std.num.min(i / CURVE_STEPS, 1)
+            let p = on_curve(HEART[k], (i - CURVE_STEPS * k).to_f32() / CURVE_STEPS.to_f32())
+            points.push((cx + sign * p.0 * r, cy + p.1 * r, sign * p.2, p.3))
+        }
+        g.ribbon(points, half, c)
+    }
+    for y in [HEART[0][0].1, HEART[1][3].1] { g.disc(cx, cy + y * r, half, c) }
+}
+
+pub fn Gfx.swords(mut g: Gfx, cx: f32, cy: f32, u: f32, c: actuon_client.skin.Color) {
+    for sign in [-1.0f32, 1.0] {
+        let dx = sign * u
+        let end: f32 = if sign < 0.0 { -2.2 } else { 5.0 }
+        let outer = blade(cx, cy, u, sign, end, 0.5, c.alpha(0))
+        let inner = blade(cx, cy, u, sign, end, -0.5, c)
+        g.batch.fan(0, g.state, inner)
+        g.batch.band(g.state, outer, inner)
+        if sign < 0.0 { g.stroke(cx + 3.1 * dx, cy + 3.1 * u, cx + 5.0 * dx, cy + 5.0 * u, 3.2 * u, c) }
+        g.stroke(cx + 2.2 * dx, cy + 7.8 * u, cx + 7.8 * dx, cy + 2.2 * u, 1.8 * u, c)
+        g.stroke(cx + 5.0 * dx, cy + 5.0 * u, cx + 9.0 * dx, cy + 9.0 * u, 1.9 * u, c)
+        g.disc(cx + 9.0 * dx, cy + 9.0 * u, 1.4 * u, c)
+    }
+}
+
+fn blade(cx: f32, cy: f32, u: f32, sign: f32, end: f32, edge: f32, c: actuon_client.skin.Color) -> Vec<Vertex> {
+    let tip = -9.7 * u - edge * 1.6
+    let long = -8.5 * u - edge
+    let short = -6.2 * u + edge * 0.4
+    let wide = (end + 1.15) * u + edge * 1.414
+    let narrow = (end - 1.15) * u
+    [vert(cx + sign * tip, cy + tip, c), vert(cx + sign * short, cy + long, c), vert(cx + sign * wide, cy + narrow, c), vert(cx + sign * narrow, cy + wide, c), vert(cx + sign * long, cy + short, c)]
+}
+
+pub fn Gfx.disc(mut g: Gfx, cx: f32, cy: f32, r: f32, c: actuon_client.skin.Color) { g.round(cx - r, cy - r, 2.0 * r, 2.0 * r, r, c) }
+
+const CAP: u64 = 7
+
+pub fn Gfx.stroke(mut g: Gfx, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, c: actuon_client.skin.Color) {
+    if thick <= 0.0 { return }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.hypot(dx, dy)
+    if len == 0.0 { return g.disc(x0, y0, thick / 2.0, c) }
+    let r = std.f32.max(0.0, (thick - 1.0) / 2.0)
+    let fill = if thick < 1.0 { c.alpha((c.a.to_f32() * thick).to_u8()) } else { c }
+    let inner = Vec.with_capacity<Vertex>(2 * CAP)
+    let outer = Vec.with_capacity<Vertex>(2 * CAP)
+    for i in 0..2 * CAP {
+        let (sn, cs) = std.f32.sin_cos(std.f32.PI * (i % CAP).to_f32() / (CAP - 1).to_f32())
+        let side: f32 = if i < CAP { 1.0 } else { -1.0 }
+        let nx = side * (-dy * cs - dx * sn) / len
+        let ny = side * (dx * cs - dy * sn) / len
+        let (x, y) = if i < CAP { (x0, y0) } else { (x1, y1) }
+        inner.push(vert(x + nx * r, y + ny * r, fill))
+        outer.push(vert(x + nx * (r + 1.0), y + ny * (r + 1.0), c.alpha(0)))
+    }
+    if r > 0.0 { g.batch.fan(0, g.state, inner) }
+    g.batch.band(g.state, outer, inner)
+}
+
+pub fn Gfx.chevron(mut g: Gfx, cx: f32, cy: f32, width: f32, thick: f32, c: actuon_client.skin.Color) {
+    let dy = width / 4.0
+    g.stroke(cx - width / 2.0, cy - dy, cx, cy + dy, thick, c)
+    g.stroke(cx + width / 2.0, cy - dy, cx, cy + dy, thick, c)
+}
+
+pub fn Gfx.arrow(mut g: Gfx, cx: f32, cy: f32, width: f32, thick: f32, c: actuon_client.skin.Color) {
+    let left = cx - width / 2.0
+    g.stroke(left, cy, cx + width / 2.0, cy, thick, c)
+    g.stroke(left, cy, cx, cy - width / 2.0, thick, c)
+    g.stroke(left, cy, cx, cy + width / 2.0, thick, c)
+}
+
+/// Sprites choose their own blending.
+pub fn Gfx.additive(mut g: Gfx, on: bool) { g.state.add = on }
+
+pub fn Gfx.hit(g: Gfx, x: f32, y: f32, w: f32, h: f32) -> bool { !g.hits_blocked && g.mx >= x && g.mx < x + w && g.my >= y && g.my < y + h }
+
+/// What `slide` moved, for `end_slide` to put back.
+@derive(Copy)
+pub struct Slide { dx: f32, dy: f32, first_vertex: u64, mx: f32, my: f32 }
+
+/// Everything drawn until `end_slide` moves by whole pixels, and the mouse with it.
+pub fn Gfx.slide(mut g: Gfx, x: f32, y: f32) -> Slide {
+    let s = Slide { dx: std.f32.round(x), dy: std.f32.round(y), first_vertex: g.batch.verts.len(), mx: g.mx, my: g.my }
+    g.mx -= s.dx
+    g.my -= s.dy
+    g.offset_x += s.dx
+    g.offset_y += s.dy
+    s
+}
+
+pub fn Gfx.end_slide(mut g: Gfx, s: Slide) {
+    if s.dx == 0.0 && s.dy == 0.0 { return }
+    g.mx = s.mx
+    g.my = s.my
+    g.offset_x -= s.dx
+    g.offset_y -= s.dy
+    for i in s.first_vertex..g.batch.verts.len() {
+        g.batch.verts[i].x += s.dx
+        g.batch.verts[i].y += s.dy
+    }
+}
+
+pub fn Gfx.fade_in(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, age: u64, opacity: f32) {
+    let alpha = (opacity * (1.0 - fade(age))).to_u8()
+    if alpha > 0 { g.rect(x, y, w, h, BG.alpha(alpha)) }
+}
+
+pub fn Gfx.click_in(mut g: Gfx, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !g.clicked || !g.hit(x, y, w, h) { return false }
+    g.clicked = false
+    true
+}
+
+pub fn Gfx.round(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, c: actuon_client.skin.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let inside = rim(x, y, w, h, radius, std.f32.min(0.5, std.f32.min(w / 2.0, h / 2.0)), c)
+    g.batch.fan(0, g.state, inside)
+    g.batch.band(g.state, rim(x, y, w, h, radius, -0.5, c.alpha(0)), inside)
+}
+
+pub fn Gfx.outline(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, thick: f32, c: actuon_client.skin.Color) {
+    if thick <= 0.0 { return }
+    if 2.0 * thick >= std.f32.min(w, h) { return g.round(x, y, w, h, radius, c) }
+    let aa = std.f32.min(0.5, thick / 2.0)
+    let outer = rim(x, y, w, h, radius, aa, c)
+    let inner = rim(x, y, w, h, radius, thick - aa, c)
+    g.batch.band(g.state, rim(x, y, w, h, radius, -aa, c.alpha(0)), outer)
+    if thick > 1.0 { g.batch.band(g.state, outer, inner) }
+    g.batch.band(g.state, inner, rim(x, y, w, h, radius, std.f32.min(thick + aa, std.f32.min(w / 2.0, h / 2.0)), c.alpha(0)))
+}
+
+/// Paints what a rounded box leaves of its square corners.
+pub fn Gfx.corners(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, c: actuon_client.skin.Color) {
+    let edge = rim(x, y, w, h, radius, 0.0, c)
+    let tips = [vert(x + w, y + h, c), vert(x, y + h, c), vert(x, y, c), vert(x + w, y, c)]
+    for i in 0..4u64 {
+        let fan: Vec<Vertex> = [tips[i]]
+        for j in 0..PER_CORNER { fan.push(edge[i * PER_CORNER + j]) }
+        g.batch.fan(0, g.state, fan)
+    }
+}
+
+/// `enter_ms` is the age of an entrance that zooms in.
+@derive(Copy)
+pub struct Cover { pub crop_y: f32 = 0.5, pub alpha: u8 = 255, pub enter_ms: Option<u64> = .None }
+
+pub fn Gfx.cover(mut g: Gfx, t: Texture, x: f32, y: f32, w: f32, h: f32, radius: f32, o: Cover = Cover {}) {
+    if w <= 0.0 || h <= 0.0 || o.alpha == 0 { return }
+    let v = rim(x, y, w, h, radius, 0.0, OPAQUE.alpha(o.alpha))
+    // Clamp the spatial overshoot so the crop never samples outside the jacket.
+    let zoom = if o.enter_ms is .Some(age) { 1.0 + 0.06 * std.f32.max(0.0, 1.0 - space(age)) } else { 1.0 }
+    let k = std.f32.min(t.w / w, t.h / h) / zoom
+    let top = (t.h - h * k) * o.crop_y
+    let left = (t.w - w * k) / 2.0
+    for p in mut v {
+        p.u = std.f32.max(0.0, (left + (p.x - x) * k) / t.w)
+        p.v = (top + (p.y - y) * k) / t.h
+    }
+    g.batch.fan(t.id, State { clip: g.state.clip }, v)
+}
+
+pub fn Gfx.cover_shade(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    let mid = rgb(0x06102f).alpha(68)
+    g.vgrad(x, y + h * 0.33, w, h * 0.19, mid.alpha(0), mid)
+    g.vgrad(x, y + h * 0.52, w, h * 0.48, mid, rgb(0x070b1a).alpha(247))
+    g.corners(x, y, w, h, radius, BG)
+}
+
+pub fn Gfx.row_shade(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, radius: f32, selected: f32) {
+    let stops: [f32; 5] = if g.w <= 960.0 { [0.0, 0.36, 0.56, 0.65, 0.87] } else { [0.0, 0.30, 0.60, 0.69, 0.97] }
+    let shades = [
+        mix(rgb(0x060e22).alpha(250), rgb(0x095acf).alpha(245), selected),
+        mix(rgb(0x081127).alpha(232), rgb(0x073d97).alpha(222), selected),
+        mix(rgb(0x071125).alpha(71), rgb(0x0757b8).alpha(8), selected),
+        mix(rgb(0x071127).alpha(85), rgb(0x04388f).alpha(51), selected),
+        mix(rgb(0x060c1b).alpha(232), rgb(0x062963).alpha(237), selected),
+    ]
+    for i in 1..5u64 { g.hgrad(x + w * stops[i - 1], y, w * (stops[i] - stops[i - 1]), h, shades[i - 1], shades[i]) }
+    g.rect(x + w * stops[4], y, w * (1.0 - stops[4]), h, shades[4])
+    g.corners(x, y, w, h, radius, BG)
+}
+
+pub fn Gfx.panel(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, label: str) needs { Access } {
+    let u = g.unit()
+    g.round(x, y, w, h, 16.0 * u, PLATE)
+    if !label.is_empty() { g.text(label, x + 10.0 * u, y + 4.0 * u, g.scaled(12.0), DIM) }
+}
+
+/// A button with no plate until the mouse is over it; true when clicked.
+pub fn Gfx.ghost(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, label: str, size: u32, c: actuon_client.skin.Color, hover: actuon_client.skin.Color) -> bool needs { Access } {
+    let hot = g.hit(x, y, w, h)
+    if hot { g.round(x, y, w, h, h / 2.0, if g.down { SHEET } else { SLAB }) }
+    g.text_centered(label, x + w / 2.0, y + (h - size.to_f32() * 1.3) / 2.0, size, if hot { hover } else { c })
+    g.click_in(x, y, w, h)
+}
+
+pub fn Gfx.clip(mut g: Gfx, x: f32, y: f32, w: f32, h: f32) {
+    g.state.clip = Box { x: (std.f32.trunc(x) + g.offset_x).to_i32(), y: (std.f32.trunc(y) + g.offset_y).to_i32(), w: std.num.max(w.to_i32(), 0), h: std.num.max(h.to_i32(), 0) }
+}
+
+pub fn Gfx.unclip(mut g: Gfx) { g.state.clip = NO_CLIP }
+
+/// Keeps text legible on laptops and fits the full layout below 648p.
+pub fn Gfx.unit(g: Gfx) -> f32 { std.f32.min(g.h / 720.0, std.f32.max(0.9, g.h / 900.0)) }
+
+pub fn Gfx.body_inset(g: Gfx) -> f32 { (g.h - 720.0 * g.unit()) / 2.0 }
+
+pub fn Gfx.scaled(g: Gfx, n: f32) -> u32 { std.f32.round(n * g.unit()).to_u32() }
+
+fn Gfx.font_for(mut g: Gfx, size: u32) -> u64 needs { Fonts } {
+    if g.fonts.is_empty() { return 0 }
+    let builtin = g.fonts[font_index(size)]
+    if g.text_font.is_empty() { return builtin }
+    let key = (g.text_font.clone(), size)
+    if g.file_fonts.lookup(key) is .Some(f) { return if f == 0 { builtin } else { f } }
+    let font = Fonts.open_file(actuon_client.fs.c_bytes(g.text_font), size.to_f32())
+    // Skin fonts are usually Japanese only: song titles fall through to the built-in chain.
+    if font != 0 && builtin != 0 { let _ = Fonts.add_fallback(font, builtin) }
+    g.file_fonts.insert(key, font)
+    if font == 0 { builtin } else { font }
+}
+
+/// Skins that stay loaded open theirs again on their next new text.
+pub fn Gfx.close_file_fonts(mut g: Gfx) needs { Fonts } {
+    for f in g.file_fonts.values_view() { if f != 0 { Fonts.close(f) } }
+    g.file_fonts = Map.new()
+}
+
+/// The first font that has the character, or the main one.
+fn pick(main: u64, cjk: u64, cp: u32) -> u64 needs { Fonts } {
+    if !Fonts.has_glyph(main, cp) && cjk != 0 && Fonts.has_glyph(cjk, cp) { cjk } else { main }
+}
+
+/// SDL_ttf sets a fallback glyph below the main baseline, so text splits where the font changes: each run's font and end.
+fn runs(main: u64, cjk: u64, text: str) -> Vec<(u64, u64)> needs { Fonts } {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        let font = pick(main, cjk, d.c)
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == font { out[last - 1].1 = at } else { out.push((font, at)) }
+    }
+    out
+}
+
+fn Gfx.measure_runs(g: Gfx, main: u64, size: u32, text: str) -> Option<(f32, f32)> needs { Fonts } {
+    let list = runs(main, g.cjk_fonts[font_index(size)], text)
+    let total: i32 = 0
+    let height: i32 = 0
+    let from: u64 = 0
+    for run in list {
+        let w: i32 = 0
+        if !Fonts.size(run.0, std.bytes.of_str(text[from..run.1]), mut w, mut height) { return .None }
+        total += w
+        from = run.1
+    }
+    if list.len() != 1 || list[0].0 != main { height = Fonts.height(main) }
+    .Some((total.to_f32(), height.to_f32()))
+}
+
+/// A surface in opaque white, tinted when drawn, so every color shares it. 0 when it could not be made.
+fn Gfx.render_runs(g: Gfx, main: u64, size: u32, text: str) -> u64 needs { Fonts, Surfaces } {
+    let list = runs(main, g.cjk_fonts[font_index(size)], text)
+    if list.len() == 1 && list[0].0 == main { return Fonts.render(main, std.bytes.of_str(text)) }
+    let .Some(box) = g.measure_runs(main, size, text) else { return 0 }
+    let canvas = Fonts.canvas(box.0.to_i32(), Fonts.height(main))
+    if canvas == 0 { return 0 }
+    let x: i32 = 0
+    let from: u64 = 0
+    for run in list {
+        let part = Fonts.render(run.0, std.bytes.of_str(text[from..run.1]))
+        from = run.1
+        if part == 0 { continue }
+        let w: i32 = 0
+        let h: i32 = 0
+        Surfaces.size(part, mut w, mut h)
+        Fonts.paste(part, canvas, x, Fonts.ascent(main) - Fonts.ascent(run.0))
+        Surfaces.destroy(part)
+        x += w
+    }
+    canvas
+}
+
+/// Where the atlas has room for a picture with a pixel of padding around it.
+fn Gfx.place_in_atlas(mut g: Gfx, w: i32, h: i32) -> Option<(i32, i32)> {
+    if w <= 0 || h <= 0 || w + 2 > ATLAS_W || h + 2 > ATLAS_H / 2 { return .None }
+    if g.atlas.pen_x + w + 1 > ATLAS_W {
+        g.atlas.pen_x = 1
+        g.atlas.pen_y += g.atlas.shelf_h + 1
+        g.atlas.shelf_h = 0
+    }
+    if g.atlas.pen_y + h + 1 > ATLAS_H {
+        // Resetting mid-frame would overwrite pixels earlier draw calls still sample.
+        if g.atlas.used_frame == g.frame {
+            g.atlas.needs_reset = true
+            return .None
+        }
+        g.reset_atlas()
+    }
+    let at = (g.atlas.pen_x, g.atlas.pen_y)
+    g.atlas.pen_x += w + 1
+    g.atlas.shelf_h = std.num.max(g.atlas.shelf_h, h)
+    g.atlas.dirty_from = std.num.min(g.atlas.dirty_from, at.1 - 1)
+    g.atlas.dirty_to = std.num.max(g.atlas.dirty_to, at.1 + h + 1)
+    .Some(at)
+}
+
+/// Transparent white padding prevents bilinear dark fringes at glyph borders.
+fn Gfx.pad_atlas(mut g: Gfx, x: i32, y: i32, w: i32, h: i32) {
+    for row in y - 1..y + h + 1 {
+        for col in x - 1..x + w + 1 {
+            if row >= y && row < y + h && col == x { continue }
+            if row >= y && row < y + h && col > x && col < x + w { continue }
+            let at = ((row * ATLAS_W + col) * 4).to_u64()
+            for k in 0..3u64 { g.atlas.pixels[at + k] = 255 }
+            g.atlas.pixels[at + 3] = 0
+        }
+    }
+}
+
+fn Gfx.text_entry(mut g: Gfx, text: str, size: u32) -> Option<TextEntry> needs { Access } {
+    if text.is_empty() { return .None }
+    let key = (text.clone(), g.text_font.clone(), size)
+    if g.text_cache.lookup(key) is .Some(e) {
+        let seen = TextEntry { frame: g.frame, ..e }
+        g.text_cache.insert(key, seen)
+        return .Some(seen)
+    }
+    let font = g.font_for(size)
+    if font == 0 { return .None }
+    let surface = g.render_runs(font, size, text)
+    if surface == 0 { return .None }
+    defer Surfaces.destroy(surface)
+    let .Some(e) = g.upload_text(surface) else { return .None }
+    g.text_cache.insert(key, e)
+    .Some(e)
+}
+
+fn Gfx.upload_text(mut g: Gfx, surface: u64) -> Option<TextEntry> needs { Access } {
+    let w: i32 = 0
+    let h: i32 = 0
+    Surfaces.size(surface, mut w, mut h)
+    if g.atlas.tex.is_none() && g.max_texture >= ATLAS_W {
+        g.atlas.tex = g.texture(ATLAS_W, ATLAS_H)
+        g.atlas.pixels = Vec.zeroed_u8((ATLAS_W * ATLAS_H * 4).to_u64())
+    }
+    if g.atlas.tex is .Some(tex) {
+        if g.place_in_atlas(w, h) is .Some(at) {
+            g.pad_atlas(at.0, at.1, w, h)
+            let _ = Surfaces.copy(surface, mut g.atlas.pixels, ATLAS_W, at.0, at.1)
+            return .Some(TextEntry { tex, x: at.0.to_f32(), y: at.1.to_f32(), w: w.to_f32(), h: h.to_f32(), frame: g.frame, in_atlas: true })
+        }
+    }
+    let .Some(tex) = g.texture_of(surface) else { return .None }
+    .Some(TextEntry { tex, x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32(), frame: g.frame, in_atlas: false })
+}
+
+fn Gfx.texture_of(g: Gfx, surface: u64) -> Option<Texture> needs { Gpu, Surfaces } {
+    let w: i32 = 0
+    let h: i32 = 0
+    Surfaces.size(surface, mut w, mut h)
+    let px = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    if !Surfaces.copy(surface, mut px, w, 0, 0) { return .None }
+    g.texture_fitted(Pixels { px, w, h })
+}
+
+fn Gfx.flush_atlas(mut g: Gfx) needs { Gpu } {
+    if g.atlas.dirty_from >= g.atlas.dirty_to { return }
+    let .Some(t) = g.atlas.tex else { return }
+    let from = g.atlas.dirty_from
+    let _ = Gpu.texture_stream(t.id, g.atlas.pixels.view_of()[(from * ATLAS_W * 4).to_u64()..], from, g.atlas.dirty_to - from)
+    g.atlas.dirty_from = ATLAS_H
+    g.atlas.dirty_to = 0
+}
+
+/// `w` cuts the line there.
+fn Gfx.draw_entry(mut g: Gfx, e: TextEntry, w: f32, dst: actuon_client.skin.Rect, c: actuon_client.skin.Color) {
+    if e.in_atlas { g.atlas.used_frame = g.frame }
+    g.sprite(e.tex, actuon_client.skin.Rect { x: e.x, y: e.y, w, h: e.h }, dst, actuon_client.skin.Look { color: c })
+}
+
+fn Gfx.put(mut g: Gfx, e: TextEntry, x: f32, y: f32, c: actuon_client.skin.Color) {
+    g.draw_entry(e, e.w, actuon_client.skin.Rect { x: std.f32.round(x), y: std.f32.round(y), w: e.w, h: e.h }, c)
+}
+
+pub fn Gfx.text(mut g: Gfx, text: str, x: f32, y: f32, size: u32, c: actuon_client.skin.Color) needs { Access } {
+    if g.text_entry(text, size) is .Some(e) { g.put(e, x, y, c) }
+}
+
+pub fn Gfx.text_centered(mut g: Gfx, text: str, cx: f32, y: f32, size: u32, c: actuon_client.skin.Color) needs { Access } {
+    if g.text_entry(text, size) is .Some(e) { g.put(e, cx - e.w / 2.0, y, c) }
+}
+
+pub fn Gfx.text_right(mut g: Gfx, text: str, right: f32, y: f32, size: u32, c: actuon_client.skin.Color) needs { Access } {
+    if g.text_entry(text, size) is .Some(e) { g.put(e, right - e.w, y, c) }
+}
+
+pub fn Gfx.text_clip(mut g: Gfx, text: str, x: f32, y: f32, max_w: f32, size: u32, c: actuon_client.skin.Color) needs { Access } {
+    let .Some(e) = g.text_entry(text, size) else { return }
+    let w = std.f32.min(e.w, max_w)
+    g.draw_entry(e, w, actuon_client.skin.Rect { x: std.f32.round(x), y: std.f32.round(y), w, h: e.h }, c)
+}
+
+/// Outlined, and squeezed to `max_w`. The size may change every frame: it scales a fixed glyph texture.
+pub fn Gfx.text_pop(mut g: Gfx, text: str, cx: f32, y: f32, size: u32, c: actuon_client.skin.Color, max_w: f32) needs { Access } {
+    let fixed = FONT_SIZES[font_index(size)]
+    let .Some(e) = g.text_entry(text, fixed) else { return }
+    let k = size.to_f32() / fixed.to_f32()
+    let scale = std.f32.min(k, max_w / e.w)
+    let o = size.to_f32() * 0.05 + 1.0
+    let at = actuon_client.skin.Rect { x: cx - e.w * scale / 2.0, y: y + e.h * (k - scale) / 2.0, w: e.w * scale, h: e.h * scale }
+    for d in [(-o, 0.0f32), (o, 0.0), (0.0, -o), (0.0, o)] { g.draw_entry(e, e.w, actuon_client.skin.Rect { x: at.x + d.0, y: at.y + d.1, ..at }, rgb(0x040814)) }
+    g.draw_entry(e, e.w, at, c)
+}
+
+/// A grade, slanted, its A's side by side.
+pub fn Gfx.rank(mut g: Gfx, label: str, cx: f32, cy: f32, height: f32, c: actuon_client.skin.Color) needs { Access } {
+    // Scale a fixed glyph texture so animating the grade never uploads a new font size.
+    let count = if label.starts_with("A") { label.len() } else { 1 }
+    let .Some(e) = g.text_entry(if count > 1 { "A" } else { label }, 144) else { return }
+    if e.in_atlas { g.atlas.used_frame = g.frame }
+    let h = e.h * height / 144.0
+    let w = e.w * height / 144.0
+    let step = height * 0.72
+    let dst = actuon_client.skin.Rect { x: cx - (w + (count - 1).to_f32() * step) / 2.0, y: cy - h / 2.0, w, h }
+    let v = sprite_verts(e.tex, actuon_client.skin.Rect { x: e.x, y: e.y, w: e.w, h: e.h }, dst, actuon_client.skin.Look { color: c })
+    let slant = std.f32.PI / 18.0
+    for i in 0..4u64 { v[i].x += (cy - v[i].y) * std.f32.sin(slant) / std.f32.cos(slant) }
+    for _ in 0..count {
+        g.batch.quad(e.tex.id, g.state, v)
+        for i in 0..4u64 { v[i].x += step }
+    }
+}
+
+pub fn Gfx.measure(mut g: Gfx, text: str, size: u32) -> f32 needs { Access } { g.measure_size(text, size).0 }
+
+pub fn Gfx.measure_size(mut g: Gfx, text: str, size: u32) -> (f32, f32) needs { Access } {
+    if text.is_empty() { return (0.0, 0.0) }
+    let key = (text.clone(), g.text_font.clone(), size)
+    if g.text_cache.lookup(key) is .Some(e) { return (e.w, e.h) }
+    if g.size_cache.lookup(key) is .Some(known) { return known }
+    let font = g.font_for(size)
+    if font == 0 { return (0.0, 0.0) }
+    let size_ = g.measure_runs(font, size, text) ?? (0.0, 0.0)
+    g.size_cache.insert(key, size_)
+    size_
+}
+
+pub fn Gfx.tr(g: Gfx, en: str) -> str { g.lang.tr(en) }
+pub fn Gfx.fill(g: Gfx, en: str, args: Vec<str>) -> str { g.lang.fill(en, args) }
+
+fn Gfx.record(mut g: Gfx, hold_present: bool) -> bool needs { Gpu } {
+    if !g.batch.cmds.is_empty() { g.flush_atlas() }
+    let clear = (BG.r.to_u32() << 16) | (BG.g.to_u32() << 8) | BG.b.to_u32()
+    let drawn = Gpu.draw(g.batch.verts, g.batch.idx, g.batch.cmds, g.w, g.h, clear, hold_present)
+    g.batch.reset()
+    drawn
+}
+
+pub fn Gfx.present(mut g: Gfx) needs { Gpu } {
+    if g.record(false) { Gpu.present() }
+    g.reap()
+}
+
+/// Presents the frame and keeps a copy for `write_shot`, which may run on a task. 0 when there is none.
+pub fn Gfx.present_shot(mut g: Gfx) -> u64 needs { Gpu } {
+    let surface = if g.record(true) { Gpu.shot() } else { 0 }
+    g.reap()
+    surface
+}
+
+/// Frees the surface. BMP stays for `--shot`: tests/ui_shots.py reads its pixels raw.
+pub fn write_shot(surface: u64, path: str) -> bool needs { Surfaces } {
+    if surface == 0 { return false }
+    defer Surfaces.destroy(surface)
+    let c_path = actuon_client.fs.c_bytes(path)
+    if path.ends_with(".bmp") || path.ends_with(".BMP") { Surfaces.save_bmp(surface, c_path) } else { Surfaces.save_png(surface, c_path) }
+}
+
+/// Pixels a chart's own image may have: no chart needs more.
+pub const MAX_CHART_IMAGE_PX: i64 = 16_777_216
+/// Pixels a skin image may have: an 8192 square sheet, 256 MB once decoded.
+pub const MAX_SKIN_IMAGE_PX: i64 = 67_108_864
+
+/// Decoded RGBA, tightly packed.
+pub struct Pixels { pub px: Vec<u8>, pub w: i32, pub h: i32 }
+
+/// Safe on a task. A small file can claim a huge image, so the header is read before anything is decoded.
+pub fn decode(bytes: [u8], max_px: i64) -> Option<Pixels> needs { Surfaces } {
+    let w: i32 = 0
+    let h: i32 = 0
+    let n: i32 = 0
+    if bytes.len() > 0x7fff_ffff || Surfaces.info(bytes, bytes.len().to_i32(), mut w, mut h, mut n) == 0 { return .None }
+    if w <= 0 || h <= 0 || w.to_i64() * h.to_i64() > max_px { return .None }
+    let surface = Surfaces.decode(bytes)
+    if surface == 0 { return .None }
+    defer Surfaces.destroy(surface)
+    Surfaces.size(surface, mut w, mut h)
+    let px = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    if Surfaces.copy(surface, mut px, w, 0, 0) { .Some(Pixels { px, w, h }) } else { .None }
+}
+
+/// An image past the GPU's limit loads squeezed along that axis, not at all otherwise. Sources are fractions, so they hold.
+pub fn Gfx.texture_fitted(g: Gfx, image: Pixels) -> Option<Texture> needs { Gpu } {
+    let w = std.num.min(image.w, g.max_texture)
+    let h = std.num.min(image.h, g.max_texture)
+    if w == image.w && h == image.h { return g.texture_from(image.px, w, h) }
+    g.texture_from(squeeze(image, w, h), w, h)
+}
+
+fn squeeze(image: Pixels, w: i32, h: i32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h.to_u64() {
+        let sy = y * image.h.to_u64() / h.to_u64()
+        for x in 0..w.to_u64() {
+            let at = (sy * image.w.to_u64() + x * image.w.to_u64() / w.to_u64()) * 4
+            for k in 0..4u64 { out.push(image.px[at + k]) }
+        }
+    }
+    out
+}

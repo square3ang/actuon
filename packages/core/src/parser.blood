@@ -1,0 +1,893 @@
+// BMS decoder matching jbms-parser, as built into lr2oraja-endlessdream (GPLv3); docs/spec.md lists differences.
+namespace actuon_core
+
+pub struct ParseOptions {
+    /// Fixed #RANDOM results (replay/seek). Missing entries fall back to `seed`.
+    pub selected_random: Vec<i32> = []
+    pub seed: u64 = 0
+    /// Lifts the memory cap, for charts the player chose to load; anything parsing uploads keeps it.
+    pub unlimited: bool = false
+}
+
+const P1_KEY: i32 = 37
+const P2_KEY: i32 = 73
+const P1_INV: i32 = 109
+const P2_INV: i32 = 145
+const P1_LONG: i32 = 181
+const P2_LONG: i32 = 217
+const P1_MINE: i32 = 469
+const P2_MINE: i32 = 505
+const CH_SCROLL: i32 = 1020
+const CH_SPEED: i32 = 1033
+
+const ASSIGN_BEAT5: [i8; 18] = [0, 1, 2, 3, 4, 5, -1, -1, -1, 6, 7, 8, 9, 10, 11, -1, -1, -1]
+const ASSIGN_BEAT7: [i8; 18] = [0, 1, 2, 3, 4, 7, -1, 5, 6, 8, 9, 10, 11, 12, 15, -1, 13, 14]
+/// Qwilight's BMSCompiler.GetBMSInput: 4K is 11 12 14 15, 6K is 11 12 13 15 18 19, anything else is dropped.
+const ASSIGN_BEAT4: [i8; 18] = [0, 1, -1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+const ASSIGN_BEAT6: [i8; 18] = [0, 1, 2, -1, 3, -1, -1, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+const ASSIGN_POPN: [i8; 18] = [0, 1, 2, 3, 4, -1, -1, -1, -1, -1, 5, 6, 7, 8, -1, -1, -1, -1]
+
+/// Real charts stay under 192k points and a note or two on each, about 30 MiB; past this one is hostile.
+const MAX_BYTES: u64 = 100663296
+const NO_INDEX: u32 = 4294967295
+
+@derive(Copy)
+struct Ln {
+    wav: i32
+    section: f64 = 0.0
+    tl: u32 = NO_INDEX
+    orphan: bool = false
+    end: bool = false
+    pair: u32 = NO_INDEX
+    ln_type: u8 = 0
+    index: i32 = -1
+}
+
+@derive(Copy)
+enum Slot {
+    Normal { wav: i32 }
+    Long { ln: u32 }
+    Mine { wav: i32, damage: f32 }
+}
+
+@derive(Copy)
+struct TempoPoint {
+    section: f64
+    time: f64
+    micro: i64
+    bpm: f64
+    stop: i64 = 0
+    scroll: f64 = 1.0
+    speed: f64 = 1.0
+    bar: bool = false
+}
+
+/// The line is `data[from..to]`.
+@derive(Copy)
+struct BarLine { ch: i32, from: u64, to: u64 }
+
+@derive(Copy)
+struct SoundAt { tl: u32, wav: i32 }
+
+@derive(Copy)
+struct HiddenAt { tl: u32, wav: i32, lane: u8 }
+
+@derive(Copy)
+struct BgaAt { tl: u32, id: i32, layer: BgaLayer }
+
+@derive(Copy)
+struct Section { start: f64, rate: f64 }
+
+struct Decoder {
+    enc: Encoding
+    base62: bool = false
+    lnobj: i32 = -1
+    lnmode: u8 = 0
+    bpm_table: Map<i32, f64> = Map.new()
+    stop_table: Map<i32, f64> = Map.new()
+    scroll_table: Map<i32, f64> = Map.new()
+    speed_table: Map<i32, f64> = Map.new()
+    /// Header number to index in `wavs` or `bmps`; -2 is undefined.
+    wav_ids: Vec<i32>
+    bmp_ids: Vec<i32>
+    bars: Vec<Vec<BarLine>>
+    unlimited: bool
+    /// Bytes the parse holds, against `MAX_BYTES`.
+    used: u64 = 0
+    points: Vec<TempoPoint> = []
+    order: SortedMap<f64, u32>
+    last: u32 = NO_INDEX
+    lns: Vec<Ln> = []
+    lanes: Vec<SortedMap<f64, (u32, Slot)>>
+    /// Only whether some LN covers a point matters, so overlapping LNs merge into disjoint spans, start to end.
+    covered: Vec<SortedMap<f64, f64>>
+    ln_start: [u32; 18] = [NO_INDEX; 18]
+    bg: Vec<SoundAt> = []
+    hidden: Vec<HiddenAt> = []
+    bga: Vec<BgaAt> = []
+}
+
+/// Saturates, so hostile #STOP/#BPM cannot wrap to 0 and slip past TooLong.
+fn trunc_micro(t: f64) -> i64 {
+    if t <= -9.0e18 { return -9000000000000000000 }
+    if !(t < 9.0e18) { return 9000000000000000000 }
+    t.to_i64()
+}
+
+fn digit_value(c: u8, base62: bool) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() + 10 }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + (if base62 { 36 } else { 10 }) }
+    -1
+}
+
+/// -1 when either byte is not a digit.
+fn pair_value(a: u8, b: u8, base62: bool) -> i32 {
+    let x = digit_value(a, base62)
+    let y = digit_value(b, base62)
+    if x < 0 || y < 0 { return -1 }
+    x * (if base62 { 62 } else { 36 }) + y
+}
+
+/// Base-62 charts still store hex/mine data as written; re-read those digits as base 36.
+fn rebase36(data: i32) -> i32 {
+    let hi = data / 62
+    let lo = data % 62
+    (if hi >= 36 { hi - 26 } else { hi }) * 36 + (if lo >= 36 { lo - 26 } else { lo })
+}
+
+fn reserved(line: [u8], word: str) -> bool {
+    if line.len() <= word.len() { return false }
+    for i in 0..word.len() {
+        let c = line[i + 1]
+        if c != word.byte(i) && c != word.byte(i) + 32 { return false }
+    }
+    true
+}
+
+fn trim_line(s: [u8]) -> [u8] from { s } {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && is_blank(s[from]) { from += 1 }
+    while to > from && is_blank(s[to - 1]) { to -= 1 }
+    s[from..to]
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+fn parse_float(s: [u8]) -> Option<f64> {
+    let v = std.num.parse_f64_bytes(trim_line(s)) ?? std.f64.NAN
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+fn parse_int(s: [u8]) -> Option<i32> {
+    let v = std.num.parse_i64_bytes(trim_line(s)) ?? std.i64.MAX
+    if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { .Some(v.to_i32()) } else { .None }
+}
+
+/// The number after the first `from` bytes of a line that must be longer than that.
+fn int_from(line: [u8], from: u64) -> Option<i32> {
+    if line.len() > from { parse_int(line[from..line.len()]) } else { .None }
+}
+
+/// Whether a branch line's number, after its first `from` bytes and a separator, is `value`.
+fn names_value(line: [u8], from: u64, value: i32) -> bool { line.len() > from + 1 && int_from(line, from) == .Some(value) }
+
+/// Gimmick charts reach far past musical tempos, but the UI and timing turn BPM into integers.
+fn valid_bpm(bpm: f64) -> bool { bpm >= 0.001 && bpm <= 1000000000.0 }
+
+/// Moves `at` past the line's end, a CR, LF or CRLF, and gives where the line stops.
+fn line_end(data: [u8], mut at: u64) -> u64 {
+    let end = std.bytes.find_byte2(data, at, data.len(), '\n', '\r')
+    at = end
+    if at < data.len() {
+        if data[at] == '\r' && at + 1 < data.len() && data[at + 1] == '\n' { at += 1 }
+        at += 1
+    }
+    end
+}
+
+/// As beatoraja's `(int)(Math.random() * n)`: a range <= 0 gives 0, so #RANDOM 0 takes branch 1.
+fn SplitMix64.below(mut r: SplitMix64, n: i32) -> i32 {
+    if n <= 0 { return 0 }
+    (r.next() % n.to_u64()).to_i32()
+}
+
+/// Records the value that picks #IF or #CASE branches; `.None` for a line without a number.
+fn pick_branch(line: [u8], is_set: bool, opts: ParseOptions, mut rng: SplitMix64, mut values: Vec<i32>) -> Option<i32> fails { ParseError } {
+    let .Some(r) = int_from(line, if is_set { 10 } else { 7 }) else { return .None }
+    let v = r
+    if !is_set {
+        if values.len() < opts.selected_random.len() {
+            // Untrusted: a value no roll gives would drop every #IF's notes (a range <= 0 rolls 1; replays from before that recorded 2).
+            v = opts.selected_random[values.len()]
+            if v < 1 || v > (if r >= 1 { r } else { 2 }) { fail .BadRandom }
+        } else {
+            v = rng.below(r) + 1
+        }
+    }
+    values.push(v)
+    .Some(v)
+}
+
+@derive(Copy)
+struct Frame { value: i32, matched: bool, active: bool, outer: bool }
+
+fn is_live(stack: Vec<Frame>) -> bool {
+    if stack.is_empty() { return true }
+    stack[stack.len() - 1].outer && stack[stack.len() - 1].active
+}
+
+fn enter_branch(mut stack: Vec<Frame>, hit: bool) {
+    if stack.is_empty() { return }
+    let top = stack.len() - 1
+    stack[top].active = hit
+    if hit { stack[top].matched = true }
+}
+
+struct Branches {
+    rng: SplitMix64
+    values: Vec<i32> = []
+    rolls: Vec<i32> = []
+    ifs: Vec<Frame> = []
+    switches: Vec<Frame> = []
+}
+
+fn Branches.live(b: Branches) -> bool { is_live(b.ifs) && is_live(b.switches) }
+
+/// Runs a #RANDOM, #IF or #SWITCH family line; false when the line is something else.
+fn Branches.control(mut b: Branches, line: [u8], opts: ParseOptions) -> bool fails { ParseError } {
+    if reserved(line, "RANDOM") || reserved(line, "SETRANDOM") {
+        if pick_branch(line, reserved(line, "SETRANDOM"), opts, mut b.rng, mut b.values)? is .Some(v) { b.rolls.push(v) }
+    } else if reserved(line, "SWITCH") || reserved(line, "SETSWITCH") {
+        if pick_branch(line, reserved(line, "SETSWITCH"), opts, mut b.rng, mut b.values)? is .Some(v) {
+            b.switches.push(Frame { value: v, matched: false, active: false, outer: is_live(b.switches) })
+        }
+    } else if reserved(line, "SKIP") {
+        if !b.switches.is_empty() { b.switches[b.switches.len() - 1].active = false }
+    } else if reserved(line, "ENDRANDOM") {
+        let _ = b.rolls.try_pop()
+    } else if reserved(line, "ENDSW") {
+        let _ = b.switches.try_pop()
+    } else if reserved(line, "ELSEIF") {
+        if !b.ifs.is_empty() {
+            let f = b.ifs[b.ifs.len() - 1]
+            enter_branch(mut b.ifs, !f.matched && names_value(line, 7, f.value))
+        }
+    } else if reserved(line, "ELSE") {
+        if !b.ifs.is_empty() {
+            let f = b.ifs[b.ifs.len() - 1]
+            enter_branch(mut b.ifs, !f.matched)
+        }
+    } else if reserved(line, "END") {
+        let _ = b.ifs.try_pop()
+    } else if reserved(line, "IF") {
+        let outer = is_live(b.ifs)
+        if b.rolls.is_empty() {
+            b.ifs.push(Frame { value: 0, matched: false, active: false, outer })
+        } else {
+            let value = b.rolls[b.rolls.len() - 1]
+            let hit = names_value(line, 3, value)
+            b.ifs.push(Frame { value, matched: hit, active: hit, outer })
+        }
+    } else if reserved(line, "CASE") {
+        if !b.switches.is_empty() {
+            let f = b.switches[b.switches.len() - 1]
+            // fallthrough: an active case stays active until #SKIP
+            if !f.active && !f.matched && names_value(line, 5, f.value) { enter_branch(mut b.switches, true) }
+        }
+    } else if reserved(line, "DEF") && !reserved(line, "DEFEXRANK") {
+        if !b.switches.is_empty() {
+            let f = b.switches[b.switches.len() - 1]
+            if !f.active && !f.matched { enter_branch(mut b.switches, true) }
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+fn Decoder.text(mut d: Decoder, s: [u8]) -> str {
+    let out = decode_text(trim_line(s), d.enc)
+    d.used += out.len()
+    out
+}
+
+fn Decoder.path(mut d: Decoder, s: [u8]) -> str { d.text(s).replace("\\", "/") }
+
+/// The two-digit number at `at`, or -1.
+fn Decoder.number(d: Decoder, line: [u8], at: u64) -> i32 {
+    if at + 1 < line.len() { pair_value(line[at], line[at + 1], d.base62) } else { -1 }
+}
+
+fn table_line(mut table: Map<i32, f64>, key: i32, value: Option<f64>) {
+    if key >= 0 && value is .Some(v) { table.insert(key, v) }
+}
+
+struct Rank { value: i32, defex: bool }
+
+fn header_line(mut d: Decoder, mut chart: Chart, mut rank: Rank, line: [u8]) {
+    let n = line.len()
+    if reserved(line, "WAV") && n >= 8 {
+        let key = d.number(line, 4)
+        if key >= 0 {
+            d.wav_ids[key.to_u64()] = chart.wavs.len().to_i32()
+            chart.wavs.push(d.path(line[7..n]))
+        }
+    } else if reserved(line, "BPM") {
+        if n > 4 && line[4] == ' ' {
+            if parse_float(line[5..n]) is .Some(bpm) && valid_bpm(bpm) { chart.bpm = bpm }
+        } else if n > 7 {
+            if parse_float(line[7..n]) is .Some(bpm) && valid_bpm(bpm) { table_line(mut d.bpm_table, d.number(line, 4), .Some(bpm)) }
+        }
+    } else if reserved(line, "BMP") && n >= 8 {
+        let key = d.number(line, 4)
+        if key >= 0 {
+            d.bmp_ids[key.to_u64()] = chart.bmps.len().to_i32()
+            chart.bmps.push(d.path(line[7..n]))
+        }
+    } else if reserved(line, "BACKBMP") && n > 9 {
+        chart.backbmp = d.path(line[9..n])
+    } else if reserved(line, "BANNER") && n > 8 {
+        chart.banner = d.path(line[8..n])
+    } else if reserved(line, "STOP") && n >= 9 {
+        let key = d.number(line, 5)
+        if parse_float(line[8..n]) is .Some(v) { table_line(mut d.stop_table, key, .Some(v.abs() / 192.0)) }
+    } else if reserved(line, "SCROLL") && n >= 11 {
+        let key = d.number(line, 7)
+        table_line(mut d.scroll_table, key, parse_float(line[10..n]))
+    } else if reserved(line, "SPEED") && n >= 10 {
+        let key = d.number(line, 6)
+        table_line(mut d.speed_table, key, parse_float(line[9..n]))
+    } else if reserved(line, "SUBTITLE") && n > 10 {
+        chart.subtitle = d.text(line[10..n])
+    } else if reserved(line, "SUBARTIST") && n > 11 {
+        chart.subartist = d.text(line[11..n])
+    } else if reserved(line, "STAGEFILE") && n > 11 {
+        chart.stagefile = d.path(line[11..n])
+    } else if reserved(line, "TITLE") && n > 7 {
+        chart.title = d.text(line[7..n])
+    } else if reserved(line, "TOTAL") && n > 7 {
+        if parse_float(line[7..n]) is .Some(t) && t > 0.0 {
+            chart.total = t
+            chart.total_defined = true
+        }
+    } else if reserved(line, "ARTIST") && n > 8 {
+        chart.artist = d.text(line[8..n])
+    } else if reserved(line, "GENRE") && n > 7 {
+        chart.genre = d.text(line[7..n])
+    } else if reserved(line, "PLAYLEVEL") && n > 11 {
+        chart.playlevel = d.text(line[11..n])
+    } else if reserved(line, "PREVIEW") && n > 9 {
+        chart.preview = d.path(line[9..n])
+    } else if reserved(line, "RANK") {
+        if int_from(line, 6) is .Some(r) && r >= 0 && r < 5 { rank = Rank { value: r, defex: false } }
+    } else if reserved(line, "DEFEXRANK") {
+        if int_from(line, 11) is .Some(r) && r >= 1 && r <= 1000000 { rank = Rank { value: r, defex: true } }
+    } else if reserved(line, "DIFFICULTY") {
+        if int_from(line, 12) is .Some(v) { chart.difficulty = v }
+    } else if reserved(line, "LNOBJ") && n > 7 {
+        let arg = trim_line(line[7..n])
+        if arg.len() >= 2 { d.lnobj = pair_value(arg[0], arg[1], d.base62) }
+    } else if reserved(line, "LNMODE") {
+        if int_from(line, 8) is .Some(m) && m >= 0 && m <= 3 { d.lnmode = m.to_u8() }
+    }
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn find_base(data: [u8]) -> bool {
+    let base62 = false
+    let at: u64 = 0
+    while at < data.len() {
+        let from = at
+        let line = data[from..line_end(data, mut at)]
+        if line.len() > 5 && line[0] == '#' && line[5] == ' ' && reserved(line, "BASE") { base62 = int_from(line, 6) == .Some(62) }
+    }
+    base62
+}
+
+pub fn parse_bms(raw: [u8], is_pms: bool, opts: ParseOptions) -> Chart fails { ParseError } {
+    // Lines are split on bytes, so UTF-16 becomes UTF-8 first and the UTF-8 BOM is stripped after hashing.
+    match detect_encoding(raw) {
+        .Utf16Le => parse_lines(raw, decode_text(raw, .Utf16Le), .Utf8, is_pms, opts)?,
+        .Utf16Be => parse_lines(raw, decode_text(raw, .Utf16Be), .Utf8, is_pms, opts)?,
+        enc => {
+            let skip: u64 = if raw.starts_with(UTF8_BOM) { 3 } else { 0 }
+            parse_lines(raw, raw[skip..raw.len()], enc, is_pms, opts)?
+        }
+    }
+}
+
+fn parse_lines(raw: [u8], data: [u8], enc: Encoding, is_pms: bool, opts: ParseOptions) -> Chart fails { ParseError } {
+    let chart = Chart { is_pms, md5: std.enc.hex_str(std.crypto.md5(raw)), sha256: std.enc.hex_str(std.crypto.sha256(raw)) }
+    chart.mode = if is_pms { .Popn9 } else { .Beat5 }
+    let d = Decoder {
+        enc,
+        // #BASE must be known before any table is read.
+        base62: find_base(data),
+        wav_ids: Vec.filled(3844, -2),
+        bmp_ids: Vec.filled(3844, -2),
+        bars: Vec.from_fn(1000) { _ => [] },
+        unlimited: opts.unlimited,
+        order: SortedMap.new(),
+        lanes: Vec.from_fn(MAX_LANES) { _ => SortedMap.new() },
+        covered: Vec.from_fn(MAX_LANES) { _ => SortedMap.new() },
+    }
+    let branches = Branches { rng: SplitMix64 { s: opts.seed } }
+    let rank = Rank { value: 2, defex: false }
+    let maxsec: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let from = at
+        let to = line_end(data, mut at)
+        let line = data[from..to]
+        if line.len() < 2 || line[0] != '#' { continue }
+        if is_digit(line[1]) {
+            if !branches.live() { continue }
+            if line.len() > 6 && is_digit(line[2]) && is_digit(line[3]) {
+                let bar = (line[1] - '0').to_u64() * 100 + (line[2] - '0').to_u64() * 10 + (line[3] - '0').to_u64()
+                d.bars[bar].push(BarLine { ch: pair_value(line[4], line[5], false), from, to })
+                d.used += std.mem.size_of<BarLine>()
+                maxsec = std.num.max(maxsec, bar)
+            } else if !is_pms {
+                // Qwilight's own header. It takes no value, and 4K wins over 6K.
+                let name = trim_line(line)
+                if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "#4K") {
+                    chart.mode = .Beat4
+                } else if chart.mode != .Beat4 && std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "#6K") {
+                    chart.mode = .Beat6
+                }
+            }
+            continue
+        }
+        if branches.control(line, opts)? || !branches.live() { continue }
+        header_line(mut d, mut chart, mut rank, line)
+    }
+    chart.has_random = !branches.values.is_empty()
+    chart.random = std.mem.take(mut branches.values)
+    chart.judgerank = if rank.defex { rank.value * 75 / 100 } else { RANK_PERCENT[rank.value.to_u64()] }
+    if chart.judgerank <= 0 { chart.judgerank = 75 }
+    build_chart(mut d, mut chart, data, maxsec)?
+    chart
+}
+
+const RANK_PERCENT: [i32; 5] = [25, 50, 75, 100, 75]
+
+/// Walks a channel line's two-digit objects, skipping the empty ones.
+struct Objects { at: u64, i: u64, count: u64, base62: bool }
+
+fn channel_colon(line: [u8]) -> Option<u64> {
+    if line.len() > 6 && line[6] == ':' { .Some(6) } else { std.bytes.find_byte_opt(line, ':') }
+}
+
+fn Objects.of(line: [u8], base62: bool) -> Objects {
+    let at = match channel_colon(line) {
+        .Some(p) => p + 1,
+        .None => 0,
+    }
+    Objects { at, i: 0, count: (line.len() - at) / 2, base62 }
+}
+
+/// An object's place in the measure, 0 to 1, and its value.
+fn Objects.next(mut o: Objects, line: [u8]) -> Option<(f64, i32)> {
+    while o.i < o.count {
+        let at = o.at + o.i * 2
+        o.i += 1
+        if line[at] == '0' && line[at + 1] == '0' { continue }
+        let v = pair_value(line[at], line[at + 1], o.base62)
+        if v > 0 { return .Some(((o.i - 1).to_f64() / o.count.to_f64(), v)) }
+    }
+    .None
+}
+
+fn build_chart(mut d: Decoder, mut chart: Chart, data: [u8], maxsec: u64) fails { ParseError } {
+    // Any note can change the mode, so it is settled before lanes are assigned.
+    let sections: Vec<Section> = Vec.with_capacity(maxsec + 1)
+    let start = 0.0
+    for i in 0..=maxsec {
+        let rate = 1.0
+        for bl in d.bars[i] {
+            let line = data[bl.from..bl.to]
+            if bl.ch == 2 {
+                if channel_colon(line) is .Some(colon) && parse_float(line[colon + 1..line.len()]) is .Some(r) {
+                    let next = start + r
+                    if r > 0.0 && next > start && next.is_finite() { rate = r }
+                }
+            } else if bl.ch >= P1_KEY {
+                chart.mode = detect_mode(chart.mode, line, bl.ch, d.base62)
+            }
+        }
+        sections.push(Section { start, rate })
+        start += rate
+    }
+
+    d.points.push(TempoPoint { section: 0.0, time: 0.0, micro: 0, bpm: chart.bpm })
+    d.order.set(0.0, 0)
+
+    let assign = match chart.mode {
+        .Popn9 => ASSIGN_POPN,
+        .Beat4 => ASSIGN_BEAT4,
+        .Beat6 => ASSIGN_BEAT6,
+        .Beat7 | .Beat14 => ASSIGN_BEAT7,
+        _ => ASSIGN_BEAT5,
+    }
+    for i in 0..=maxsec {
+        let lines = std.mem.take(mut d.bars[i])
+        if tempo_events(mut d, data, sections[i], lines)? { chart.has_stop = true }
+        let bar = d.point(sections[i].start)?
+        d.points[bar].bar = true
+        for bl in lines { channel_line(mut d, data[bl.from..bl.to], bl.ch, sections[i], assign)? }
+    }
+
+    if d.points[0].bpm == 0.0 { fail .NoBpm }
+    if chart.bpm == 0.0 { chart.bpm = d.points[0].bpm }
+
+    // An LN that never ends disappears, as in jbms-parser.
+    for lane in 0..MAX_LANES { d.drop_open_ln(lane) }
+    flatten(mut d, mut chart)
+}
+
+fn detect_mode(mode: Mode, line: [u8], channel: i32, base62: bool) -> Mode {
+    if !(mode is .Beat5 | .Beat7 | .Beat10) { return mode }
+    for b in [P1_KEY, P2_KEY, P1_INV, P2_INV, P1_LONG, P2_LONG, P1_MINE, P2_MINE] {
+        if channel < b || channel > b + 8 { continue }
+        let is_7k = channel - b >= 7
+        let is_p2 = b == P2_KEY || b == P2_INV || b == P2_LONG || b == P2_MINE
+        let to: Mode = match mode {
+            .Beat5 if is_7k && is_p2 => .Beat14,
+            .Beat5 if is_7k => .Beat7,
+            .Beat5 if is_p2 => .Beat10,
+            .Beat7 if is_p2 => .Beat14,
+            .Beat10 if is_7k => .Beat14,
+            _ => mode,
+        }
+        if to == mode { return mode }
+        let objects = Objects.of(line, base62)
+        return if objects.next(line).is_some() { to } else { mode }
+    }
+    mode
+}
+
+@derive(Copy)
+struct Pending { pos: f64, value: f64 }
+
+fn collect_table(mut out: Vec<Pending>, line: [u8], table: Map<i32, f64>, base62: bool) {
+    let objects = Objects.of(line, base62)
+    while objects.next(line) is .Some(o) {
+        if table.lookup(o.1) is .Some(value) { out.push(Pending { pos: o.0, value }) }
+    }
+}
+
+/// Past the measure's end when there is none left.
+fn pending_pos(items: Vec<Pending>, i: u64) -> f64 { if i < items.len() { items[i].pos } else { 2.0 } }
+
+/// True when it placed a stop.
+fn tempo_events(mut d: Decoder, data: [u8], s: Section, lines: Vec<BarLine>) -> bool fails { ParseError } {
+    let bpm: Vec<Pending> = []
+    let stop: Vec<Pending> = []
+    let scroll: Vec<Pending> = []
+    let speed: Vec<Pending> = []
+    for bl in lines {
+        let line = data[bl.from..bl.to]
+        if bl.ch == 3 {
+            let objects = Objects.of(line, d.base62)
+            while objects.next(line) is .Some(o) {
+                let v = if d.base62 { rebase36(o.1) } else { o.1 }
+                bpm.push(Pending { pos: o.0, value: (v / 36 * 16 + v % 36).to_f64() })
+            }
+        } else if bl.ch == 8 {
+            collect_table(mut bpm, line, d.bpm_table, d.base62)
+        } else if bl.ch == 9 {
+            collect_table(mut stop, line, d.stop_table, d.base62)
+        } else if bl.ch == CH_SCROLL {
+            collect_table(mut scroll, line, d.scroll_table, d.base62)
+        } else if bl.ch == CH_SPEED {
+            collect_table(mut speed, line, d.speed_table, d.base62)
+        }
+    }
+    // Stable, so at equal positions the last definition in the file wins, as jbms-parser's TreeMap.
+    bpm.sort_by_key { p => p.pos }
+    stop.sort_by_key { p => p.pos }
+    scroll.sort_by_key { p => p.pos }
+    speed.sort_by_key { p => p.pos }
+    let ib: u64 = 0
+    let ist: u64 = 0
+    let isc: u64 = 0
+    let isp: u64 = 0
+    while ib < bpm.len() || ist < stop.len() || isc < scroll.len() || isp < speed.len() {
+        let bc = pending_pos(bpm, ib)
+        let st = pending_pos(stop, ist)
+        let sc = pending_pos(scroll, isc)
+        let sp = pending_pos(speed, isp)
+        if sp <= sc && sp <= st && sp <= bc {
+            let p = d.point(s.start + sp * s.rate)?
+            d.points[p].speed = speed[isp].value
+            isp += 1
+        } else if sc <= st && sc <= bc {
+            let p = d.point(s.start + sc * s.rate)?
+            d.points[p].scroll = scroll[isc].value
+            isc += 1
+        } else if bc <= st {
+            let p = d.point(s.start + bc * s.rate)?
+            d.points[p].bpm = bpm[ib].value
+            ib += 1
+        } else {
+            let p = d.point(s.start + st * s.rate)?
+            d.points[p].stop = trunc_micro(240000000.0 * stop[ist].value / d.points[p].bpm)
+            ist += 1
+        }
+    }
+    !stop.is_empty()
+}
+
+/// The tempo point at `section`, made from the one below when new. That one's values are final, as tempo events come first in a measure.
+fn Decoder.point(mut d: Decoder, section: f64) -> u32 fails { ParseError } {
+    if d.last != NO_INDEX && d.points[d.last].section == section { return d.last }
+    // Every note, LN, span and sound starts by getting its point, so this one check bounds all the parse holds.
+    if !d.unlimited && d.used >= MAX_BYTES { fail .TooBig }
+    let pos = d.order.lower(section)
+    if d.order.at(pos) is .Some(e) && e.0 == section {
+        d.last = e.1
+        return e.1
+    }
+    // The point at section 0 comes first, so a new point always has one below it.
+    let below = d.order.at(d.order.before(pos) ?? Pos { chunk: 0, at: 0 }) ?? (0.0, 0)
+    let lower = d.points[below.1]
+    let time = lower.time + lower.stop.to_f64() + 240000000.0 * (section - lower.section) / lower.bpm
+    let id = d.points.len().to_u32()
+    d.points.push(TempoPoint { section, time, micro: trunc_micro(time), bpm: lower.bpm, scroll: lower.scroll, speed: lower.speed })
+    d.order.set(section, id)
+    d.used += std.mem.size_of<TempoPoint>() + std.mem.size_of<(f64, u32)>()
+    d.last = id
+    id
+}
+
+fn Decoder.slot(d: Decoder, lane: u64, section: f64) -> Option<Slot> {
+    if d.lanes[lane].get(section) is .Some(held) { .Some(held.1) } else { .None }
+}
+
+fn Decoder.set_slot(mut d: Decoder, lane: u64, tl: u32, slot: Slot) {
+    let before = d.lanes[lane].len
+    d.lanes[lane].set(d.points[tl].section, (tl, slot))
+    if d.lanes[lane].len > before { d.used += std.mem.size_of<(f64, (u32, Slot))>() }
+}
+
+fn Decoder.clear_slot(mut d: Decoder, lane: u64, section: f64) {
+    let pos = d.lanes[lane].lower(section)
+    if d.lanes[lane].at(pos) is .Some(e) && e.0 == section { let _ = d.lanes[lane].remove(pos) }
+}
+
+fn Decoder.new_ln(mut d: Decoder, ln: Ln) -> u32 {
+    d.lns.push(ln)
+    d.used += std.mem.size_of<Ln>()
+    d.lns.len().to_u32() - 1
+}
+
+/// Ends LN `start` with a new end note at point `tl`.
+fn Decoder.end_ln(mut d: Decoder, lane: u64, start: u32, tl: u32, wav: i32) {
+    let end = d.new_ln(Ln { wav, section: d.points[tl].section, tl, end: true, pair: start, ln_type: d.lnmode })
+    d.lns[start].ln_type = d.lnmode
+    d.lns[start].pair = end
+    d.set_slot(lane, tl, .Long(end))
+    cover(mut d.covered[lane], d.lns[start].section, d.points[tl].section)
+    d.used += std.mem.size_of<(f64, f64)>()
+}
+
+fn Decoder.drop_open_ln(mut d: Decoder, lane: u64) {
+    let open = d.ln_start[lane]
+    if open != NO_INDEX && !d.lns[open].orphan { d.clear_slot(lane, d.lns[open].section) }
+    d.ln_start[lane] = NO_INDEX
+}
+
+fn cover(mut spans: SortedMap<f64, f64>, start: f64, end: f64) {
+    // An end placed before its start covers nothing.
+    if end < start { return }
+    let from = start
+    let to = end
+    let pos = spans.lower(from)
+    if spans.before(pos) is .Some(p) && spans.at(p) is .Some(below) && below.1 >= from { pos = p }
+    while spans.at(pos) is .Some(span) && span.0 <= to {
+        from = std.f64.min(from, span.0)
+        to = std.f64.max(to, span.1)
+        pos = spans.remove(pos)
+    }
+    spans.set(from, to)
+}
+
+fn is_covered(spans: SortedMap<f64, f64>, section: f64) -> bool {
+    let pos = spans.lower(section)
+    if spans.at(pos) is .Some(span) && span.0 == section { return true }
+    if spans.before(pos) is .Some(p) && spans.at(p) is .Some(below) { section <= below.1 } else { false }
+}
+
+@derive(Copy)
+enum Channel { Key, Hidden, Long, Mine, Bg, Bga { layer: BgaLayer } }
+
+const LANE_CHANNELS: [(i32, u64, Channel); 8] = [
+    (P1_KEY, 0, .Key),
+    (P2_KEY, 9, .Key),
+    (P1_INV, 0, .Hidden),
+    (P2_INV, 9, .Hidden),
+    (P1_LONG, 0, .Long),
+    (P2_LONG, 9, .Long),
+    (P1_MINE, 0, .Mine),
+    (P2_MINE, 9, .Mine),
+]
+
+/// What a channel holds and its lane; `.None` for one with no lane in this mode or no meaning here.
+fn channel_of(ch: i32, assign: [i8; 18]) -> Option<(Channel, u64)> {
+    for c in LANE_CHANNELS {
+        if ch >= c.0 && ch < c.0 + 9 {
+            let lane = assign[(ch - c.0).to_u64() + c.1]
+            return if lane < 0 { .None } else { .Some((c.2, lane.to_u64())) }
+        }
+    }
+    match ch {
+        1 => .Some((.Bg, 0)),
+        4 => .Some((.Bga(.Base), 0)),
+        7 => .Some((.Bga(.Layer), 0)),
+        6 => .Some((.Bga(.Poor), 0)),
+        _ => .None,
+    }
+}
+
+fn channel_line(mut d: Decoder, line: [u8], ch: i32, s: Section, assign: [i8; 18]) fails { ParseError } {
+    let .Some(channel) = channel_of(ch, assign) else { return }
+    let lane = channel.1
+    let objects = Objects.of(line, d.base62)
+    while objects.next(line) is .Some(o) {
+        let v = o.1
+        let tl = d.point(s.start + s.rate * o.0)?
+        match channel.0 {
+            .Key => place_key(mut d, lane, tl, v),
+            .Long => place_long(mut d, lane, tl, d.wav_ids[v.to_u64()]),
+            .Mine => {
+                let section = d.points[tl].section
+                if d.slot(lane, section).is_none() && !is_covered(d.covered[lane], section) {
+                    let damage = (if d.base62 { rebase36(v) } else { v }).to_f32()
+                    d.set_slot(lane, tl, .Mine { wav: d.wav_ids[0], damage })
+                }
+            }
+            .Hidden => {
+                d.hidden.push(HiddenAt { tl, wav: d.wav_ids[v.to_u64()], lane: lane.to_u8() })
+                d.used += std.mem.size_of<HiddenAt>()
+            }
+            .Bg => d.add_bg(tl, d.wav_ids[v.to_u64()]),
+            .Bga(layer) => {
+                d.bga.push(BgaAt { tl, id: d.bmp_ids[v.to_u64()], layer })
+                d.used += std.mem.size_of<BgaAt>()
+            }
+        }
+    }
+}
+
+fn Decoder.add_bg(mut d: Decoder, tl: u32, wav: i32) {
+    d.bg.push(SoundAt { tl, wav })
+    d.used += std.mem.size_of<SoundAt>()
+}
+
+fn place_key(mut d: Decoder, lane: u64, tl: u32, v: i32) {
+    if v != d.lnobj {
+        d.set_slot(lane, tl, .Normal(d.wav_ids[v.to_u64()]))
+        return
+    }
+    let pos = d.lanes[lane].lower(d.points[tl].section)
+    let .Some(p) = d.lanes[lane].before(pos) else { return }
+    let .Some(held) = d.lanes[lane].at(p) else { return }
+    match held.1.1 {
+        .Normal(wav) => {
+            let start = d.new_ln(Ln { wav, section: held.0, tl: held.1.0 })
+            d.set_slot(lane, held.1.0, .Long(start))
+            d.end_ln(lane, start, tl, -2)
+        }
+        .Long(start) if d.lns[start].pair == NO_INDEX => {
+            d.end_ln(lane, start, tl, -2)
+            d.ln_start[lane] = NO_INDEX
+        }
+        _ => {}
+    }
+}
+
+fn place_long(mut d: Decoder, lane: u64, tl: u32, wav: i32) {
+    let section = d.points[tl].section
+    let open = d.ln_start[lane]
+    if is_covered(d.covered[lane], section) {
+        if open == NO_INDEX {
+            d.ln_start[lane] = d.new_ln(Ln { wav, orphan: true })
+        } else {
+            d.drop_open_ln(lane)
+        }
+        return
+    }
+    if open == NO_INDEX {
+        if d.slot(lane, section) is .Some(.Normal(held)) && held != wav { d.add_bg(tl, held) }
+        let ln = d.new_ln(Ln { wav, section, tl })
+        d.set_slot(lane, tl, .Long(ln))
+        d.ln_start[lane] = ln
+        return
+    }
+    d.ln_start[lane] = NO_INDEX
+    if d.lns[open].orphan { return }
+    d.clear_between(lane, d.lns[open].section, section)
+    d.end_ln(lane, open, tl, if d.lns[open].wav != wav { wav } else { -2 })
+}
+
+/// Notes a new LN covers sound as background.
+fn Decoder.clear_between(mut d: Decoder, lane: u64, start: f64, end: f64) {
+    while d.lanes[lane].before(d.lanes[lane].lower(end)) is .Some(p) {
+        let .Some(held) = d.lanes[lane].at(p) else { return }
+        if held.0 <= start { return }
+        if held.1.1 is .Normal(wav) { d.add_bg(held.1.0, wav) }
+        let _ = d.lanes[lane].remove(p)
+    }
+}
+
+fn flatten(mut d: Decoder, mut chart: Chart) {
+    let y = 0.0
+    let below: Option<TempoPoint> = .None
+    chart.min_bpm = chart.bpm
+    chart.max_bpm = chart.bpm
+    let cursors = [Pos { chunk: 0, at: 0 }; 18]
+    let keys = chart.mode.keys()
+    let at = Pos { chunk: 0, at: 0 }
+    chart.timelines.reserve(d.points.len())
+    while d.order.at(at) is .Some(entry) {
+        at = d.order.after(at)
+        let tl = d.points[entry.1]
+        if below is .Some(b) { y += (tl.section - b.section) * b.scroll }
+        below = .Some(tl)
+        chart.timelines.push(Timeline { time_us: tl.micro, y, section: tl.section, bpm: tl.bpm, stop_us: tl.stop, scroll: tl.scroll, speed: tl.speed, bar: tl.bar })
+        chart.min_bpm = std.f64.min(chart.min_bpm, tl.bpm)
+        chart.max_bpm = std.f64.max(chart.max_bpm, tl.bpm)
+        for lane in 0..keys {
+            if d.lanes[lane].at(cursors[lane]) is .Some(held) && held.1.0 == entry.1 {
+                cursors[lane] = d.lanes[lane].after(cursors[lane])
+                add_note(mut d, mut chart, tl.micro, y, lane, held.1.1)
+            }
+        }
+    }
+    if !chart.total_defined { chart.total = default_total(chart.total_notes) }
+    chart.hidden = d.hidden.map { h => Hidden { time_us: d.points[h.tl].micro, wav: h.wav, lane: h.lane } }
+    chart.bg = d.bg.map { b => BgSound { time_us: d.points[b.tl].micro, wav: b.wav } }
+    chart.bga = d.bga.map { b => BgaEvent { time_us: d.points[b.tl].micro, id: b.id, layer: b.layer } }
+    finish_chart(mut chart)
+}
+
+fn add_note(mut d: Decoder, mut chart: Chart, time_us: i64, y: f64, lane: u8, slot: Slot) {
+    match slot {
+        .Normal(wav) => {
+            chart.notes.push(Note { time_us, y, wav, lane, kind: .Normal })
+            chart.total_notes += 1
+        }
+        .Mine { wav, damage } => {
+            chart.notes.push(Note { time_us, y, wav, lane, kind: .Mine, damage })
+            chart.has_mine = true
+        }
+        .Long(id) => {
+            let ln = d.lns[id]
+            let index = chart.notes.len().to_i32()
+            d.lns[id].index = index
+            let ln_type: LnType = match ln.ln_type {
+                2 => .Cn,
+                3 => .Hcn,
+                _ => .Ln,
+            }
+            let n = Note { time_us, y, wav: ln.wav, lane, kind: if ln.end { .LnEnd } else { .LnStart }, ln_type, ln_open: ln.ln_type == 0 }
+            if ln.pair != NO_INDEX {
+                let other = d.lns[ln.pair]
+                if other.index >= 0 {
+                    n.pair = other.index
+                    chart.notes[other.index.to_u64()].pair = index
+                    chart.notes[other.index.to_u64()].dropped_end_us = .None
+                } else if !ln.end {
+                    // Cleared when the end is reached on the lane; still set after flatten, the end was overwritten.
+                    n.dropped_end_us = .Some(d.points[other.tl].micro)
+                }
+            }
+            chart.notes.push(n)
+            if !ln.end || ln_type != .Ln { chart.total_notes += 1 }
+            chart.has_ln = true
+        }
+    }
+}

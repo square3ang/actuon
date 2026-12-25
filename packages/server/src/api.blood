@@ -1,0 +1,598 @@
+namespace actuon_server
+
+const MAX_JSON: u64 = 1_048_576
+const MAX_OWNER_CLAIMS: i64 = 50_000
+/// Verification and password hashing run outside the DB pool; table rankings stay well below DB_CONNECTIONS.
+const MAX_CHECKS: u64 = 2
+const MAX_HASHES: u64 = 4
+/// Needs no sign-in and scans every score on a table's charts, so few may run at once.
+const MAX_TABLE_RANKINGS: u64 = 2
+const MAX_UPLOADS: u64 = 8
+/// Bounds buffered non-upload bodies so concurrent 1 MiB requests cannot OOM the service.
+const MAX_BODIES: u64 = 64
+const DB_CONNECTIONS: u64 = 12
+const MAX_PLAYERS_ONLINE: u64 = 1024
+/// A dropped connection stays open here until the proxy gives up on it, so a reconnect overlaps it.
+const MAX_CONNECTIONS_PER_PLAYER: u64 = 4
+const MAX_TABLE_CHARTS: u64 = 8192
+const MAX_TABLE_PLAYERS: u64 = 1000
+const EASY_CLEAR: i64 = 4
+const SCORE_ORDER: str = "s.ex DESC, s.date, s.user"
+const RANK_ORDER: str = "ORDER BY s.verified DESC, s.ex DESC, s.date, s.user"
+const UNSHADOWED: str = "NOT EXISTS (SELECT 1 FROM score v WHERE v.user=s.user AND v.sha256=s.sha256)"
+
+struct Ctx {
+    db_pool: std.sync.Channel<u64>,
+    checks: std.sync.Mutex<Set<i64>>,
+    hashes: std.sync.Semaphore,
+    table_rankings: std.sync.Semaphore,
+    uploads: std.sync.Semaphore,
+    bodies: std.sync.Semaphore,
+    rooms: std.sync.Mutex<Rooms>,
+    online: std.sync.Mutex<Map<i64, u64>>,
+    joins: std.sync.Channel<Joined>,
+    /// Wakes the task that reads `joins`, once it runs.
+    play_waker: std.sync.Mutex<Option<std.sys.Waker>>,
+}
+
+struct Req {
+    method: http.Method,
+    path: str,
+    query: str = "",
+    authorization: Option<str> = .None,
+    real_ip: Option<str> = .None,
+    peer: Option<std.sys.IpAddr> = .None,
+    /// Set when the token was checked before the body was read.
+    user: Option<i64> = .None,
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+@derive(std.Json) struct Credentials { name: str, password: str }
+@derive(std.Json) struct NewName { name: str }
+@derive(std.Json) struct TokenResp { token: str }
+@derive(std.Json) struct ErrorResp { error: str }
+@derive(std.Json) struct AddedResp { added: str }
+@derive(std.Json) struct RemovedResp { removed: str }
+@derive(std.Json) struct StoredResp { stored: u64 }
+@derive(std.Json) struct RivalsResp { rivals: Vec<str> }
+@derive(std.Json) struct TableQuery { sha256: Vec<str> }
+@derive(std.Json) struct Claim { sha256: str, clear: u8, ex: u32, max_combo: u32, miss: u32, date: i64 }
+@derive(std.Json) struct Claims { scores: Vec<Claim> }
+
+@derive(std.Json)
+struct SubmitResp { clear: u8, ex: u32, max_combo: u32, miss: u32, notes: u32, prev_rank: i64 }
+
+@derive(std.Json)
+struct RankingRow { name: str, ex: i64, clear: i64, miss: i64, max_combo: i64, date: i64, verified: bool, you: bool }
+
+@derive(std.Json)
+struct RankingResp {
+    scores: Vec<RankingRow>,
+    // Echoed, so a client can tell a page from an older server's top rows.
+    offset: i64,
+    rank: i64,
+    total: i64,
+    clears: Vec<i64>,
+    title: str,
+    artist: str,
+}
+
+@derive(std.Json) struct RecentRow { sha256: str, name: str, ex: i64, clear: i64, miss: i64, date: i64, title: str }
+@derive(std.Json) struct RecentResp { scores: Vec<RecentRow> }
+@derive(std.Json) struct MyScoreRow { sha256: str, ex: i64, clear: i64, miss: i64, max_combo: i64, date: i64, verified: bool }
+@derive(std.Json) struct MyScoresResp { scores: Vec<MyScoreRow> }
+@derive(std.Json) struct RivalScoreRow { name: str, ex: i64, clear: i64, miss: i64, verified: bool }
+@derive(std.Json) struct RivalScoresResp { scores: Vec<RivalScoreRow> }
+@derive(std.Json) struct TablePlayerRow { name: str, ex: i64, clears: i64, played: i64 }
+@derive(std.Json) struct TableResp { players: Vec<TablePlayerRow> }
+
+@derive(Copy) struct Tally { user: i64, ex: i64 = 0, clears: i64 = 0, played: i64 = 0 }
+struct Counts { verified: i64 = 0, total: i64 = 0, clears: Vec<i64> }
+struct Account { id: i64, pass: str }
+
+fn Ctx.new() -> Ctx {
+    Ctx {
+        db_pool: std.sync.Channel.new<u64>(DB_CONNECTIONS),
+        checks: std.sync.Mutex.new(Set.new<i64>()),
+        hashes: std.sync.Semaphore.new(MAX_HASHES),
+        table_rankings: std.sync.Semaphore.new(MAX_TABLE_RANKINGS),
+        uploads: std.sync.Semaphore.new(MAX_UPLOADS),
+        bodies: std.sync.Semaphore.new(MAX_BODIES),
+        rooms: std.sync.Mutex.new(Rooms.new()),
+        online: std.sync.Mutex.new(Map.new<i64, u64>()),
+        joins: std.sync.Channel.unbounded<Joined>(),
+        play_waker: std.sync.Mutex.new(Option<std.sys.Waker>.None),
+    }
+}
+
+fn Ctx.close(move ctx: Ctx) {
+    let Ctx { db_pool, checks, hashes: _, table_rankings: _, uploads: _, bodies: _, rooms, online, joins, play_waker } = ctx
+    std.sync.Channel.release(move db_pool)
+    std.sync.Channel.release(move joins)
+    let _ = std.sync.Mutex.into_inner(move checks)
+    let _ = std.sync.Mutex.into_inner(move rooms)
+    let _ = std.sync.Mutex.into_inner(move online)
+    if std.sync.Mutex.into_inner(move play_waker) is .Some(waker) { std.sys.Waker.release(move waker) }
+}
+
+/// Each connection serves one request at a time: WAL lets them read while another writes.
+fn Ctx.lend_db(ctx: Ctx) -> Db fails { ApiError } {
+    Db { raw: ctx.db_pool.recv() ?? fail internal_error() }
+}
+
+fn Ctx.return_db(ctx: Ctx, db: Db) {
+    let _ = ctx.db_pool.send(db.raw)
+}
+
+fn busy() -> ApiError { api_error(503, "server is busy") }
+
+/// The caller releases the place it got.
+fn take_place(places: std.sync.Semaphore) fails { ApiError } {
+    if !places.try_acquire_one() { fail busy() }
+}
+
+/// 503 for both limits: clients already try that again, and a sync sends replays in parallel.
+fn Ctx.take_check(ctx: Ctx, user: i64) fails { ApiError } {
+    let taken = ctx.checks.with({ mut running => running.len() < MAX_CHECKS && running.insert(user) })
+    if !taken { fail busy() }
+}
+
+fn Ctx.end_check(ctx: Ctx, user: i64) {
+    ctx.checks.with({ mut running => { let _ = running.remove(user) } })
+}
+
+/// Counts the connection before the upgrade, so the limits hold while it is being opened.
+fn Ctx.open_play(ctx: Ctx, user: i64) fails { ApiError } {
+    let refused: u16 = ctx.online.with({ mut online =>
+        let all: u64 = 0
+        for n in online.values_view() { all += n }
+        let mine = online.lookup(user) ?? 0
+        if all >= MAX_PLAYERS_ONLINE { 503 } else if mine >= MAX_CONNECTIONS_PER_PLAYER { 429 } else {
+            online.insert(user, mine + 1)
+            0
+        }
+    })
+    if refused == 503 { fail busy() }
+    if refused == 429 { fail api_error(429, "too many connections") }
+}
+
+fn Ctx.close_play(ctx: Ctx, user: i64) {
+    // The rooms go while `online` is held: a player who reconnects right now must not be thrown out after joining again.
+    ctx.online.with({ mut online =>
+        let mine = online.lookup(user) ?? 0
+        if mine > 1 { online.insert(user, mine - 1) } else {
+            let _ = online.remove(user)
+            ctx.rooms.with({ mut rooms => rooms.leave(user) })
+        }
+    })
+}
+
+fn body_limit(method: http.Method, path: str) -> u64 {
+    if method == .Post && path.starts_with("/scores/") && valid_sha(path[8..path.len()]) { MAX_CHART + MAX_REPLAY } else { MAX_JSON }
+}
+
+fn query_param(query: str, key: str) -> Option<str> {
+    for pair in query.split("&") {
+        let kv = pair.split_once("=") ?? continue
+        if kv.before == key { return .Some(kv.after.clone()) }
+    }
+    .None
+}
+
+fn int_param(query: str, key: str, fallback: i64) -> i64 {
+    let .Some(text) = query_param(query, key) else { return fallback }
+    std.num.parse_i64(text) ?? fallback
+}
+
+fn percent_decode(text: str) -> str fails { ApiError } {
+    let raw = std.enc.percent_decode_bytes(text) ?? fail api_error(400, "bad name")
+    raw.into_str() ?? fail api_error(400, "bad name")
+}
+
+fn parse_body<T: std.Json>(req: Req) -> T fails { ApiError } {
+    std.json.decode<T>(req.body.to_str() ?? "") ?? fail api_error(400, "bad json")
+}
+
+fn auth(req: Req, db: Db) -> i64 needs { Sqlite } fails { ApiError, DbError } {
+    auth_header(req.authorization, db)?
+}
+
+fn Ctx.authenticate(ctx: Ctx, header: Option<str>) -> i64 needs { Sqlite } fails { ApiError, DbError } {
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    auth_header(header, db)?
+}
+
+fn register(req: Req, ctx: Ctx) -> str needs { Sqlite, std.sys.Random, std.sys.Clock } fails { ApiError, DbError } {
+    let c = parse_body<Credentials>(req)?
+    if !valid_name(c.name) || c.password.len() < 8 || c.password.len() > 1024 {
+        fail api_error(400, "name must be 1-32 letters, digits or _ - . /, and password at least 8")
+    }
+    admit_signup(req, ctx)?
+    let pass = new_password_hash(c.password, ctx)?
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    let token = new_token()?
+    run_unless_taken(db, "INSERT INTO user(name,pass,token) VALUES(?1,?2,?3)", [.Text(c.name.clone()), .Text(pass), .Text(token_hash(token))])?
+    std.json.encode(TokenResp { token })
+}
+
+fn admit_signup(req: Req, ctx: Ctx) needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    register_throttle(db, client_key(req.real_ip, req.peer, 4), client_key(req.real_ip, req.peer, 3))?
+}
+
+fn new_password_hash(password: str, ctx: Ctx) -> str needs { std.sys.Random } fails { ApiError } {
+    take_place(ctx.hashes)?
+    defer ctx.hashes.release(1)
+    hash_password(password, random_bytes(16)?) ?? fail internal_error()
+}
+
+fn run_unless_taken(db: Db, sql: str, args: Vec<Arg>) needs { Sqlite } fails { ApiError, DbError } {
+    try { db.run(sql, args)? } catch {
+        // The low byte is the primary code of an extended one.
+        DbError { code } if code & 0xff == SQLITE_CONSTRAINT => fail api_error(409, "name taken"),
+        _ => ?,
+    }
+}
+
+fn rename(req: Req, db: Db) -> str needs { Sqlite } fails { ApiError, DbError } {
+    let user = auth(req, db)?
+    let name = parse_body<NewName>(req)?.name
+    if !valid_name(name) { fail api_error(400, "name must be 1-32 letters, digits or _ - . /") }
+    run_unless_taken(db, "UPDATE user SET name=?1 WHERE id=?2", [.Text(name.clone()), .Int(user)])?
+    std.json.encode(NewName { name })
+}
+
+/// Login rotates the token, so a leaked one dies at the next login.
+fn login(req: Req, ctx: Ctx) -> str needs { Sqlite, std.sys.Random, std.sys.Clock } fails { ApiError, DbError } {
+    let c = parse_body<Credentials>(req)?
+    let account = find_account(req, ctx, c.name)?
+    check_password(c.password, account.pass, ctx)?
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    let token = new_token()?
+    db.run("UPDATE user SET token=?1 WHERE id=?2", [.Text(token_hash(token)), .Int(account.id)])?
+    std.json.encode(TokenResp { token })
+}
+
+fn find_account(req: Req, ctx: Ctx, name: str) -> Account needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    login_throttle(db, client_key(req.real_ip, req.peer, 4), client_key(req.real_ip, req.peer, 3), name)?
+    let st = db.prepare("SELECT id, pass FROM user WHERE name=?1", [.Text(name.clone())])?
+    defer st.finalize()
+    if !st.next()? { fail api_error(401, "wrong name or password") }
+    Account { id: st.int(0), pass: st.text(1) }
+}
+
+fn check_password(password: str, stored: str, ctx: Ctx) fails { ApiError } {
+    take_place(ctx.hashes)?
+    defer ctx.hashes.release(1)
+    let matches = password_matches(password, stored) ?? fail internal_error()
+    if !matches { fail api_error(401, "wrong name or password") }
+}
+
+fn submit(req: Req, ctx: Ctx, sha: str) -> str needs { Sqlite, std.sys.Process, std.sys.Clock } fails { ApiError, DbError } {
+    // Per score, not per chart: a wrong format then costs only the one who sent it.
+    let format = int_param(req.query, "format", 0)
+    if format < 1 || format > 3 { fail api_error(400, "format must be 1, 2 or 3") }
+    // The chart comes with every score and is dropped after the check, so the server holds no charts.
+    let sent = int_param(req.query, "chart", -1)
+    if sent < 0 || sent.to_u64() > std.num.min(MAX_CHART, req.body.len()) {
+        fail api_error(400, "chart length must come with the upload")
+    }
+    let chart_len = sent.to_u64()
+    let user = req.user ?? ctx.authenticate(req.authorization)?
+    if std.enc.hex_32(std.crypto.sha256(req.body.view_range(0, chart_len))) != sha { fail api_error(400, "chart does not match its hash") }
+    let v = checked_score(ctx, user, format.to_u8(), chart_len, req.body)?
+    if !v.ok { fail api_error(422, "replay could not be verified") }
+    let prev_rank = save_score(ctx, user, sha, v)?
+    // After the save: the room must not show a final score the database does not hold.
+    if query_param(req.query, "room") is .Some(code) {
+        ctx.rooms.with({ mut rooms => rooms.record_final(code, user, sha, v.seed, v.ex_score) })
+    }
+    std.json.encode(SubmitResp { clear: v.clear, ex: v.ex_score, max_combo: v.max_combo, miss: v.miss, notes: v.total_notes, prev_rank })
+}
+
+fn checked_score(ctx: Ctx, user: i64, format: u8, chart_len: u64, upload: [u8]) -> Checked needs { std.sys.Process, std.sys.Clock } fails { ApiError } {
+    ctx.take_check(user)?
+    defer ctx.end_check(user)
+    verify_isolated(format, chart_len, upload)?
+}
+
+fn save_score(ctx: Ctx, user: i64, sha: str, v: Checked) -> i64 needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    store_score(db, user, sha, v, unix_now())?
+}
+
+fn store_score(db: Db, user: i64, sha: str, v: Checked, date: i64) -> i64 needs { Sqlite } fails { DbError } {
+    db.exec("BEGIN")?
+    errdefer db.rollback()
+    db.run("INSERT INTO chart(sha256,title,artist) VALUES(?1,?2,?3)
+        ON CONFLICT(sha256) DO UPDATE SET title=excluded.title, artist=excluded.artist",
+        [.Text(sha.clone()), .Text(v.title.clone()), .Text(v.artist.clone())])?
+    let prev_rank = user_rank(db, sha, user)?
+    db.run("INSERT INTO score(user,sha256,clear,ex,max_combo,miss,notes,gauge_type,date) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        ON CONFLICT(user,sha256) DO UPDATE SET clear=MAX(score.clear,excluded.clear), ex=MAX(score.ex,excluded.ex),
+          max_combo=MAX(score.max_combo,excluded.max_combo), miss=MIN(score.miss,excluded.miss),
+          date=CASE WHEN excluded.ex>score.ex THEN excluded.date ELSE score.date END",
+        [.Int(user), .Text(sha.clone()), .Int(v.clear.to_i64()), .Int(v.ex_score.to_i64()), .Int(v.max_combo.to_i64()), .Int(v.miss.to_i64()),
+            .Int(v.total_notes.to_i64()), .Int(v.gauge_type.to_i64()), .Int(date)])?
+    db.exec("COMMIT")?
+    prev_rank
+}
+
+/// How many of the rows `s` rank ahead of the one with `ex`, `date` and `user`. Three counts, so each is an index range.
+fn count_ahead(db: Db, table: str, extra: str, sha: str, ex: i64, date: i64, user: i64) -> i64 needs { Sqlite } fails { DbError } {
+    let from_rows = "(SELECT COUNT(*) FROM $table s WHERE s.sha256=?1$extra"
+    db.count("SELECT $from_rows AND s.ex>?2) + $from_rows AND s.ex=?2 AND s.date<?3) + $from_rows AND s.ex=?2 AND s.date=?3 AND s.user<?4)",
+        [.Text(sha.clone()), .Int(ex), .Int(date), .Int(user)])?
+}
+
+fn find_ex_date(db: Db, table: str, sha: str, user: i64) -> Option<(i64, i64)> needs { Sqlite } fails { DbError } {
+    let st = db.prepare("SELECT ex, date FROM $table WHERE user=?1 AND sha256=?2", [.Int(user), .Text(sha.clone())])?
+    defer st.finalize()
+    if st.next()? { .Some((st.int(0), st.int(1))) } else { .None }
+}
+
+fn user_rank(db: Db, sha: str, user: i64) -> i64 needs { Sqlite } fails { DbError } {
+    if find_ex_date(db, "score", sha, user)? is .Some(held) {
+        return 1 + count_ahead(db, "score", "", sha, held.0, held.1, user)?
+    }
+    let .Some(held) = find_ex_date(db, "claim", sha, user)? else { return 0 }
+    let verified = db.count("SELECT COUNT(*) FROM score WHERE sha256=?1", [.Text(sha.clone())])?
+    verified + 1 + count_ahead(db, "claim", " AND $UNSHADOWED", sha, held.0, held.1, user)?
+}
+
+fn count_clears(db: Db, sha: str) -> Counts needs { Sqlite } fails { DbError } {
+    let out = Counts { clears: Vec.filled(11, 0i64) }
+    let st = db.prepare("SELECT s.clear, COUNT(*), 1 FROM score s WHERE s.sha256=?1 GROUP BY s.clear
+        UNION ALL SELECT s.clear, COUNT(*), 0 FROM claim s WHERE s.sha256=?1 AND $UNSHADOWED GROUP BY s.clear", [.Text(sha.clone())])?
+    defer st.finalize()
+    while st.next()? {
+        let clear = std.num.clamp(st.int(0), 0, 10).to_u64()
+        let n = st.int(1)
+        out.total += n
+        out.clears[clear] += n
+        if st.int(2) == 1 { out.verified += n }
+    }
+    out
+}
+
+fn add_ranking_rows(db: Db, mut rows: Vec<RankingRow>, verified: bool, sha: str, me: Option<i64>, limit: i64, offset: i64) needs { Sqlite } fails { DbError } {
+    let source = if verified { "score s JOIN user u ON u.id=s.user WHERE s.sha256=?1" } else {
+        "claim s JOIN user u ON u.id=s.user WHERE s.sha256=?1 AND $UNSHADOWED"
+    }
+    let st = db.prepare("SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.user FROM $source ORDER BY $SCORE_ORDER LIMIT ?2 OFFSET ?3",
+        [.Text(sha.clone()), .Int(limit), .Int(offset)])?
+    defer st.finalize()
+    while st.next()? {
+        rows.push(RankingRow {
+            name: st.text(0),
+            ex: st.int(1),
+            clear: st.int(2),
+            miss: st.int(3),
+            max_combo: st.int(4),
+            date: st.int(5),
+            verified,
+            you: me == .Some(st.int(6)),
+        })
+    }
+}
+
+fn ranking(req: Req, db: Db, sha: str) -> str needs { Sqlite } fails { DbError } {
+    let me = try { Option.Some(auth(req, db)?) } catch { ApiError { .. } => Option<i64>.None, _ => ? }
+    let limit = std.num.clamp(int_param(req.query, "limit", 100), 1, 1000)
+    let offset = std.num.max(int_param(req.query, "offset", 0), 0)
+    // One WAL snapshot so totals, rank and pages stay consistent. Nothing is written, so ending it any way is the same.
+    db.exec("BEGIN")?
+    defer db.rollback()
+    let counts = count_clears(db, sha)?
+    let rank = if me is .Some(user) { user_rank(db, sha, user)? } else { 0 }
+    let scores: Vec<RankingRow> = []
+    if offset < counts.verified { add_ranking_rows(db, mut scores, true, sha, me, limit, offset)? }
+    let found = scores.len().to_i64()
+    if found < limit && offset < counts.total - found {
+        add_ranking_rows(db, mut scores, false, sha, me, limit - found, std.num.max(offset - counts.verified, 0))?
+    }
+    let st = db.prepare("SELECT title,artist FROM chart WHERE sha256=?1", [.Text(sha.clone())])?
+    defer st.finalize()
+    let known = st.next()?
+    std.json.encode(RankingResp {
+        scores,
+        offset,
+        rank,
+        total: counts.total,
+        clears: counts.clears,
+        title: if known { st.text(0) } else { "" },
+        artist: if known { st.text(1) } else { "" },
+    })
+}
+
+/// Claims stay out: nothing has checked them.
+fn recent(req: Req, db: Db) -> str needs { Sqlite } fails { DbError } {
+    let limit = std.num.clamp(int_param(req.query, "limit", 50), 1, 100)
+    let st = db.prepare("SELECT s.sha256,u.name,s.ex,s.clear,s.miss,s.date,COALESCE(c.title,'') FROM score s
+        JOIN user u ON u.id=s.user LEFT JOIN chart c ON c.sha256=s.sha256 ORDER BY s.date DESC LIMIT ?1", [.Int(limit)])?
+    defer st.finalize()
+    let scores: Vec<RecentRow> = []
+    while st.next()? {
+        scores.push(RecentRow { sha256: st.text(0), name: st.text(1), ex: st.int(2), clear: st.int(3), miss: st.int(4), date: st.int(5), title: st.text(6) })
+    }
+    std.json.encode(RecentResp { scores })
+}
+
+/// For IR sync: the client must see a verified score beside a claim to know which replays are still worth sending.
+fn my_scores(req: Req, db: Db) -> str needs { Sqlite } fails { ApiError, DbError } {
+    let user = auth(req, db)?
+    let st = db.prepare("SELECT sha256,ex,clear,miss,max_combo,date,1 FROM score WHERE user=?1
+        UNION ALL SELECT sha256,ex,clear,miss,max_combo,date,0 FROM claim WHERE user=?1", [.Int(user)])?
+    defer st.finalize()
+    let scores: Vec<MyScoreRow> = []
+    while st.next()? {
+        scores.push(MyScoreRow { sha256: st.text(0), ex: st.int(1), clear: st.int(2), miss: st.int(3), max_combo: st.int(4), date: st.int(5), verified: st.int(6) != 0 })
+    }
+    std.json.encode(MyScoresResp { scores })
+}
+
+/// Scores without a replay are unchecked: they rank below every verified score, and any verified score replaces them.
+fn add_claims(req: Req, db: Db) -> str needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    let user = auth(req, db)?
+    let claims = parse_body<Claims>(req)?.scores
+    if !claims.all({ c => valid_sha(c.sha256) && c.clear <= 10 }) { fail api_error(400, "bad score") }
+    let now = unix_now()
+    db.exec("BEGIN")?
+    errdefer db.rollback()
+    store_claims(db, user, claims, now)?
+    // Counted after the inserts, because sending a row again adds nothing. Failing rolls them back.
+    if db.count("SELECT COUNT(*) FROM claim WHERE user=?1", [.Int(user)])? > MAX_OWNER_CLAIMS { fail api_error(429, "claim limit reached") }
+    db.exec("COMMIT")?
+    std.json.encode(StoredResp { stored: claims.len() })
+}
+
+fn store_claims(db: Db, user: i64, claims: Vec<Claim>, now: i64) needs { Sqlite } fails { DbError } {
+    let st = db.prepare("INSERT INTO claim(user,sha256,clear,ex,max_combo,miss,date) VALUES(?1,?2,?3,?4,?5,?6,?7)
+        ON CONFLICT(user,sha256) DO UPDATE SET clear=MAX(claim.clear,excluded.clear), ex=MAX(claim.ex,excluded.ex),
+          max_combo=MAX(claim.max_combo,excluded.max_combo), miss=MIN(claim.miss,excluded.miss),
+          date=CASE WHEN excluded.ex>claim.ex THEN excluded.date ELSE claim.date END", [])?
+    defer st.finalize()
+    for c in claims {
+        st.bind([.Int(user), .Text(c.sha256.clone()), .Int(c.clear.to_i64()), .Int(c.ex.to_i64()), .Int(c.max_combo.to_i64()),
+            .Int(c.miss.to_i64()), .Int(std.num.clamp(c.date, 0, now))])?
+        let _ = st.next()?
+        st.reset()
+    }
+}
+
+fn add_rival(req: Req, db: Db, name: str) -> str needs { Sqlite } fails { ApiError, DbError } {
+    let user = auth(req, db)?
+    let rival = db.find_int("SELECT id FROM user WHERE name=?1", [.Text(name.clone())])? ?? fail api_error(404, "no such player")
+    db.run("INSERT INTO rival(user,rival) VALUES(?1,?2) ON CONFLICT DO NOTHING", [.Int(user), .Int(rival)])?
+    std.json.encode(AddedResp { added: name.clone() })
+}
+
+fn remove_rival(req: Req, db: Db, name: str) -> str needs { Sqlite } fails { ApiError, DbError } {
+    let user = auth(req, db)?
+    db.run("DELETE FROM rival WHERE user=?1 AND rival=(SELECT id FROM user WHERE name=?2)", [.Int(user), .Text(name.clone())])?
+    std.json.encode(RemovedResp { removed: name.clone() })
+}
+
+fn rivals(req: Req, db: Db) -> str needs { Sqlite } fails { ApiError, DbError } {
+    let user = auth(req, db)?
+    let st = db.prepare("SELECT u.name FROM rival r JOIN user u ON u.id=r.rival WHERE r.user=?1 ORDER BY u.name", [.Int(user)])?
+    defer st.finalize()
+    let names: Vec<str> = []
+    while st.next()? { names.push(st.text(0)) }
+    std.json.encode(RivalsResp { rivals: names })
+}
+
+fn rival_scores(req: Req, db: Db, sha: str) -> str needs { Sqlite } fails { ApiError, DbError } {
+    let user = auth(req, db)?
+    let st = db.prepare("SELECT u.name,s.ex,s.clear,s.miss,s.verified FROM best s JOIN user u ON u.id=s.user
+        WHERE s.sha256=?1 AND (s.user=?2 OR s.user IN (SELECT rival FROM rival WHERE user=?2)) $RANK_ORDER", [.Text(sha.clone()), .Int(user)])?
+    defer st.finalize()
+    let scores: Vec<RivalScoreRow> = []
+    while st.next()? {
+        scores.push(RivalScoreRow { name: st.text(0), ex: st.int(1), clear: st.int(2), miss: st.int(3), verified: st.int(4) != 0 })
+    }
+    std.json.encode(RivalScoresResp { scores })
+}
+
+/// Verified only, so one claim cannot outweigh a table.
+fn tally_table(db: Db, charts: Vec<str>) -> Vec<Tally> needs { Sqlite } fails { DbError } {
+    // Summed here, not in SQL, to avoid a temporary B-tree over every score.
+    let st = db.prepare("SELECT s.user,s.ex,s.clear FROM score s WHERE s.sha256 IN (SELECT value FROM json_each(?1))", [.Text(std.json.encode(charts))])?
+    defer st.finalize()
+    let tallies = Map.new<i64, Tally>()
+    while st.next()? {
+        let user = st.int(0)
+        let t = tallies.lookup(user) ?? Tally { user }
+        let cleared: i64 = if st.int(2) >= EASY_CLEAR { 1 } else { 0 }
+        tallies.insert(user, Tally { user, ex: t.ex + st.int(1), clears: t.clears + cleared, played: t.played + 1 })
+    }
+    let out = tallies.values()
+    out.sort_unstable_by({ a, b => if a.clears != b.clears { b.clears.cmp(a.clears) } else { b.ex.cmp(a.ex) } })
+    out
+}
+
+fn table_ranking(req: Req, db: Db, ctx: Ctx) -> str needs { Sqlite } fails { ApiError, DbError } {
+    let charts = parse_body<TableQuery>(req)?.sha256
+    if charts.len() > MAX_TABLE_CHARTS || !charts.all({ s => valid_sha(s) }) { fail api_error(400, "bad chart list") }
+    take_place(ctx.table_rankings)?
+    defer ctx.table_rankings.release(1)
+    let ranked = tally_table(db, charts)?
+    let players: Vec<TablePlayerRow> = []
+    let st = db.prepare("SELECT name FROM user WHERE id=?1", [])?
+    defer st.finalize()
+    for i in 0..ranked.len() {
+        let t = ranked[i]
+        // Ties with the last place stay in, so the name order below decides who keeps it.
+        if i >= MAX_TABLE_PLAYERS {
+            let last = ranked[MAX_TABLE_PLAYERS - 1]
+            if t.clears != last.clears || t.ex != last.ex { break }
+        }
+        st.bind([.Int(t.user)])?
+        if st.next()? { players.push(TablePlayerRow { name: st.text(0), ex: t.ex, clears: t.clears, played: t.played }) }
+        st.reset()
+    }
+    players.sort_unstable_by({ a, b =>
+        if a.clears != b.clears { b.clears.cmp(a.clears) } else if a.ex != b.ex { b.ex.cmp(a.ex) } else { a.name.cmp(b.name) }
+    })
+    players.truncate(MAX_TABLE_PLAYERS)
+    std.json.encode(TableResp { players })
+}
+
+fn check_sha(sha: str) fails { ApiError } {
+    if !valid_sha(sha) { fail api_error(400, "bad hash") }
+}
+
+fn trim_slashes(path: str) -> str {
+    let from: u64 = 0
+    let to = path.len()
+    while from < to && path.byte(from) == '/' { from += 1 }
+    while to > from && path.byte(to - 1) == '/' { to -= 1 }
+    path[from..to]
+}
+
+fn dispatch(req: Req, ctx: Ctx) -> str needs { Sqlite, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ApiError, DbError } {
+    let path = trim_slashes(req.path).clone()
+    let parts = path.split("/")
+    let one = if parts.len() == 1 { parts[0].clone() } else { "" }
+    if req.method == .Get && one == "health" { return r#"{"ok":true}"# }
+    if req.method == .Post && one == "register" { return register(req, ctx)? }
+    if req.method == .Post && one == "login" { return login(req, ctx)? }
+    if req.method == .Post && parts.len() == 2 && parts[0] == "scores" {
+        check_sha(parts[1])?
+        return submit(req, ctx, parts[1])?
+    }
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    route(req, db, ctx, parts)?
+}
+
+fn route(req: Req, db: Db, ctx: Ctx, parts: Vec<str>) -> str needs { Sqlite, std.sys.Clock } fails { ApiError, DbError } {
+    let first = parts[0]
+    let second = if parts.len() > 1 { parts[1].clone() } else { "" }
+    match (req.method, parts.len()) {
+        (.Get, 1) if first == "recent" => recent(req, db)?,
+        (.Get, 1) if first == "rivals" => rivals(req, db)?,
+        (.Post, 1) if first == "table-ranking" => table_ranking(req, db, ctx)?,
+        (.Get, 2) if first == "scores" => {
+            check_sha(second)?
+            ranking(req, db, second)?
+        },
+        (.Get, 2) if first == "me" && second == "scores" => my_scores(req, db)?,
+        (.Post, 2) if first == "me" && second == "claims" => add_claims(req, db)?,
+        (.Post, 2) if first == "me" && second == "name" => rename(req, db)?,
+        (.Put, 2) if first == "rivals" => add_rival(req, db, percent_decode(second)?)?,
+        (.Delete, 2) if first == "rivals" => remove_rival(req, db, percent_decode(second)?)?,
+        (.Get, 3) if first == "scores" && parts[2] == "rivals" => {
+            check_sha(second)?
+            rival_scores(req, db, second)?
+        },
+        _ => fail api_error(404, "not found"),
+    }
+}

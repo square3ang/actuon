@@ -1,0 +1,23 @@
+namespace actuon_core
+
+/// Numbered from 1 in the IR's upload and libactuon_core.
+@derive(Copy, Eq, Show)
+pub enum Format { Bms, Pms, Bmson }
+
+fn ends_with_ignore_case(path: str, end: str) -> bool {
+    path.len() >= end.len() && std.bytes.eq_ignore_ascii_case(path, path.len() - end.len(), path.len(), end)
+}
+
+/// As beatoraja: .bme and .bml are BMS.
+pub fn Format.of(path: str) -> Format {
+    if ends_with_ignore_case(path, ".bmson") { .Bmson } else if ends_with_ignore_case(path, ".pms") { .Pms } else { .Bms }
+}
+
+/// Times past this overflow the audio frame and graph maths, which multiply microseconds.
+const MAX_CHART_US: i64 = 43200000000
+
+pub fn parse_chart(format: Format, data: [u8], opts: ParseOptions) -> Chart fails { ParseError } {
+    let chart = if format == .Bmson { parse_bmson(data)? } else { parse_bms(data, format == .Pms, opts)? }
+    if chart.last_time_us > MAX_CHART_US { fail .TooLong }
+    chart
+}

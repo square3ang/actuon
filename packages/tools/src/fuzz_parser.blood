@@ -1,0 +1,84 @@
+/// Usage: fuzz_parser <list-file> <iterations> [seed]. Any trap is a bug.
+namespace actuon_tools.fuzz_parser
+
+const MAX_SONG_US: i64 = 3600000000
+
+struct Seed { bytes: Vec<u8>, bmson: bool }
+
+fn random_byte(mut r: std.rand.Rng) -> u8 { r.below(256).to_u8() }
+
+fn mutated(mut r: std.rand.Rng, seed: Seed) -> Vec<u8> {
+    let buf = seed.bytes.clone()
+    // JSON breaks at the first stray byte, so a BMSON seed mostly gets digits: they reach the timing code.
+    for _ in 0..1 + r.below(if seed.bmson { 4 } else { 64 }) {
+        let at = r.below(buf.len())
+        buf[at] = if seed.bmson && r.below(8) != 0 { '0' + r.below(10).to_u8() } else { random_byte(mut r) }
+    }
+    if !seed.bmson { buf.truncate(buf.len() - r.below(buf.len() / 2 + 1)) }
+    buf
+}
+
+/// The EX scores the chart reached, `.None` when it did not parse. Unused results would let the optimizer skip the simulation.
+fn run_once(mut r: std.rand.Rng, seed: Seed) -> Option<u64> {
+    let bytes = mutated(mut r, seed)
+    let parsed = if seed.bmson {
+        try actuon_core.parse_bmson(bytes)
+    } else {
+        try actuon_core.parse_bms(bytes, false, actuon_core.ParseOptions { seed: r.next() })
+    }
+    let .Ok(chart) = move parsed else { return .None }
+    let sim = actuon_core.Sim.new(chart, actuon_core.SimConfig {})
+    let events: Vec<actuon_core.Event> = []
+    let t: i64 = -1000000
+    for _ in 0..200 {
+        t += r.below(50001).to_i64()
+        let e = actuon_core.Event { time_us: t, lane: r.below(18).to_u8(), key: r.below(2).to_u8(), down: r.below(2) == 1 }
+        events.push(e)
+        sim.input(e)
+    }
+    let ex = sim.score.ex_score().to_u64()
+    // A valid replay with a few bytes changed gets past the header, so the server's re-simulation sees hostile fields.
+    let replay = actuon_core.encode_replay(actuon_core.Replay {
+        sha256: chart.sha256.clone(),
+        gauge: actuon_core.GaugeType.of(r.below(actuon_core.GAUGE_COUNT)),
+        gas: actuon_core.Gas.of(r.below(5)),
+        random: actuon_core.Random.of(r.below(10)),
+        flip: r.below(2) == 1,
+        seed: r.next(),
+        events,
+    })
+    for _ in 0..r.below(4) {
+        let at = r.below(replay.len())
+        replay[at] = random_byte(mut r)
+    }
+    let decoded = try actuon_core.decode_replay(replay)
+    // The judge steps every ms, so only charts the server would accept (an hour) are re-simulated.
+    if decoded is .Ok(hostile) && chart.last_time_us <= MAX_SONG_US { ex += actuon_core.resimulate(mut chart, hostile).ex_score.to_u64() }
+    .Some(ex)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: fuzz_parser <list-file> <iterations> [seed]")
+        return 2
+    }
+    let seeds: Vec<Seed> = []
+    for path in std.sys.Fs.read_text(args[0])?.split("\n") {
+        if path.is_empty() { continue }
+        seeds.push(Seed { bytes: std.sys.Fs.read(path)?, bmson: actuon_core.Format.of(path) == .Bmson })
+    }
+    let iterations = std.num.parse_u64(args[1])?
+    let r = std.rand.seeded(if args.len() > 2 { std.num.parse_u64(args[2])? } else { 1 })
+    let parsed: u64 = 0
+    let ex: u64 = 0
+    for _ in 0..iterations {
+        let pick = r.below(seeds.len())
+        if run_once(mut r, seeds[pick]) is .Some(reached) {
+            parsed += 1
+            ex += reached
+        }
+    }
+    std.sys.Stdio.eprintln("$iterations iterations, $parsed parsed, EX $ex, no crash")
+    0
+}

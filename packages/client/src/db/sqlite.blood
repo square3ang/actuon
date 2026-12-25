@@ -1,0 +1,271 @@
+namespace actuon_client.db
+
+shareable extern service Sqlite {
+    fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
+    fn exec(db: u64, @ptr sql: [u8], callback: u64, ctx: u64, message: u64) -> i32 = "sqlite3_exec";
+    fn prepare_v2(db: u64, @ptr sql: [u8], len: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn step(stmt: u64) -> i32 = "sqlite3_step";
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset";
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    fn bind_int64(stmt: u64, at: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    fn bind_double(stmt: u64, at: i32, value: f64) -> i32 = "sqlite3_bind_double";
+    fn bind_text64(stmt: u64, at: i32, @ptr text: [u8], len: u64, destructor: i64, encoding: u8) -> i32 = "sqlite3_bind_text64";
+    fn bind_blob64(stmt: u64, at: i32, @ptr data: [u8], len: u64, destructor: i64) -> i32 = "sqlite3_bind_blob64";
+    fn column_count(stmt: u64) -> i32 = "sqlite3_column_count";
+    fn column_name(stmt: u64, at: i32) -> u64 = "sqlite3_column_name";
+    fn column_type(stmt: u64, at: i32) -> i32 = "sqlite3_column_type";
+    fn column_int64(stmt: u64, at: i32) -> i64 = "sqlite3_column_int64";
+    fn column_double(stmt: u64, at: i32) -> f64 = "sqlite3_column_double";
+    fn column_text(stmt: u64, at: i32) -> u64 = "sqlite3_column_text";
+    fn column_blob(stmt: u64, at: i32) -> u64 = "sqlite3_column_blob";
+    fn column_bytes(stmt: u64, at: i32) -> i32 = "sqlite3_column_bytes";
+    fn changes(db: u64) -> i32 = "sqlite3_changes";
+    fn errmsg(db: u64) -> u64 = "sqlite3_errmsg";
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    fn create_function_v2(db: u64, @ptr name: [u8], args: i32, flags: i32, app: u64, func: std.ffi.CFn<fn(u64, i32, u64) -> ()>, step: u64, last: u64, destroy: u64) -> i32 = "sqlite3_create_function_v2";
+    fn value_text(value: u64) -> u64 = "sqlite3_value_text";
+    fn value_bytes(value: u64) -> i32 = "sqlite3_value_bytes";
+    fn result_value(ctx: u64, value: u64) = "sqlite3_result_value";
+    fn result_text64(ctx: u64, @ptr text: [u8], len: u64, destructor: i64, encoding: u8) = "sqlite3_result_text64";
+    @c_symbol("actuon_fold_sql")
+    fn fold_sql_symbol() -> std.ffi.CFn<fn(u64, i32, u64) -> ()>;
+}
+
+pub bundle Access = { Sqlite, actuon_client.fs.Libc }
+
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const SQLITE_NULL: i32 = 5
+const OPEN_READ_ONLY: i32 = 0x1
+const OPEN_READ_WRITE_CREATE: i32 = 0x6
+const SQLITE_TRANSIENT: i64 = -1
+const SQLITE_UTF8: u8 = 1
+// SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS
+const FOLD_FLAGS: i32 = 0x200801
+const BUSY_MS: i32 = 5000
+
+@derive(Eq, Show)
+pub struct DbError { pub code: i32, pub why: str }
+
+pub enum Arg { Int(i64), Float(f64), Text(str), Blob(Vec<u8>) }
+
+@derive(Copy)
+pub struct Db { raw: u64 }
+
+@derive(Copy)
+pub struct Stmt { raw: u64, db: Db }
+
+fn Db.check(db: Db, code: i32) needs { Access } fails { DbError } {
+    if code != 0 { fail DbError { code, why: actuon_client.fs.copy_c_str(Sqlite.errmsg(db.raw)) } }
+}
+
+pub fn Db.open(path: str) -> Db needs { Access } fails { DbError } {
+    open_with(path, OPEN_READ_WRITE_CREATE)?
+}
+
+pub fn Db.open_read_only(path: str) -> Db needs { Access } fails { DbError } {
+    open_with(path, OPEN_READ_ONLY)?
+}
+
+fn open_with(path: str, flags: i32) -> Db needs { Access } fails { DbError } {
+    let raw: u64 = 0
+    let code = Sqlite.open_v2(actuon_client.fs.c_bytes(path), mut raw, flags, 0)
+    let db = Db { raw }
+    errdefer db.close()
+    db.check(code)?
+    db.check(Sqlite.busy_timeout(raw, BUSY_MS))?
+    db.check(Sqlite.create_function_v2(raw, b"fold\x00", 1, FOLD_FLAGS, 0, Sqlite.fold_sql_symbol(), 0, 0, 0))?
+    db
+}
+
+pub fn Db.close(db: Db) needs { Sqlite } { let _ = Sqlite.close_v2(db.raw) }
+
+/// Runs every statement in `sql`.
+pub fn Db.exec(db: Db, sql: str) needs { Access } fails { DbError } {
+    db.check(Sqlite.exec(db.raw, actuon_client.fs.c_bytes(sql), 0, 0, 0))?
+}
+
+/// IMMEDIATE: SQLite will not wait to turn a read into a write.
+pub fn Db.begin(db: Db) needs { Access } fails { DbError } { db.exec("BEGIN IMMEDIATE")? }
+
+pub fn Db.commit(db: Db) needs { Access } fails { DbError } { db.exec("COMMIT")? }
+
+pub fn Db.rollback(db: Db) needs { Access } { db.exec("ROLLBACK") ?? () }
+
+pub fn Db.prepare(db: Db, sql: str, args: Vec<Arg> = []) -> Stmt needs { Access } fails { DbError } {
+    let raw: u64 = 0
+    db.check(Sqlite.prepare_v2(db.raw, sql, sql.len().to_i32(), mut raw, 0))?
+    let st = Stmt { raw, db }
+    errdefer st.finalize()
+    st.bind(args)?
+    st
+}
+
+pub fn Db.run(db: Db, sql: str, args: Vec<Arg> = []) needs { Access } fails { DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    let _ = st.next()?
+}
+
+pub fn Db.find_int(db: Db, sql: str, args: Vec<Arg> = []) -> Option<i64> needs { Access } fails { DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    if st.next()? { .Some(st.int(0)) } else { .None }
+}
+
+pub fn Db.find_text(db: Db, sql: str, args: Vec<Arg> = []) -> Option<str> needs { Access } fails { DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    if st.next()? { .Some(st.text(0)) } else { .None }
+}
+
+/// Rows the last statement wrote.
+pub fn Db.changes(db: Db) -> i32 needs { Sqlite } { Sqlite.changes(db.raw) }
+
+/// Starts the statement over; what `args` does not name keeps its value.
+pub fn Stmt.bind(st: Stmt, args: Vec<Arg>) needs { Access } fails { DbError } {
+    st.reset()
+    for i in 0..args.len() {
+        let at = (i + 1).to_i32()
+        st.db.check(match args[i] {
+            .Int(value) => Sqlite.bind_int64(st.raw, at, value),
+            .Float(value) => Sqlite.bind_double(st.raw, at, value),
+            .Text(text) => Sqlite.bind_text64(st.raw, at, text, text.len(), SQLITE_TRANSIENT, SQLITE_UTF8),
+            .Blob(data) => Sqlite.bind_blob64(st.raw, at, data, data.len(), SQLITE_TRANSIENT),
+        })?
+    }
+}
+
+/// Runs a statement that answers no rows.
+pub fn Stmt.run(st: Stmt, args: Vec<Arg>) needs { Access } fails { DbError } {
+    st.bind(args)?
+    let _ = st.next()?
+    st.reset()
+}
+
+pub fn Stmt.next(st: Stmt) -> bool needs { Access } fails { DbError } {
+    let code = Sqlite.step(st.raw)
+    if code == SQLITE_ROW { return true }
+    if code != SQLITE_DONE { st.db.check(code)? }
+    false
+}
+
+pub fn Stmt.reset(st: Stmt) needs { Sqlite } { let _ = Sqlite.reset(st.raw) }
+
+pub fn Stmt.finalize(st: Stmt) needs { Sqlite } { let _ = Sqlite.finalize(st.raw) }
+
+pub fn Stmt.int(st: Stmt, at: i32) -> i64 needs { Sqlite } { Sqlite.column_int64(st.raw, at) }
+
+pub fn Stmt.float(st: Stmt, at: i32) -> f64 needs { Sqlite } { Sqlite.column_double(st.raw, at) }
+
+pub fn Stmt.is_null(st: Stmt, at: i32) -> bool needs { Sqlite } { Sqlite.column_type(st.raw, at) == SQLITE_NULL }
+
+pub fn Stmt.text(st: Stmt, at: i32) -> str needs { Access } {
+    let addr = Sqlite.column_text(st.raw, at)
+    std.text.from_utf8_lossy(actuon_client.fs.copy_bytes(addr, Sqlite.column_bytes(st.raw, at).to_u64()))
+}
+
+pub fn Stmt.blob(st: Stmt, at: i32) -> Vec<u8> needs { Access } {
+    let addr = Sqlite.column_blob(st.raw, at)
+    actuon_client.fs.copy_bytes(addr, Sqlite.column_bytes(st.raw, at).to_u64())
+}
+
+/// The column's index, by name in any case.
+pub fn Stmt.column(st: Stmt, name: str) -> Option<i32> needs { Access } {
+    for i in 0..Sqlite.column_count(st.raw) {
+        if std.text.eq_ignore_ascii_case(actuon_client.fs.copy_c_str(Sqlite.column_name(st.raw, i)), name) { return .Some(i) }
+    }
+    .None
+}
+
+/// SQLite's LIKE folds ASCII only, so search compares `fold(column) LIKE fold(pattern)`.
+@c_fn("actuon_fold_sql")
+pub fn fold_sql(ctx: u64, _args: i32, argv: u64) {
+    provide { Access } {
+        let value = std.bytes.load_u64_le(actuon_client.fs.copy_bytes(argv, 8), 0)
+        let text = actuon_client.fs.copy_bytes(Sqlite.value_text(value), Sqlite.value_bytes(value).to_u64())
+        if fold_case(mut text) {
+            Sqlite.result_text64(ctx, text, text.len(), SQLITE_TRANSIENT, SQLITE_UTF8)
+        } else {
+            Sqlite.result_value(ctx, value)
+        }
+    }
+}
+
+/// Every mapping keeps the UTF-8 length, so it folds in place; bytes that are not UTF-8 stay. True when it changed something.
+fn fold_case(mut text: Vec<u8>) -> bool {
+    let changed = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b < 0x80 {
+            if b >= 'A' && b <= 'Z' {
+                text[i] = b + 32
+                changed = true
+            }
+            i += 1
+            continue
+        }
+        // No four-byte rune folds.
+        let len = rune_len(text, i)
+        if len == 2 || len == 3 {
+            let rune = if len == 2 {
+                (b & 0x1f).to_u32() << 6 | (text[i + 1] & 0x3f).to_u32()
+            } else {
+                (b & 0x0f).to_u32() << 12 | (text[i + 1] & 0x3f).to_u32() << 6 | (text[i + 2] & 0x3f).to_u32()
+            }
+            let folded = fold_rune(rune)
+            if folded != rune {
+                changed = true
+                if len == 2 {
+                    text[i] = 0xc0 | (folded >> 6).to_u8()
+                } else {
+                    text[i] = 0xe0 | (folded >> 12).to_u8()
+                    text[i + 1] = 0x80 | ((folded >> 6) & 0x3f).to_u8()
+                }
+                text[i + len - 1] = 0x80 | (folded & 0x3f).to_u8()
+            }
+        }
+        i += len
+    }
+    changed
+}
+
+/// The length of the valid UTF-8 sequence at `at`, or 1 when there is none.
+fn rune_len(text: [u8], at: u64) -> u64 {
+    let b = text[at]
+    let len: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc2 { 2 } else { return 1 }
+    if at + len > text.len() || !std.bytes.is_valid_utf8(text[at..at + len]) { return 1 }
+    len
+}
+
+/// Latin with accents, Greek, Cyrillic and full-width Latin; no ICU, so other scripts compare as written.
+fn fold_rune(r: u32) -> u32 {
+    if in_ranges(r, PLUS_32) { return r + 32 }
+    if r >= 0x400 && r <= 0x40f { return r + 80 }
+    if r >= 0x388 && r <= 0x38a { return r + 37 }
+    match r {
+        0x386 => return 0x3ac,
+        0x38c => return 0x3cc,
+        0x38e | 0x38f => return r + 63,
+        0x3c2 => return 0x3c3,
+        0x178 => return 0xff,
+        0x4c0 => return 0x4cf,
+        _ => (),
+    }
+    if in_ranges(r, EVEN_UPPER) { return r | 1 }
+    if in_ranges(r, ODD_UPPER) { return r + (r & 1) }
+    r
+}
+
+const PLUS_32: [(u32, u32); 6] = [(0xc0, 0xd6), (0xd8, 0xde), (0x391, 0x3a1), (0x3a3, 0x3ab), (0x410, 0x42f), (0xff21, 0xff3a)]
+const EVEN_UPPER: [(u32, u32); 11] = [(0x100, 0x12f), (0x132, 0x137), (0x14a, 0x177), (0x1a0, 0x1a0), (0x1de, 0x1ef), (0x1f8, 0x21f), (0x460, 0x481), (0x48a, 0x4bf), (0x4d0, 0x52f), (0x1e00, 0x1e95), (0x1ea0, 0x1eff)]
+const ODD_UPPER: [(u32, u32); 5] = [(0x139, 0x148), (0x179, 0x17e), (0x1af, 0x1af), (0x1cd, 0x1dc), (0x4c1, 0x4ce)]
+
+fn in_ranges(r: u32, ranges: [(u32, u32)]) -> bool {
+    for (lo, hi) in ranges {
+        if r >= lo && r <= hi { return true }
+    }
+    false
+}

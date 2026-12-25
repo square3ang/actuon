@@ -1,0 +1,67 @@
+namespace actuon_client.fs
+
+test "a folder opens as an escaped file URL, and as a plain path on Windows" {
+    assert folder_url("/Users/a b/Library/Application Support/아/", false) == "file:///Users/a%20b/Library/Application%20Support/%EC%95%84/"
+    assert folder_url("C:\\Users\\아\\", true) == "C:\\Users\\아\\"
+}
+
+test "assets resolve without an exact name, and never outside the chart folder" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("assets")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("song")?
+        std.sys.Fs.make_dir_all("$dir/sub")?
+        std.sys.Fs.make_dir_all("$dir/kick.ogg")?
+        std.sys.write_text("$dir/snare.ogg", "")?
+        std.sys.write_text("$dir/sub/Hat.OGG", "")?
+        std.sys.write_text("$dir/Loud.WAV", "")?
+        std.sys.write_text(tmp.join("secret.wav")?, "")?
+        let exts = ["wav", "ogg"]
+        assert resolve_asset(dir, "snare.ogg", exts) == .Some("$dir/snare.ogg")
+        assert resolve_asset(dir, "snare.wav", exts) == .Some("$dir/snare.ogg")
+        assert resolve_asset(dir, "sub/hat.wav", exts) == .Some("$dir/sub/Hat.OGG")
+        assert resolve_asset(dir, "loud.wav", exts) == .Some("$dir/Loud.WAV")
+        assert resolve_asset(dir, "snare.wav", []) == .None
+        assert resolve_asset(dir, "../secret.wav", exts) == .None
+        assert resolve_asset(dir, "sub/../../secret.wav", exts) == .None
+        assert resolve_asset(dir, tmp.join("secret.wav")?, exts) == .None
+    }
+}
+
+test "only a whole .. segment climbs" {
+    assert climbs("../x.png")
+    assert climbs("a\\..\\x.png")
+    assert !climbs("bomb/ring SCUROed..png")
+}
+
+test "write_atomic replaces the file and leaves nothing else" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("atomic")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.txt")?
+        write_atomic(path, "one")?
+        write_atomic(path, "two")?
+        assert read_small(path)? == "two"
+        assert list(tmp.path())? == [Entry { name: "a.txt", is_dir: false }]
+        assert sha256(path)? == std.crypto.sha256("two")
+    }
+}
+
+fn can_lock(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(fd) = lock(path) ?? return false else { return false }
+    std.sys.close_quiet(move fd)
+    true
+}
+
+test "a lock is held once" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lock")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("lock")?
+        assert can_lock(path)
+        let .Some(held) = lock(path)? else { fail NotFound {} }
+        assert !can_lock(path)
+        std.sys.close_quiet(move held)
+        assert can_lock(path)
+    }
+}

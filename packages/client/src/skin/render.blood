@@ -1,0 +1,324 @@
+// Turns a skin's objects into draw commands in screen pixels, for the UI to send to the GPU in order.
+namespace actuon_client.skin
+
+@derive(Copy, Eq, Show)
+pub struct Look {
+    pub color: Color = WHITE
+    pub add: bool = false
+    pub nearest: bool = false
+    /// Degrees, turning about `pivot_x` and `pivot_y` from the sprite's top-left.
+    pub angle: f32 = 0.0
+    pub pivot_x: f32 = 0.0
+    pub pivot_y: f32 = 0.0
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+}
+
+/// The chart's own pictures, which the UI holds.
+@derive(Copy, Eq, Show)
+pub enum Art { Stagefile, Backbmp, Banner }
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+pub enum Draw {
+    Fill { at: Rect, color: Color }
+    /// `image` is an index into `Skin.images`.
+    Sprite { image: u64, from: Rect, at: Rect, look: Look }
+    Art { art: Art, from: Rect, at: Rect, alpha: u8 }
+    Bga { at: Rect, stretch: i32, alpha: u8 }
+    /// `max_w` clips the line, 0 for no limit. `font` is a file, `.None` for the built-in one.
+    Text { text: str, x: f32, y: f32, size: u32, color: Color, align: Align, max_w: f32, font: Option<str> }
+}
+
+@derive(Copy)
+pub struct Mouse { pub x: f32 = -1.0, pub y: f32 = -1.0, pub down: bool = false, pub clicked: bool = false }
+
+pub struct Frame {
+    pub out: Vec<Draw> = []
+    pub mouse: Mouse
+    /// A slider the player moved; `State.set_float` takes it.
+    slid: Option<(i32, f32)> = .None
+    now_ms: i64
+    sx: f32
+    sy: f32
+    /// Lift and hidden in skin pixels.
+    lift_px: f32
+    hidden_px: f32
+}
+
+/// `w` and `h` are the screen's.
+fn Frame.new(s: Skin, st: State, now_ms: i64, w: f32, h: f32, mouse: Mouse) -> Frame {
+    let lane_h: f32 = 0.0
+    for l in s.notes.lanes {
+        if l.place is .Some(p) {
+            lane_h = p.y
+            break
+        }
+    }
+    Frame { mouse, now_ms, sx: w / s.w, sy: h / s.h, lift_px: lane_h * st.lift, hidden_px: lane_h * st.hidden }
+}
+
+fn Frame.on_screen(f: Frame, k: Key) -> Rect { Rect { x: k.x * f.sx, y: k.y * f.sy, w: k.w * f.sx, h: k.h * f.sy } }
+
+fn Frame.fill(mut f: Frame, x: f32, y: f32, w: f32, h: f32, color: Color) { f.out.push(.Fill { at: Rect { x, y, w, h }, color }) }
+
+fn Frame.frame_of(f: Frame, st: State, src: Src) -> i32 {
+    let started = st.timer(src.timer)
+    let t = if started < 0 { 0 } else { f.now_ms - started }
+    let row = if src.len > 1 { st.num(image_ref(src.ref)) ?? 0 } else { 0 }
+    run_frame(std.num.max(src.divx, 1) * std.num.max(src.divy, 1), src.len, row, t, src.cycle)
+}
+
+/// Shares of the image.
+const WHOLE: Rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+const CENTER_X: [f32; 10] = [0.5, 0.0, 0.5, 1.0, 0.0, 0.5, 1.0, 0.0, 0.5, 1.0]
+const CENTER_Y: [f32; 10] = [0.5, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0]
+
+/// How an object puts its image down.
+@derive(Copy)
+struct Ink { blend: i32 = 1, center: u64 = 0, crop: Rect = WHOLE }
+
+fn Object.ink(o: Object, crop: Rect = WHOLE) -> Ink { Ink { blend: o.blend, center: o.center, crop } }
+
+fn Frame.blit(mut f: Frame, s: Skin, st: State, src: Src, frame: i32, k: Key, ink: Ink) {
+    if !src.set.is_empty() {
+        let v = st.num(image_ref(src.set_ref)) ?? 0
+        return f.blit_one(s, src.set[std.num.clamp(v, 0, src.set.len().to_i64() - 1).to_u64()], frame, k, ink)
+    }
+    f.blit_one(s, src, frame, k, ink)
+}
+
+fn Frame.blit_one(mut f: Frame, s: Skin, src: Src, frame: i32, k: Key, ink: Ink) {
+    let at = f.on_screen(k)
+    if src.solid is .Some(c) { return f.fill(at.x, at.y, at.w, at.h, c.alpha(byte(k.a))) }
+    if src.tex < 0 || src.tex.to_u64() >= s.images.len() { return }
+    let .Some(size) = s.images[src.tex.to_u64()].size else { return }
+    let dx = std.num.max(src.divx, 1)
+    let fw = (if src.w < 0 { size.0 } else { src.w.to_f32() }) / dx.to_f32()
+    let fh = (if src.h < 0 { size.1 } else { src.h.to_f32() }) / std.num.max(src.divy, 1).to_f32()
+    let c = ink.crop
+    let from = Rect { x: src.x.to_f32() + fw * ((frame % dx).to_f32() + c.x), y: src.y.to_f32() + fh * ((frame / dx).to_f32() + c.y), w: fw * c.w, h: fh * c.h }
+    // Smoothing a sliver of an atlas, such as a gauge cell, or a piece blown up, blends in the neighbouring art.
+    let nearest = from.w <= 8.0 || from.h <= 8.0 || at.w.abs() >= from.w * 8.0 || at.h.abs() >= from.h * 8.0
+    let (w, h) = (at.w.abs(), at.h.abs())
+    let place = Rect { x: std.f32.min(at.x, at.x + at.w), y: std.f32.min(at.y, at.y + at.h), w, h }
+    let look = Look {
+        color: k.color(),
+        add: ink.blend == 2,
+        nearest,
+        angle: k.angle,
+        pivot_x: w * CENTER_X[std.num.min(ink.center, 9)],
+        pivot_y: h * CENTER_Y[std.num.min(ink.center, 9)],
+        flip_x: at.w < 0.0,
+        flip_y: at.h < 0.0,
+    }
+    f.out.push(.Sprite { image: src.tex.to_u64(), from, at: place, look })
+}
+
+fn Frame.image(mut f: Frame, s: Skin, st: State, o: Object, k: Key, crop: Rect = WHOLE) {
+    let frame = f.frame_of(st, o.src)
+    f.blit(s, st, o.src, frame, k, o.ink(crop))
+}
+
+fn Frame.number(mut f: Frame, s: Skin, st: State, o: Object, k: Key, value: i64) {
+    let digits: Vec<u64> = []
+    let left = value.unsigned_abs()
+    while digits.is_empty() || left > 0 {
+        digits.push(left % 10)
+        left = left / 10
+    }
+    let width = if o.digits > 0 { o.digits.to_u64() } else { digits.len() }
+    let per_row = glyphs_per_row(o.signed, std.num.max(o.src.divx, 1) * std.num.max(o.src.divy, 1))
+    let first = f.frame_of(st, o.src) / std.num.max(per_row, 1) * per_row + if o.signed && value < 0 { 12 } else { 0 }
+    digits.truncate(std.num.min(width, if o.signed && width > 1 { width - 1 } else { width }))
+    // Eleven glyphs: the last is what empty places show, whatever `zeropadding` says.
+    let pad: Option<u64> = if o.signed || o.align == 1 { .None } else if per_row == 11 { .Some(10) } else if o.zero_pad { .Some(0) } else { .None }
+    let glyphs: Vec<u64> = []
+    if pad is .Some(g) { for _ in digits.len()..width { glyphs.push(g) } }
+    for i in 0..digits.len() { glyphs.push(digits[digits.len() - 1 - i]) }
+    let x = o.number_start(k, glyphs, width)
+    if o.signed {
+        f.blit(s, st, o.src, first + 11, Key { x, ..k }, o.ink())
+        x += k.w
+    }
+    for g in glyphs {
+        let at = o.glyph_key(k, x, g)
+        if o.digit_srcs.len() == 10 && g < 10 { f.blit(s, st, o.digit_srcs[g], 0, at, o.ink()) } else { f.blit(s, st, o.src, first + g.to_i32(), at, o.ink()) }
+        x += o.glyph_advance(k, g)
+    }
+}
+
+/// `fit` squeezes or clips the line to the key's width.
+fn Frame.line(mut f: Frame, s: Skin, o: Object, k: Key, text: str, fit: bool) {
+    if text.is_empty() || k.a <= 0.0 { return }
+    let align: Align = if o.align == 1 { .Center } else if o.align == 2 { .Right } else { .Left }
+    if o.bitmap is .Some(at) { return f.bitmap_line(s, s.fonts[at], o, k, text, if fit { .Left } else { align }, fit || s.fonts[at].lr2) }
+    let at = f.on_screen(k)
+    f.out.push(.Text { text: text.clone(), x: at.x, y: at.y, size: font_size(at.h), color: k.color(), align: if fit { .Left } else { align }, max_w: if fit { at.w } else { 0.0 }, font: o.font.clone() })
+}
+
+/// An LR2 font's line is squeezed into the text's width, as SkinTextImage does, and so is a song bar's.
+fn Frame.bitmap_line(mut f: Frame, s: Skin, font: actuon_client.bitfont.BitmapFont, o: Object, k: Key, text: str, align: Align, squeezed: bool) {
+    // LR2 sizes by the text's height, a BMFont by the size the skin asks for.
+    let scale = (if font.lr2 { k.h } else { o.font_size.to_f32() }) / font.size
+    let width = font.measure(text, scale)
+    let squeeze: f32 = if squeezed && k.w > 0.0 && width > k.w { k.w / width } else { 1.0 }
+    scale = scale * squeeze
+    let x = k.x - match align {
+        .Left => 0.0,
+        .Center => width * squeeze / 2.0,
+        .Right => width * squeeze,
+    }
+    let prev: Option<u32> = .None
+    for c in text.chars() {
+        let .Some(g) = font.glyph(c) else { continue }
+        x += font.kern(prev, c) * scale
+        prev = .Some(c)
+        let image = font.first_tex.to_u64() + g.page
+        if g.w > 0.0 && g.h > 0.0 && image < s.images.len() && s.images[image].size.is_some() {
+            let at = Key { x: x + g.x_offset * scale, y: if font.lr2 { k.y } else { k.y + g.y_offset * scale }, w: g.w * scale, h: if font.lr2 { k.h } else { g.h * scale } }
+            f.out.push(.Sprite { image, from: Rect { x: g.x, y: g.y, w: g.w, h: g.h }, at: f.on_screen(at), look: Look { color: k.color() } })
+        }
+        x += g.advance * scale + font.margin * squeeze
+    }
+}
+
+fn Frame.tinted_fill(mut f: Frame, s: Skin, st: State, o: Object, k: Key, v: f32) {
+    let split = std.f32.min(v, std.f32.clamp(st.float(GAUGE_BORDER), 0.0, 1.0)) // 0 when all red
+    if split > 0.0 { f.image(s, st, o, Key { w: k.w * split, r: 40.0, g: 220.0, b: 70.0, ..k }, Rect { x: 0.0, y: 0.0, w: split, h: 1.0 }) }
+    if v > split { f.image(s, st, o, Key { x: k.x + k.w * split, w: k.w * (v - split), r: 235.0, g: 40.0, b: 40.0, ..k }, Rect { x: split, y: 0.0, w: v - split, h: 1.0 }) }
+}
+
+fn Frame.gauge(mut f: Frame, s: Skin, st: State, o: Object, k: Key) {
+    if o.nodes.len() < 4 { return }
+    let border = st.float(GAUGE_BORDER) // 0 when all parts are red
+    let parts = std.num.max(o.parts, 1)
+    // Six nodes per gauge type when the skin draws each type its own way, the last two for the tip.
+    let per_type: u64 = if o.nodes.len() >= 6 { 6 } else { 4 }
+    let kind = std.num.min(st.snap.gauge_type.index(), o.nodes.len() / per_type - 1)
+    let w = k.w / parts.to_f32()
+    let lit = (st.float(GAUGE_VALUE) * parts.to_f32()).ceil().to_i32_sat()
+    for i in 0..parts {
+        let red = (i + 1).to_f32() / parts.to_f32() > border
+        let node = (if per_type == 6 && i == lit - 1 { if red { 4u64 } else { 5 } } else if i < lit { if red { 0 } else { 1 } } else { if red { 2 } else { 3 } }) + kind * per_type
+        let frame = f.frame_of(st, o.nodes[node])
+        f.blit(s, st, o.nodes[node], frame, Key { x: k.x + w * i.to_f32(), w, ..k }, o.ink())
+    }
+}
+
+/// Where the object is now, `.None` while it is hidden.
+fn Frame.visible(f: Frame, s: Skin, st: State, o: Object) -> Option<Key> needs { actuon_client.lua.Lua } {
+    for op in o.ops {
+        let id = op.abs()
+        let on = s.enabled.contains(id) || st.opt(id)
+        if op != 0 && on != (op > 0) { return .None }
+    }
+    if o.lua_draw != 0 && s.lua != 0 && actuon_client.lua.Lua.truth(s.lua, o.lua_draw) == 0 { return .None }
+    let started = st.timer(o.timer)
+    if o.lua_timer != 0 && s.lua != 0 {
+        let us = actuon_client.lua.Lua.number(s.lua, o.lua_timer)
+        started = if us < 0.0 { -1 } else { us.to_i64() / 1000 }
+    }
+    if started < 0 { return .None }
+    let k = sample(o.keys, f.now_ms - started, o.loop_ms)?
+    if o.lifted { k.y -= f.lift_px }
+    if o.mouse_rect is .Some(m) && !mouse_in(m, k, f.mouse.x / f.sx, f.mouse.y / f.sy) { return .None }
+    .Some(k)
+}
+
+/// As SkinHidden: only what is above the disappear line shows.
+fn Frame.cover(mut f: Frame, s: Skin, st: State, o: Object, from: Key) {
+    let k = from
+    if o.kind is .HiddenCover { k.y -= f.hidden_px }
+    if o.disappear_line < 0.0 { return f.image(s, st, o, k) }
+    let line = s.h - o.disappear_line - if o.kind is .HiddenCover { f.lift_px } else { 0.0 }
+    let h = std.f32.min(k.h, line - k.y)
+    if h > 0.0 && k.h > 0.0 { f.image(s, st, o, Key { h, ..k }, Rect { x: 0.0, y: 0.0, w: 1.0, h: h / k.h }) }
+}
+
+fn Frame.slider(mut f: Frame, s: Skin, st: State, o: Object, from: Key) {
+    let k = from
+    let v = std.f32.clamp(st.float(o.ref), 0.0, 1.0)
+    if o.changeable && f.mouse.down && st.takes_float(o.ref) && slider_value(o.dir, o.range, k, f.mouse.x / f.sx, f.mouse.y / f.sy) is .Some(picked) {
+        f.slid = .Some((o.ref, picked))
+        v = picked
+    }
+    match o.dir {
+        0 => k.y -= v * o.range,
+        1 => k.x += v * o.range,
+        2 => k.y += v * o.range,
+        _ => k.x -= v * o.range,
+    }
+    f.image(s, st, o, k)
+}
+
+/// The objects every scene draws alike; the rest are the scene's own.
+fn Frame.object(mut f: Frame, s: Skin, st: State, o: Object, k: Key) needs { actuon_client.lua.Access } {
+    match o.kind {
+        .Image => f.image(s, st, o, k),
+        .Number => {
+            let v: Option<i64> = if o.lua_value != 0 && s.lua != 0 { .Some(actuon_client.lua.Lua.number(s.lua, o.lua_value).to_i64()) } else { st.num(o.ref) }
+            // beatoraja's value for "nothing to show", such as an empty ranking row.
+            if v is .Some(n) && n != -2147483648 { f.number(s, st, o, k, n) }
+        },
+        .Text => {
+            let text = if o.lua_value != 0 && s.lua != 0 { actuon_client.lua.call_text(s.lua, o.lua_value) } else if !o.constant.is_empty() { o.constant.clone() } else { st.text(o.ref) }
+            f.line(s, o, k, text, false)
+        },
+        .Gauge => f.gauge(s, st, o, k),
+        .Graph => {
+            let v = std.f32.clamp(st.float(o.ref), 0.0, 1.0)
+            if o.gauge_tint {
+                f.tinted_fill(s, st, o, k, v)
+            } else if o.dir == 1 {
+                f.image(s, st, o, Key { y: k.y + k.h * (1.0 - v), h: k.h * v, ..k }, Rect { x: 0.0, y: 1.0 - v, w: 1.0, h: v })
+            } else {
+                f.image(s, st, o, Key { w: k.w * v, ..k }, Rect { x: 0.0, y: 0.0, w: v, h: 1.0 })
+            }
+        },
+        .Slider => f.slider(s, st, o, k),
+        .HiddenCover | .LiftCover => f.cover(s, st, o, k),
+        .Stagefile => f.art(.Stagefile, st.stagefile, k),
+        .Backbmp => f.art(.Backbmp, st.backbmp, k),
+        .Banner => f.art(.Banner, st.banner, k),
+        .Songlist | .Judge | .Notes | .Bga | .NotesGraph | .BpmGraph | .Timing => {},
+    }
+}
+
+fn Frame.art(mut f: Frame, art: Art, size: Option<(f32, f32)>, k: Key) {
+    let .Some(wh) = size else { return }
+    let (from, at) = fit(1, wh.0, wh.1, f.on_screen(k))
+    f.out.push(.Art { art, from, at, alpha: byte(k.a) })
+}
+
+/// beatoraja's stretch types: 1 keeps the shape inside the box, 3 keeps it and crops, others fill the box. Answers the part of the picture and its place.
+pub fn fit(stretch: i32, w: f32, h: f32, box_: Rect) -> (Rect, Rect) {
+    let whole = Rect { w, h }
+    if w <= 0.0 || h <= 0.0 || box_.w <= 0.0 || box_.h <= 0.0 { return (whole, box_) }
+    if stretch == 1 {
+        let scale = std.f32.min(box_.w / w, box_.h / h)
+        return (whole, Rect { x: box_.x + (box_.w - w * scale) / 2.0, y: box_.y + (box_.h - h * scale) / 2.0, w: w * scale, h: h * scale })
+    }
+    if stretch == 3 {
+        let scale = std.f32.max(box_.w / w, box_.h / h)
+        return (Rect { x: (w - box_.w / scale) / 2.0, y: (h - box_.h / scale) / 2.0, w: box_.w / scale, h: box_.h / scale }, box_)
+    }
+    (whole, box_)
+}
+
+fn Frame.judge(mut f: Frame, s: Skin, st: State, o: Object) needs { actuon_client.lua.Lua } {
+    let judge = st.snap.last_judge.to_u64()
+    let combo = st.snap.score.combo
+    if judge >= o.judge_images.len() { return }
+    let img = o.judge_images[judge]
+    let .Some(k) = f.visible(s, st, img) else { return }
+    let left = k.x
+    // Number keys are offsets from the judge image's bottom-left, bottom-up, as in SkinJudge.
+    if judge < o.judge_numbers.len() && judge < 3 && combo > 0 && f.visible(s, st, o.judge_numbers[judge]) is .Some(base) {
+        if o.shift { left -= base.w * "$combo".len().to_f32() / 2.0 }
+        // Whatever the skin refers to, SkinJudge shows the running combo.
+        f.number(s, st, o.judge_numbers[judge], Key { x: k.x + base.x, y: k.y + k.h - base.y - base.h, ..base }, combo.to_i64())
+    }
+    f.image(s, st, img, Key { x: left, ..k })
+}

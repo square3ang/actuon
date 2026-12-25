@@ -1,0 +1,500 @@
+// beatoraja's JSON skins, and the tables Lua skins answer, which have the same shape.
+namespace actuon_client.skin_json
+
+const MAX_NESTING: u32 = 32
+
+/// beatoraja's JSON reader accepts trailing commas and comments; std.json does not.
+fn sanitize(src: str) -> str {
+    let b = std.bytes.of_str(src)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let next = if i + 1 < b.len() { b[i + 1] } else { 0u8 }
+        if c == '"' {
+            let start = i
+            i += 1
+            while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, b.len())
+            out.push_bytes(b[start..i])
+        } else if c == '/' && next == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+        } else if c == '/' && next == '*' {
+            // An unclosed comment leaves nothing to read.
+            i = (src.find_from("*/", i + 2) ?? b.len()) + 2
+        } else {
+            if c == '}' || c == ']' {
+                let n = out.len()
+                while n > 0 && std.text.is_ascii_space(out[n - 1]) { n -= 1 }
+                if n > 0 && out[n - 1] == ',' { out.truncate(n - 1) }
+            }
+            out.push(c)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn parse(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(sanitize(text))? }
+
+pub fn parse_file(path: str, mut room: u64) -> std.json.Value needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let text = actuon_client.skin_files.read_text(path, mut room)?
+    try { parse(text)? } catch { std.json.Bad { .. } => fail .BadSkin }
+}
+
+/// The object's list of that name, empty for anything else.
+pub fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> { if v.get_view(key) is .Some(list) { elements(list.to_owned()) } else { [] } }
+
+fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..(if v.is_array() { v.len() } else { 0 }) { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+pub fn text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+fn as_int(v: std.json.Value, d: i32) -> i32 {
+    if v.as_i64() is .Some(i) { return actuon_client.skin.skin_value(i) }
+    let .Some(f) = v.as_f64() else { return d }
+    if f.is_nan() { d } else { actuon_client.skin.skin_value(std.f64.clamp(f, -2e9, 2e9).to_i64()) }
+}
+
+fn int(v: std.json.Value, key: str, d: i32 = 0) -> i32 { if v.get_view(key) is .Some(x) { as_int(x.to_owned(), d) } else { d } }
+
+fn float(v: std.json.Value, key: str, d: i32 = 0) -> f32 { int(v, key, d).to_f32() }
+
+fn truth(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+/// The registry ref of a Lua callback, 0 for none.
+fn callback(v: std.json.Value, key: str) -> i32 { if v.get_view(key) is .Some(x) { int(x.to_owned(), "__fn") } else { 0 } }
+
+/// Skins write ids as text or as whole numbers.
+fn as_id(v: std.json.Value) -> str { v.as_str() ?? (if v.as_i64() is .Some(i) { "$i" } else { "" }) }
+
+fn id_of(v: std.json.Value, key: str = "id") -> str { if v.get_view(key) is .Some(x) { as_id(x.to_owned()) } else { "" } }
+
+/// The item a property's `def` names, else its first.
+pub fn default_item(p: std.json.Value) -> Option<std.json.Value> {
+    let def = text(p, "def")
+    let first: Option<std.json.Value> = .None
+    for it in items(p, "item") {
+        if !it.is_object() { continue }
+        if !def.is_empty() && text(it, "name") == def { return .Some(it.clone()) }
+        if first.is_none() { first = .Some(it.clone()) }
+    }
+    first
+}
+
+pub fn default_op(p: std.json.Value) -> Option<i32> {
+    let op = int(default_item(p)?, "op")
+    if op == 0 { .None } else { .Some(op) }
+}
+
+pub fn file_rules(head: std.json.Value) -> Vec<actuon_client.skin_files.FileRule> {
+    let out: Vec<actuon_client.skin_files.FileRule> = []
+    for f in items(head, "filepath") { out.push(actuon_client.skin_files.FileRule { path: text(f, "path"), def: text(f, "def") }) }
+    out
+}
+
+fn with(v: std.json.Value, key: str, move x: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if keys[i] == key { continue }
+                ks.push(keys[i].clone())
+                vs.push(values[i].clone())
+            }
+            ks.push(key.clone())
+            vs.push(x)
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        },
+        _ => v.clone(),
+    }
+}
+
+fn picked(v: std.json.Value, key: str, picks: Map<str, str>) -> std.json.Value {
+    if v.get_view(key).is_none() || picks.is_empty() { return v.clone() }
+    let out: Vec<std.json.Value> = []
+    for e in items(v, key) {
+        if picks.lookup(text(e, "name")) is .Some(pick) { out.push(with(e, "def", .Str { value: pick })) } else { out.push(e.clone()) }
+    }
+    with(v, key, .List { items: out.items })
+}
+
+/// The loader reads only defaults, so the player's choices are written over them.
+pub fn with_conf(v: std.json.Value, conf: actuon_client.skin_files.Conf) -> std.json.Value { picked(picked(v, "property", conf.property), "filepath", conf.file) }
+
+struct Loader {
+    skin: actuon_client.skin.Skin
+    options: Set<i32>
+    cache: str
+    walk: actuon_client.skin_files.Walk
+    /// A Lua body does not repeat the header's filepath entries.
+    rules: Vec<actuon_client.skin_files.FileRule>
+    offsets: Map<i32, actuon_client.skin_files.Offset> = Map.new()
+    fonts: Map<str, str> = Map.new()
+    bitmaps: Map<str, u64> = Map.new()
+    fonts_loaded: u32 = 0
+    sources: Map<str, i32> = Map.new()
+    srcs: Map<str, actuon_client.skin.Src> = Map.new()
+    protos: Map<str, actuon_client.skin.Object> = Map.new()
+    note_id: str = "notes"
+    includes: u32 = 0
+    room: u64 = actuon_client.skin_files.MAX_SKIN_BYTES
+}
+
+fn Loader.holds(l: Loader, cond: std.json.Value, depth: u32) -> bool {
+    if depth > MAX_NESTING { return false }
+    if cond.is_array() { return elements(cond).all({ x => l.holds(x, depth + 1) }) }
+    if !cond.is_number() { return false }
+    let op = as_int(cond, 0)
+    let on = l.skin.enabled.contains(op.abs()) || l.options.contains(op.abs())
+    on == (op >= 0)
+}
+
+/// Settles conditionals and includes.
+fn Loader.expand(mut l: Loader, v: std.json.Value, depth: u32) -> std.json.Value needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    if depth > MAX_NESTING { return v.clone() }
+    if v.is_array() {
+        let out: Vec<std.json.Value> = []
+        for x in elements(v) {
+            if x.get_view("if") is .Some(cond) && (x.get_view("value").is_some() || x.get_view("values").is_some()) {
+                if !l.holds(cond.to_owned(), 0) { continue }
+                if x.get_view("value") is .Some(one) { out.push(l.expand(one.to_owned(), depth + 1)?) }
+                for one in items(x, "values") { out.push(l.expand(one, depth + 1)?) }
+            } else if x.get_view("include").is_some() {
+                let got = l.include(text(x, "include"), depth)?
+                if got.is_array() { for one in elements(got) { out.push(one.clone()) } } else { out.push(got) }
+            } else {
+                out.push(l.expand(x, depth + 1)?)
+            }
+        }
+        return .List { items: out.items }
+    }
+    if v.get_view("include").is_some() { return l.include(text(v, "include"), depth)? }
+    match v {
+        .Object { keys, values } => {
+            let vs: Vec<std.json.Value> = []
+            for i in 0..values.len() { vs.push(l.expand(values[i], depth + 1)?) }
+            std.json.Value.Object { keys: keys.clone(), values: vs.items }
+        },
+        _ => v.clone(),
+    }
+}
+
+fn Loader.include(mut l: Loader, rel: str, depth: u32) -> std.json.Value needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    l.includes += 1
+    if rel.contains("..") || actuon_client.skin_files.outside(rel) || l.includes > actuon_client.skin_files.MAX_INCLUDES { fail .BadInclude }
+    let .Some(path) = l.walk.find(rel) else { fail .BadInclude }
+    let got = parse_file(path, mut l.room)?
+    l.expand(got, depth + 1)?
+}
+
+/// `.None` unless the path is a real file inside the skin folder.
+fn Loader.asset(mut l: Loader, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let rel = actuon_client.skin_files.slashes(raw)
+    let dir = actuon_client.skin_files.slashes(l.walk.root)
+    // skin_config.get_path hands out absolute paths inside the skin; nothing else may be absolute.
+    if rel.starts_with("$dir/") { rel = rel[dir.len() + 1..].clone() }
+    let inside = actuon_client.skin_files.resolve_wild(l.walk.root, l.rules, rel)
+    if actuon_client.skin_files.outside(inside) { .None } else { l.walk.find(inside) }
+}
+
+fn Loader.src(l: Loader, o: std.json.Value) -> actuon_client.skin.Src {
+    let (w, h) = (int(o, "w"), int(o, "h"))
+    actuon_client.skin.Src {
+        tex: l.sources.lookup(id_of(o, "src")) ?? -1,
+        x: int(o, "x"),
+        y: int(o, "y"),
+        w: if w == 0 { -1 } else { w },
+        h: if h == 0 { -1 } else { h },
+        divx: std.num.clamp(int(o, "divx", 1), 1, actuon_client.skin.MAX_DIV),
+        divy: std.num.clamp(int(o, "divy", 1), 1, actuon_client.skin.MAX_DIV),
+        cycle: int(o, "cycle"),
+        timer: int(o, "timer"),
+        len: std.num.max(int(o, "len", 1), 1),
+        ref: std.num.max(int(o, "ref"), int(o, "value")),
+    }
+}
+
+fn Loader.src_named(l: Loader, id: str) -> actuon_client.skin.Src { l.srcs.lookup(id) ?? actuon_client.skin.Src {} }
+
+/// Reads a destination: when, where and how the object shows.
+fn Loader.fill(l: Loader, mut out: actuon_client.skin.Object, d: std.json.Value) {
+    out.timer = int(d, "timer")
+    out.lua_timer = callback(d, "timer")
+    out.lua_draw = callback(d, "draw")
+    out.loop_ms = int(d, "loop")
+    out.blend = int(d, "blend", 1)
+    out.center = std.num.clamp(int(d, "center"), 0, 9).to_u64()
+    out.stretch = int(d, "stretch", -1)
+    if d.get_view("mouseRect") is .Some(mr) && mr.is_object() {
+        let m = mr.to_owned()
+        out.mouse_rect = .Some(actuon_client.skin.Rect { x: float(m, "x"), y: float(m, "y"), w: float(m, "w"), h: float(m, "h") })
+    }
+    out.ops = []
+    for x in items(d, "op") { if as_int(x, 0) != 0 { out.ops.push(as_int(x, 0)) } }
+    let keys: Vec<actuon_client.skin.Key> = []
+    let k = actuon_client.skin.Key {}
+    // A field left out keeps the last line's value.
+    for v in items(d, "dst") {
+        if !v.is_object() { continue }
+        k = actuon_client.skin.Key {
+            time: int(v, "time", k.time),
+            x: float(v, "x", k.x.to_i32()),
+            y: float(v, "y", k.y.to_i32()),
+            w: float(v, "w", k.w.to_i32()),
+            h: float(v, "h", k.h.to_i32()),
+            acc: std.num.clamp(int(v, "acc", k.acc), 0, 3),
+            a: float(v, "a", k.a.to_i32()),
+            r: float(v, "r", k.r.to_i32()),
+            g: float(v, "g", k.g.to_i32()),
+            b: float(v, "b", k.b.to_i32()),
+            angle: float(v, "angle", k.angle.to_i32()),
+        }
+        keys.push(k)
+    }
+    let ids = items(d, "offsets")
+    if d.get_view("offset") is .Some(one) { ids.push(one.to_owned()) }
+    for id in ids {
+        if as_int(id, 0) == actuon_client.skin.OFFSET_LIFT { out.lifted = true }
+        if l.offsets.lookup(as_int(id, 0)) is .Some(off) { for key in mut keys { key.shift(off) } }
+    }
+    // JSON coordinates are bottom-up.
+    for key in mut keys { key.y = l.skin.h - (key.y + key.h) }
+    out.keys = keys
+}
+
+/// `0,0,0,0` for anything but eight hex digits.
+fn hex_color(s: str) -> actuon_client.skin.Color {
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if !std.text.is_ascii_hexdigit(c) || s.len() != 8 { return actuon_client.skin.CLEAR }
+        v = v << 4 | (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u32()
+    }
+    actuon_client.skin.Color { r: (v >> 24).to_u8(), g: (v >> 16 & 255).to_u8(), b: (v >> 8 & 255).to_u8(), a: (v & 255).to_u8() }
+}
+
+fn Loader.build(mut l: Loader, r: std.json.Value) needs { std.sys.Fs, std.sys.Stdio } {
+    l.skin.w = std.num.max(int(r, "w", 1280), 1).to_f32()
+    l.skin.h = std.num.max(int(r, "h", 720), 1).to_f32()
+    l.skin.loadend_ms = int(r, "loadend")
+    l.skin.scene_ms = int(r, "scene", 3000)
+    l.skin.input_ms = int(r, "input")
+    l.skin.fadeout_ms = int(r, "fadeout")
+    for p in items(r, "property") { if default_op(p) is .Some(op) { let _ = l.skin.enabled.insert(op) } }
+    for v in items(r, "source") {
+        let path = l.asset(text(v, "path"))
+        l.sources.insert(id_of(v), l.skin.add_image(path))
+    }
+    for v in items(r, "font") {
+        let .Some(file) = l.asset(text(v, "path")) else { continue }
+        if !actuon_client.skin_files.ends_with_ci(file, ".fnt") {
+            l.fonts.insert(id_of(v), file)
+        } else if actuon_client.bitfont.load_capped(file, l.cache, mut l.fonts_loaded) is .Some(font) {
+            l.bitmaps.insert(id_of(v), l.skin.add_font(font))
+        }
+    }
+    for v in items(r, "image") { l.srcs.insert(id_of(v), l.src(v)) }
+    l.srcs.insert("-110", actuon_client.skin.Src { solid: .Some(actuon_client.skin.Color { r: 0, g: 0, b: 0 }) })
+    l.srcs.insert("-111", actuon_client.skin.Src { solid: .Some(actuon_client.skin.WHITE) })
+    for v in items(r, "imageset") {
+        let set: Vec<actuon_client.skin.Src> = []
+        for id in items(v, "images") { set.push(l.src_named(as_id(id))) }
+        l.srcs.insert(id_of(v), actuon_client.skin.Src { set, set_ref: std.num.max(int(v, "ref"), int(v, "value")) })
+    }
+    l.values(r)
+    l.graphs(r)
+    if r.get_view("note") is .Some(n) && n.is_object() { l.notes(n.to_owned()) }
+    for v in items(r, "judge") { if int(v, "index") == 0 { l.judge(v) } } // 1P only
+    if r.get_view("songlist") is .Some(s) && s.is_object() { l.songlist(s.to_owned()) }
+    for d in items(r, "destination") {
+        let id = id_of(d)
+        let o = if id == l.note_id { actuon_client.skin.Object { kind: .Notes } } else if l.protos.lookup(id) is .Some(p) { p } else if l.srcs.lookup(id) is .Some(src) { actuon_client.skin.Object { src } } else { continue }
+        l.fill(mut o, d)
+        l.skin.objects.push(o)
+    }
+}
+
+fn Loader.values(mut l: Loader, r: std.json.Value) {
+    for v in items(r, "value") {
+        let src = l.src(v)
+        let signed = src.divx * src.divy % 24 == 0
+        l.protos.insert(id_of(v), actuon_client.skin.Object {
+            kind: .Number,
+            src,
+            signed,
+            ref: int(v, "ref"),
+            lua_value: callback(v, "value"),
+            digits: actuon_client.skin.clamp_digits(int(v, "digit")),
+            align: int(v, "align"),
+            zero_pad: int(v, "zeropadding") != 0 || int(v, "padding") != 0,
+        })
+    }
+    for v in items(r, "text") {
+        let font = id_of(v, "font")
+        l.protos.insert(id_of(v), actuon_client.skin.Object {
+            kind: .Text,
+            ref: int(v, "ref"),
+            lua_value: callback(v, "value"),
+            align: int(v, "align"),
+            constant: text(v, "constantText"),
+            font: l.fonts.lookup(font),
+            bitmap: l.bitmaps.lookup(font),
+            font_size: std.num.clamp(int(v, "size", 24), 1, 1024).to_u32(),
+        })
+    }
+    for v in items(r, "graph") { l.protos.insert(id_of(v), actuon_client.skin.Object { kind: .Graph, src: l.src(v), ref: int(v, "type"), dir: int(v, "angle", 1) }) }
+    for v in items(r, "slider") {
+        l.protos.insert(id_of(v), actuon_client.skin.Object { kind: .Slider, src: l.src(v), ref: int(v, "type"), dir: int(v, "angle"), range: float(v, "range"), changeable: truth(v, "changeable") })
+    }
+}
+
+fn Loader.graphs(mut l: Loader, r: std.json.Value) {
+    if r.get_view("gauge") is .Some(gv) && gv.is_object() {
+        let g = gv.to_owned()
+        let nodes: Vec<actuon_client.skin.Src> = []
+        for id in items(g, "nodes") { nodes.push(l.src_named(as_id(id))) }
+        l.protos.insert(id_of(g), actuon_client.skin.Object { kind: .Gauge, nodes, parts: std.num.min(int(g, "parts", 50), actuon_client.skin.MAX_PARTS) })
+    }
+    for v in items(r, "judgegraph") { l.protos.insert(id_of(v), actuon_client.skin.Object { kind: .NotesGraph }) }
+    for v in items(r, "bpmgraph") { l.protos.insert(id_of(v), actuon_client.skin.Object { kind: .BpmGraph }) }
+    for v in items(r, "timingvisualizer") { l.protos.insert(id_of(v), timing(v, false)) }
+    for v in items(r, "hiterrorvisualizer") { l.protos.insert(id_of(v), timing(v, true)) }
+    l.protos.insert("-100", actuon_client.skin.Object { kind: .Stagefile })
+    for v in items(r, "hiddenCover") { l.protos.insert(id_of(v), l.cover(v, .HiddenCover)) }
+    for v in items(r, "liftCover") { l.protos.insert(id_of(v), l.cover(v, .LiftCover)) }
+    if r.get_view("bga") is .Some(b) && b.is_object() { l.protos.insert(id_of(b.to_owned()), actuon_client.skin.Object { kind: .Bga }) }
+}
+
+fn Loader.cover(l: Loader, v: std.json.Value, kind: actuon_client.skin.Kind) -> actuon_client.skin.Object {
+    actuon_client.skin.Object { kind, src: l.src(v), lifted: true, disappear_line: float(v, "disapearLine", -1) }
+}
+
+fn timing(v: std.json.Value, errors: bool) -> actuon_client.skin.Object {
+    actuon_client.skin.Object {
+        kind: .Timing,
+        timing_ms: std.num.max(int(v, "judgeWidthMillis", 150), 1),
+        timing_colors: [hex_color(text(v, "PGColor")), hex_color(text(v, "GRColor")), hex_color(text(v, "GDColor")), hex_color(text(v, "BDColor")), hex_color(text(v, "PRColor"))],
+        timing_bare: errors || int(v, "transparent") != 0,
+        line_color: if errors && int(v, "colorMode") != 0 { actuon_client.skin.CLEAR } else { hex_color(text(v, "lineColor")) },
+        ema_color: if errors && int(v, "emaMode") != 0 { hex_color(text(v, "emaColor")) } else { actuon_client.skin.CLEAR },
+        window: std.num.clamp(int(v, "windowLength", 64), 1, 64).to_u32(),
+        decay: int(v, "drawDecay") != 0,
+    }
+}
+
+fn Loader.judge(mut l: Loader, v: std.json.Value) {
+    let images: Vec<actuon_client.skin.Object> = []
+    for d in items(v, "images") {
+        let o = actuon_client.skin.Object { src: l.src_named(id_of(d)) }
+        l.fill(mut o, d)
+        images.push(o)
+    }
+    let numbers: Vec<actuon_client.skin.Object> = []
+    for d in items(v, "numbers") {
+        let o = l.protos.lookup(id_of(d)) ?? actuon_client.skin.Object { kind: .Number }
+        l.fill(mut o, d)
+        // JsonPlaySkinObjectLoader: judge numbers are centred on their x.
+        o.align = 2
+        let half = o.digits.to_f32() / 2.0
+        for k in mut o.keys {
+            // Offsets from the judge image stay bottom-up: undo fill's flip.
+            k.y = l.skin.h - k.y - k.h
+            k.x -= k.w * half
+        }
+        numbers.push(o)
+    }
+    l.protos.insert(id_of(v), actuon_client.skin.Object { kind: .Judge, judge_images: images, judge_numbers: numbers, shift: truth(v, "shift") })
+}
+
+/// A part with an unknown id stays as a blank, since position in the list is what means something.
+fn Loader.bar_parts(l: Loader, v: std.json.Value, key: str) -> Vec<actuon_client.skin.Object> {
+    let out: Vec<actuon_client.skin.Object> = []
+    for d in items(v, key) {
+        let o = l.protos.lookup(id_of(d)) ?? actuon_client.skin.Object { src: l.src_named(id_of(d)) }
+        l.fill(mut o, d)
+        out.push(o)
+    }
+    out
+}
+
+fn Loader.songlist(mut l: Loader, v: std.json.Value) {
+    let list = actuon_client.skin.SongList {
+        center: std.num.max(int(v, "center"), 0).to_u64(),
+        on: l.bar_parts(v, "liston"),
+        off: l.bar_parts(v, "listoff"),
+        level: l.bar_parts(v, "level"),
+        label: l.bar_parts(v, "label"),
+        text: l.bar_parts(v, "text"),
+        lamp: l.bar_parts(v, "lamp"),
+    }
+    l.protos.insert(id_of(v), actuon_client.skin.Object { kind: .Songlist, songlist: .Some(Box.new(list)) })
+}
+
+/// The image of each lane, `.None` past the end of the skin's list.
+fn Loader.lane_srcs(l: Loader, v: std.json.Value, key: str) -> Vec<actuon_client.skin.Src> {
+    let out: Vec<actuon_client.skin.Src> = []
+    for id in items(v, key) { out.push(l.src_named(as_id(id))) }
+    out.truncate(std.num.min(out.len(), actuon_core.MAX_LANES))
+    out
+}
+
+fn Loader.notes(mut l: Loader, v: std.json.Value) {
+    l.note_id = id_of(v)
+    // As beatoraja: without lnbodyActive, "lnbody" is what shows held and "lnactive" what shows released.
+    let has_active = !items(v, "lnbodyActive").is_empty()
+    let held = l.lane_srcs(v, if has_active { "lnbodyActive" } else { "lnbody" })
+    let released = l.lane_srcs(v, if has_active { "lnbody" } else { "lnactive" })
+    if released.is_empty() { released = held.clone() }
+    let (note, start, end, mine) = (l.lane_srcs(v, "note"), l.lane_srcs(v, "lnstart"), l.lane_srcs(v, "lnend"), l.lane_srcs(v, "mine"))
+    let places = items(v, "dst")
+    let sizes = items(v, "size")
+    for i in 0..actuon_core.MAX_LANES {
+        let art = actuon_client.skin.LaneArt {
+            note: note.get_cloned(i) ?? actuon_client.skin.Src {},
+            ln_start: start.get_cloned(i) ?? actuon_client.skin.Src {},
+            ln_end: end.get_cloned(i) ?? actuon_client.skin.Src {},
+            ln_body: released.get_cloned(i) ?? actuon_client.skin.Src {},
+            ln_active: held.get_cloned(i) ?? actuon_client.skin.Src {},
+            mine: mine.get_cloned(i) ?? actuon_client.skin.Src {},
+        }
+        if i < places.len() && places[i].is_object() {
+            // dst.h is the lane's height; the note's own comes from "size" or the note image.
+            let image_h = art.note.h / std.num.max(art.note.divy, 1)
+            let h = if i < sizes.len() { as_int(sizes[i], 12) } else if image_h > 0 { image_h } else { 12 }
+            art.place = .Some(actuon_client.skin.Rect { x: float(places[i], "x"), y: l.skin.h - float(places[i], "y"), w: float(places[i], "w"), h: h.to_f32() })
+        }
+        l.skin.notes.lanes[i] = art
+    }
+}
+
+/// `head` holds the options: the root itself for a JSON skin, the script's header for a Lua one.
+pub fn build(l: actuon_client.skin.Load, root: std.json.Value, head: std.json.Value) -> actuon_client.skin.Skin needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    if !root.is_object() || !head.is_object() { fail .BadSkin }
+    let picked_head = with_conf(head, l.conf)
+    let loader = Loader {
+        skin: actuon_client.skin.Skin {},
+        options: l.options.clone(),
+        cache: l.cache.clone(),
+        walk: actuon_client.skin_files.Walk.new(std.path.parent(l.path) ?? "."),
+        rules: file_rules(picked_head),
+    }
+    for o in items(picked_head, "offset") { if l.conf.offset.lookup(text(o, "name")) is .Some(off) { loader.offsets.insert(int(o, "id"), off) } }
+    // Options must be known before conditionals expand.
+    for p in items(picked_head, "property") { if default_op(p) is .Some(op) { let _ = loader.skin.enabled.insert(op) } }
+    let whole = loader.expand(with_conf(root, l.conf), 0)?
+    if !whole.is_object() { fail .BadSkin }
+    loader.build(whole)
+    let Loader { skin, .. } = move loader
+    skin
+}
+
+pub fn load(l: actuon_client.skin.Load) -> actuon_client.skin.Skin needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let room = actuon_client.skin_files.MAX_SKIN_BYTES
+    let root = parse_file(l.path, mut room)?
+    build(l, root, root)?
+}

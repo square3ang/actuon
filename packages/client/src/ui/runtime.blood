@@ -1,0 +1,790 @@
+namespace actuon_client.ui
+
+pub bundle Host = { Access, Assets, Videos, Ticks, Window, actuon_client.i18n.Access, actuon_client.db.Access, actuon_client.db.Mounts, actuon_client.fs.Sdl, actuon_client.lua.Access, actuon_client.skin_osu.Stbi, actuon_client.engine.Live, actuon_client.menu_sound.Access, std.tasks.PoolTasks, actuon_client.update.Native }
+
+pub bundle Runtime = { Ui, std.sys.Env, actuon_client.web.Net, actuon_client.update.Native, actuon_client.i18n.Access, actuon_client.db.ScanAccess, actuon_client.engine.Access, actuon_client.keysounds.Access, actuon_client.menu_sound.Access }
+
+pub fn run() -> u8 needs { Runtime } {
+    actuon_client.download.init_locale()
+    let data = actuon_client.fs.data_dir() ?? return 1
+    let loaded = actuon_client.config.load(data)
+    let db = actuon_client.db.open_main(data) ?? return 1
+    defer db.close()
+    let win = Window.open(loaded.cfg.width.to_i32(), loaded.cfg.height.to_i32(), loaded.cfg.fullscreen)
+    defer Window.quit_sdl()
+    if win == 0 { return 1 }
+    let g = Gfx.open(win) ?? return 1
+    g.lang = actuon_client.i18n.resolve(loaded.cfg.language)
+    g.set_vsync(loaded.cfg.vsync)
+    let a = App { data, db, g, cfg: loaded.cfg, cfg_file: loaded.file }
+    a.load_logo()
+    a.reload()
+    a.start_scan()
+    a.wishes.push(.CheckUpdate)
+    let e = actuon_client.engine.Engine.new(a.cfg.audio_rate, std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", a.device())
+    e.set_gains(a.gains())
+    let preview = actuon_client.preview.Preview.new()
+    let player = actuon_client.skin_sound.Player.new()
+    scope {
+        let audio = fork { e.run() }
+        let previews = fork { preview.run(e) }
+        let sounds = fork { player.run(e) }
+        a.event_loop(e, preview, player)
+        preview.stop()
+        player.stop()
+        std.tasks.Task.join_ok(move previews)
+        std.tasks.Task.join_ok(move sounds)
+        e.stop()
+        std.tasks.Task.join_ok(move audio)
+    }
+    actuon_client.preview.Preview.close(move preview)
+    actuon_client.skin_sound.Player.close(move player)
+    actuon_client.engine.Engine.close(move e)
+    a.save_config()
+    a.drop_view()
+    a.drop_skins()
+    close_skin(mut a.select_skin)
+    a.prune_skin_art()
+    Gfx.close(move a.g)
+    0
+}
+
+fn App.device(a: App) -> actuon_client.engine.Device {
+    actuon_client.engine.Device { name: a.cfg.audio_device.clone(), frames: a.cfg.audio_frames }
+}
+
+fn App.gains(a: App) -> actuon_client.mixer.Gains {
+    actuon_client.mixer.Gains { master: a.cfg.volume, key: a.cfg.key_volume, bg: a.cfg.bg_volume }
+}
+
+struct MenuAudio {
+    effects: Vec<Option<u64>> = []
+    music: Option<u64> = .None
+    paths: Vec<Option<str>> = []
+    select: Option<str> = .None
+    playing: Option<u64> = .None
+    slot: u64 = 0
+}
+
+fn App.find_sound(a: App, name: str, music: bool) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    let root = if music { a.cfg.bgm_path.clone() } else { a.cfg.sound_path.clone() }
+    if !root.is_empty() && actuon_client.skin_sound.find_in(root, name) is .Some(path) { return .Some(path) }
+    for slot in SLOTS {
+        if slot != .Select && (music || !(a.cfg.skins.lookup(slot.name()) ?? "").is_empty()) { continue }
+        let dir = a.skin_dir(slot)
+        if dir.is_empty() { continue }
+        for sub in ["Sound", "Sound/bgm", "bgm"] {
+            if actuon_client.skin_sound.find_in(std.path.join(dir, sub), name) is .Some(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+fn MenuAudio.refresh(mut m: MenuAudio, a: App, player: actuon_client.skin_sound.Player) needs { std.sys.Fs } {
+    m.paths.clear()
+    for name in ["scratch", "o-change", "f-open", "f-close", "", "clear", "fail", "o-open", "o-close", "playstop"] {
+        let path = a.find_sound(name, false)
+        if path is .Some(p) { let _ = player.sound(p) }
+        m.paths.push(path)
+    }
+    m.select = a.find_sound("select", true)
+    if m.select is .Some(p) { let _ = player.sound(p) }
+}
+
+fn tone_index(t: Tone) -> u64 {
+    match t {
+        .Move => 0, .Adjust => 1, .Confirm => 2, .Back => 3, .Start => 4,
+        .Clear => 5, .Fail => 6, .OptionOpen => 7, .OptionClose => 8, .PlayStop => 9,
+    }
+}
+
+fn MenuAudio.effect(m: MenuAudio, player: actuon_client.skin_sound.Player, tone: Tone) -> Option<u64> {
+    let i = tone_index(tone)
+    if m.paths[i] is .Some(path) && player.sound(path) is .Some(id) { return .Some(id) }
+    match tone {
+        .OptionOpen => m.effect(player, .Confirm),
+        .OptionClose | .PlayStop => m.effect(player, .Back),
+        _ => m.effects[i],
+    }
+}
+
+fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, sound: Option<u64>, gain: f32) {
+    if sound == m.playing { return }
+    if m.playing.is_some() { e.ui_stop(m.slot) }
+    m.playing = sound
+    if sound is .Some(id) {
+        m.slot = (m.slot + 1) % actuon_client.mixer.MENU_SLOTS
+        e.ui_play(m.slot, id, true, gain)
+    }
+}
+
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.2.40", key: .None }
+
+enum Request {
+    Board(actuon_client.ir.Server, str),
+    Page(actuon_client.ir.Server, str, u64, bool, u64),
+    Upload(actuon_client.ir.Server, actuon_client.ir.Play, u64),
+    Query(actuon_client.ir.Server, u64, str, Option<str>),
+    Account(actuon_client.ir.Server, str, str, actuon_client.ir.AccountAction),
+    Sync(actuon_client.ir.Server, bool, bool),
+    Tables(Vec<str>),
+    Check(Option<str>),
+    Install(actuon_client.update.Found),
+}
+
+enum Reply {
+    Board(actuon_client.ir.Server, str, actuon_client.ir.Board),
+    Page(actuon_client.ir.Server, str, bool, u64, Option<actuon_client.ir.Page>),
+    Upload(str, u64, actuon_client.ir.Board),
+    Query(u64, Option<Vec<str>>),
+    Account(actuon_client.ir.Server, str, actuon_client.ir.AccountAction, Option<actuon_client.ir.AccountReply>),
+    Pushed(actuon_client.ir.Synced),
+    Pulled(u32),
+    SyncFailed(str),
+    Tables(u64, u64),
+    Checked(Option<actuon_client.update.Found>),
+    Installed(str),
+    UpdateFailed(str),
+}
+
+struct Online {
+    room: Option<Shared<actuon_client.room.Room>> = .None
+    download: Option<Shared<actuon_client.download.Job>> = .None
+    account: bool = false
+    sync: Option<bool> = .None
+    updating: bool = false
+    installed: bool = false
+    found: Option<actuon_client.update.Found> = .None
+}
+
+fn Jobs.requests(j: Jobs, queue: std.sync.Channel<Request>, data: str) needs { actuon_client.ir.Access, actuon_client.update.Access, std.Log } {
+    loop {
+        let req = queue.recv() ?? return
+        if queue.is_closed() { return }
+        let reply = j.request(move req, data)
+        let _ = j.answers.try_send(.Online(move reply))
+    }
+}
+
+fn Jobs.request(j: Jobs, move req: Request, data: str) -> Reply needs { actuon_client.ir.Access, actuon_client.update.Access, std.Log } {
+    match move req {
+        .Board(s, sha) => {
+            let b = actuon_client.ir.fetch_board(s, sha)
+            .Board(s, sha, b)
+        },
+        .Page(s, sha, offset, result, at) => {
+            let page = (try actuon_client.ir.fetch_page(s, sha, offset)).ok()
+            .Page(s, sha, result, at, page)
+        },
+        .Upload(s, play, at) => {
+            let b = actuon_client.ir.upload(s, play)
+            .Upload(play.sha256, at, b)
+        },
+        .Query(s, id, path, body) => .Query(id, (try actuon_client.ir.query(s, path, body)).ok()),
+        .Account(s, name, secret, action) => {
+            let got = (try actuon_client.ir.account(s.base, name, secret, action)).ok()
+            .Account(s, name, action, got)
+        },
+        .Sync(s, upload, failed) => {
+            let db = actuon_client.db.Db.open(std.path.join(data, "actuon.db")) ?? return .SyncFailed("SQLite")
+            defer db.close()
+            if upload {
+                match try actuon_client.ir.push_scores(s, db, failed, j.sync) {
+                    .Ok(stats) => .Pushed(stats),
+                    .Err(err) => .SyncFailed("$err"),
+                }
+            } else {
+                match try actuon_client.ir.pull_scores(s, db) {
+                    .Ok(n) => .Pulled(n),
+                    .Err(err) => .SyncFailed("$err"),
+                }
+            }
+        },
+        .Tables(urls) => {
+            let db = actuon_client.db.Db.open(std.path.join(data, "actuon.db")) ?? return .Tables(urls.len(), urls.len())
+            defer db.close()
+            let failed = 0u64
+            for url in urls {
+                if j.transfers.is_closed() || std.tasks.scope_cancelled() { break }
+                let got: Option<actuon_client.table.Stored> = try actuon_client.table.fetch(db, url)
+                if got.is_none() {
+                    std.Log.error("table fetch failed: $url")
+                    failed += 1
+                }
+            }
+            .Tables(failed, urls.len())
+        },
+        .Check(appimage) => match try actuon_client.update.check(BUILD, appimage) {
+            .Ok(found) => .Checked(found),
+            .Err(err) => .UpdateFailed("$err"),
+        },
+        .Install(found) => match try actuon_client.update.install(BUILD, found, j.install) {
+            .Ok(_) => .Installed(found.release.version),
+            .Err(err) => .UpdateFailed("$err"),
+        },
+    }
+}
+
+fn release_room(move room: Shared<actuon_client.room.Room>) {
+    Shared.release_with(move room) { move r => r.close() }
+}
+
+fn Jobs.run_rooms(j: Jobs) needs { actuon_client.room.Access } {
+    loop {
+        let room = j.rooms.recv() ?? return
+        room.with { r => r.run() }
+        release_room(move room)
+    }
+}
+
+fn Jobs.run_downloads(j: Jobs) needs { actuon_client.download.Access, actuon_client.web.Net, std.sys.Stdio } {
+    loop {
+        let job = j.downloads.recv() ?? return
+        job.with { d => if !d.progress.cancel.load(.Acquire) { d.run() } }
+        Shared.release(move job)
+    }
+}
+
+fn leave(move previous: Option<Shared<actuon_client.room.Room>>) {
+    if move previous is .Some(room) {
+        room.with { r => r.leave() }
+        release_room(move room)
+    }
+}
+
+fn Online.enter(mut o: Online, j: Jobs, move r: actuon_client.room.Room) {
+    let room = Shared.new(move r)
+    match j.rooms.try_send(room.share()) {
+        .Ok(_) => leave(std.mem.replace(mut o.room, .Some(move room))),
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            release_room(move item)
+            release_room(move room)
+        },
+    }
+}
+
+fn drop_download(move previous: Option<Shared<actuon_client.download.Job>>) {
+    if move previous is .Some(job) {
+        job.with { d => d.progress.cancel.store(true, .Release) }
+        Shared.release(move job)
+    }
+}
+
+struct LoadJob { params: actuon_client.session.Params, cfg: actuon_client.config.Config, gains: actuon_client.mixer.Gains }
+struct Prepared { loaded: actuon_client.session.Loaded, sounds: actuon_client.keysounds.Sounds }
+struct PictureJob { key: str, dir: str, name: str, max_w: i32, card: bool }
+enum Answer {
+    Online(Reply),
+    Parsed(actuon_client.skin.State),
+    Loaded(Option<Prepared>),
+    Scanned(Option<actuon_client.db.ScanStats>),
+    Listed(Vec<actuon_client.skins.SkinFile>),
+    Picture { key: str, card: bool, image: Option<Pixels> },
+}
+
+struct Jobs {
+    ranks: std.sync.Channel<Request>
+    transfers: std.sync.Channel<Request>
+    updates: std.sync.Channel<Request>
+    rooms: std.sync.Channel<Shared<actuon_client.room.Room>>
+    downloads: std.sync.Channel<Shared<actuon_client.download.Job>>
+    sync: actuon_client.ir.SyncProgress
+    install: actuon_client.web.Progress
+    loads: std.sync.Channel<LoadJob>
+    scans: std.sync.Channel<Vec<str>>
+    pictures: std.sync.Channel<PictureJob>
+    listings: std.sync.Channel<str>
+    answers: std.sync.Channel<Answer>
+    progress: actuon_client.keysounds.Progress
+    scan: actuon_client.db.ScanControl
+    stop_listing: Atomic<bool>
+}
+
+fn Jobs.new() -> Jobs {
+    Jobs {
+        ranks: std.sync.Channel.new(0), transfers: std.sync.Channel.new(0), updates: std.sync.Channel.new(0),
+        rooms: std.sync.Channel.new(0), downloads: std.sync.Channel.new(0),
+        sync: actuon_client.ir.SyncProgress.new(), install: actuon_client.web.Progress.new(),
+        loads: std.sync.Channel.new(0), scans: std.sync.Channel.new(0),
+        pictures: std.sync.Channel.new(0), listings: std.sync.Channel.new(0),
+        answers: std.sync.Channel.new(0), progress: actuon_client.keysounds.Progress.new(),
+        scan: actuon_client.db.ScanControl.new(), stop_listing: Atomic.new(false),
+    }
+}
+
+fn Jobs.prepare(j: Jobs, job: LoadJob, rate: u32) -> Option<Prepared> needs { actuon_client.keysounds.Access } {
+    if j.progress.cancel.load(.Acquire) { return .None }
+    let loaded = actuon_client.session.load(job.params.clone()) ?? return .None
+    let state = actuon_client.skin.State {}
+    state.set_chart(loaded.chart, loaded.params, job.cfg)
+    let _ = j.answers.try_send(.Parsed(move state))
+    let sounds = actuon_client.keysounds.load(loaded, rate, job.gains, 4, j.progress) ?? return .None
+    .Some(Prepared { loaded, sounds })
+}
+
+fn Jobs.load_charts(j: Jobs, rate: u32) needs { actuon_client.keysounds.Access } {
+    loop {
+        let job = j.loads.recv() ?? return
+        let _ = j.answers.try_send(.Loaded(j.prepare(job, rate)))
+    }
+}
+
+fn Jobs.scan_library(j: Jobs, data: str) needs { actuon_client.db.ScanAccess } {
+    let watch = actuon_client.db.Watch.new()
+    defer watch.close()
+    loop {
+        let roots = j.scans.recv() ?? return
+        let db = actuon_client.db.Db.open(std.path.join(data, "actuon.db")) ?? {
+            let _ = j.answers.try_send(.Scanned(.None))
+            continue
+        }
+        let stats = (try actuon_client.db.scan(db, roots, j.scan, mut watch)).ok()
+        db.close()
+        let _ = j.answers.try_send(.Scanned(stats))
+    }
+}
+
+fn Jobs.list_skins(j: Jobs) needs { actuon_client.skins.Access } {
+    loop {
+        let root = j.listings.recv() ?? return
+        let files = actuon_client.skins.all_files(root, j.stop_listing) ?? []
+        let _ = j.answers.try_send(.Listed(move files))
+    }
+}
+
+fn Jobs.read_pictures(j: Jobs) needs { Surfaces, std.sys.Fs } {
+    loop {
+        let job = j.pictures.recv() ?? return
+        if j.scan.cancel.load(.Acquire) { return }
+        let image = read_picture(job.dir, job.name, job.max_w)
+        let _ = j.answers.try_send(.Picture { key: job.key, card: job.card, image })
+    }
+}
+
+fn LoadState.poll(mut l: LoadState, p: actuon_client.keysounds.Progress) {
+    if l.canceled { p.cancel.store(true, .Release) }
+    l.done = p.done.load(.Acquire)
+    l.total = p.total.load(.Acquire)
+}
+
+fn LoadState.can_start(l: LoadState, now: u64, least: i32) -> bool {
+    !l.canceled && l.decide_at == 0 && (l.start.params.start_us != 0 || now - l.at >= std.num.clamp(least, 0, 5000).to_u64())
+}
+
+fn App.load_session(mut a: App, e: actuon_client.engine.Engine, move prepared: Prepared) -> Option<actuon_client.session.Session> needs { Runtime } {
+    let Prepared { loaded, sounds } = move prepared
+    let s = actuon_client.session.Session.new(move loaded, a.cfg, sounds.wav_us, sounds.premixed)
+    let v = PlayView.new(s)
+    if a.cfg.bga { v.bga = Bga.load(mut a.g, s.chart, s.params) }
+    a.view = .Some(v)
+    a.scene = .Play
+    e.load(move sounds.song, s.start(a.versus.late_us(clock_ms())))
+    e.start()
+    .Some(s)
+}
+
+fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client.preview.Preview, player: actuon_client.skin_sound.Player) needs { Runtime } {
+    let menu = MenuAudio {}
+    menu.refresh(a, player)
+    for which in [actuon_client.menu_sound.Sfx.Move, .Adjust, .Confirm, .Back, .Start, .Clear, .Fail] {
+        let id: Option<u64> = .None
+        if (try actuon_client.menu_sound.load_sfx(which, e.rate)).ok() is .Some(data) { id = e.add_sound(data) }
+        if id.is_none() { std.Log.error("could not load menu sound $which") }
+        menu.effects.push(id)
+    }
+    if (try actuon_client.menu_sound.load_bgm(e.rate)).ok() is .Some(data) { menu.music = e.add_sound(data) }
+    if menu.music.is_none() { std.Log.error("could not load menu music") }
+    let j = Jobs.new()
+    let data = a.data.clone()
+    let rate = e.rate
+    scope {
+        let loader = fork { j.load_charts(rate) }
+        let scanner = fork { j.scan_library(data) }
+        let art = fork { j.read_pictures() }
+        let skins = fork { j.list_skins() }
+        let ranks = fork { j.requests(j.ranks, data) }
+        let transfers = fork { j.requests(j.transfers, data) }
+        let updates = fork { j.requests(j.updates, data) }
+        let rooms = fork { j.run_rooms() }
+        let downloads = fork { j.run_downloads() }
+        a.frames(e, preview, player, mut menu, j)
+        j.ranks.close()
+        j.transfers.close()
+        j.updates.close()
+        j.rooms.close()
+        j.downloads.close()
+        j.install.cancel.store(true, .Release)
+        j.progress.cancel.store(true, .Release)
+        j.scan.cancel.store(true, .Release)
+        j.stop_listing.store(true, .Release)
+        j.loads.close()
+        j.scans.close()
+        j.pictures.close()
+        j.listings.close()
+        std.tasks.Task.join_ok(move loader)
+        std.tasks.Task.join_ok(move scanner)
+        std.tasks.Task.join_ok(move art)
+        std.tasks.Task.join_ok(move skins)
+        std.tasks.Task.join_ok(move ranks)
+        std.tasks.Task.join_ok(move transfers)
+        std.tasks.Task.join_ok(move updates)
+        std.tasks.Task.join_ok(move rooms)
+        std.tasks.Task.join_ok(move downloads)
+    }
+    Jobs.close(move j)
+}
+
+fn Jobs.close(move j: Jobs) {
+    let Jobs { loads, scans, pictures, listings, answers, ranks, transfers, updates, rooms, downloads, .. } = move j
+    std.sync.Channel.release(move ranks)
+    std.sync.Channel.release(move transfers)
+    std.sync.Channel.release(move updates)
+    std.sync.Channel.close_drain(move rooms) { move room => release_room(move room) }
+    std.sync.Channel.close_drain(move downloads) { move job => Shared.release(move job) }
+    std.sync.Channel.release(move loads)
+    std.sync.Channel.release(move scans)
+    std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move listings)
+    std.sync.Channel.release(move answers)
+}
+
+fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client.preview.Preview, player: actuon_client.skin_sound.Player, mut menu: MenuAudio, j: Jobs) needs { Runtime } {
+    let online = Online {}
+    let pending: Option<Prepared> = .None
+    let listing = false
+    let session: Option<actuon_client.session.Session> = .None
+    let ev = Event {}
+    let text = [0u8; 4096]
+    while a.running {
+        a.g.wait_frame()
+        a.g.begin_frame()
+        let keys: Vec<actuon_client.session.KeyEvent> = []
+        while Window.event(mut ev, mut text) {
+            match ev.kind {
+                EV_QUIT => a.running = false,
+                EV_KEY => {
+                    if a.scene is .Play && !a.pause.open && ev.repeat == 0 {
+                        keys.push(actuon_client.session.KeyEvent { code: ev.code.to_u16(), at_us: e.song_us(), down: ev.down != 0 })
+                    }
+                    if a.is_binding() {
+                        if ev.down != 0 && ev.repeat == 0 { a.captured(ev.code.to_u16()) }
+                    } else { a.key(ev.code, ev.ns, ev.down != 0, ev.repeat != 0) }
+                },
+                EV_TEXT => if a.text_active { a.text.push(std.text.from_utf8_lossy(text[..ev.text_len.to_u64()])) },
+                EV_MOVE | EV_BUTTON => {
+                    a.g.mx = ev.x
+                    a.g.my = ev.y
+                    if ev.kind == EV_BUTTON {
+                        if ev.code == 1 { a.g.down = ev.down != 0; if a.g.down { a.g.clicked = true } }
+                        if ev.code == 3 { a.g.right_clicked = ev.down != 0 }
+                    }
+                },
+                EV_WHEEL => a.g.wheel += ev.y,
+                _ => {},
+            }
+        }
+        let picked = Window.picked_path()
+        if picked != 0 { a.settings_picked(actuon_client.fs.copy_c_str(picked)) }
+        for wish in std.mem.take(mut a.wishes) {
+            match wish {
+                .Scan => {
+                    j.scan.progress.store(0, .Release)
+                    let _ = j.scans.try_send(a.cfg.roots.clone())
+                },
+                .ListSkins => if !listing {
+                    listing = true
+                    j.stop_listing.store(false, .Release)
+                    let _ = j.listings.try_send(actuon_client.skins.skins_dir(a.data))
+                },
+                .StopListing => j.stop_listing.store(true, .Release),
+                .Picture { key, dir, name, max_w, card } => {
+                    let _ = j.pictures.try_send(PictureJob { key: key.clone(), dir: dir.clone(), name: name.clone(), max_w, card })
+                },
+                .Load => {
+                    preview.want(.None, false)
+                    menu.switch_music(e, .None, 0.0)
+                    j.progress.done.store(0, .Release)
+                    j.progress.total.store(0, .Release)
+                    j.progress.cancel.store(a.load.canceled, .Release)
+                    let _ = j.loads.try_send(LoadJob { params: a.load.start.params.clone(), cfg: a.cfg.clone(), gains: a.gains() })
+                },
+                .Gains => e.set_gains(a.gains()),
+                .MenuGain => if menu.playing.is_some() { e.ui_gain(menu.slot, a.cfg.bgm_volume) },
+                .ReopenAudio => e.reopen(a.device()),
+                .FindSounds => menu.refresh(a, player),
+                .SkinSound { path, op, gain } => player.request(e, path, op, gain),
+                .Preview { path, from_chart } => {
+                    a.sel.preview = if path is .Some(p) { .Some(PreviewFile { path: p.clone(), from_chart }) } else { .None }
+                },
+                .Pause(on) => {
+                    if std.mem.take(mut session) is .Some(s) {
+                        if on { s.pause(e.song_us()); e.pause() } else { s.resume(); e.start() }
+                        session = .Some(move s)
+                    }
+                },
+                .Seek(us) => {
+                    e.seek(us)
+                    if std.mem.take(mut session) is .Some(s) { s.seek(us); session = .Some(move s) }
+                },
+                _ => a.dispatch(mut online, j, wish),
+            }
+        }
+        a.poll_online(mut online, j)
+        if a.sel.scanning.is_some() { a.sel.scanning = .Some(j.scan.progress.load(.Acquire)) }
+        if a.load.busy { a.load.poll(j.progress) }
+        loop {
+            let .Ok(answer) = j.answers.try_recv() else { break }
+            match move answer {
+                .Online(reply) => a.apply_reply(mut online, move reply),
+                .Scanned(stats) => {
+                    if stats.is_none() { std.Log.error("library scan failed") }
+                    a.scan_done(stats is .Some(s) && (s.parsed > 0 || s.removed > 0))
+                },
+                .Listed(files) => {
+                    listing = false
+                    if a.skinslots.asked {
+                        if j.stop_listing.load(.Acquire) { a.wishes.push(.ListSkins) }
+                        else { a.skinslots.files = .Some(move files) }
+                    }
+                },
+                .Picture { key, card, image } => a.take_picture(key, card, image),
+                .Parsed(state) => if !a.load.canceled {
+                    a.skin_state = move state
+                    a.reload_skins(a.skin_state.mode)
+                    a.load.skin_at = Ticks.ms()
+                    if a.load.start.decide && a.decide_skin.is_some() { a.load.decide_at = a.load.skin_at }
+                },
+                .Loaded(result) => {
+                    pending = move result
+                    if pending.is_none() {
+                        a.load.busy = false
+                        if !a.load.canceled { a.load_failed() }
+                    }
+                },
+            }
+        }
+        if pending.is_some() {
+            let least = if a.play_skin is .Some(sk) { sk.skin.loadend_ms } else { 0 }
+            if a.load.canceled {
+                pending = .None
+                a.load.busy = false
+            } else if a.last_scene == .Some(.Loading) && (!a.versus.in_round || clock_ms() >= a.versus.start_ms) && a.load.can_start(Ticks.ms(), least) && std.mem.take(mut pending) is .Some(ready) {
+                a.load.busy = false
+                session = a.load_session(e, move ready)
+            }
+        }
+        if a.scene is .Select { a.sync_select_skin() }
+        let motion = a.begin_scene()
+        match a.scene {
+            .Select => a.draw_select(),
+            .Settings => a.draw_settings(),
+            .Result => { a.draw_result(); a.draw_versus_result() },
+            .Versus => a.draw_versus(),
+            .Loading => a.draw_loading(),
+            .Play => if std.mem.take(mut session) is .Some(s) {
+                if !a.pause.open && e.clock_ready() {
+                    for cue in s.step(actuon_client.session.Tick { now_us: e.song_us() }, keys) { e.cue(cue) }
+                }
+                a.now = Moment { snap: s.snap.clone(), states: s.note_states().to_vec() }
+                if std.mem.take(mut a.view) is .Some(v) {
+                    v.draw(mut a.g, a.now, a.cfg, "")
+                    a.view = .Some(move v)
+                }
+                a.draw_play_board()
+                if a.pause.open { a.draw_pause() }
+                if a.retrying {
+                    a.retrying = false
+                    a.pause = PauseState {}
+                    a.drop_view()
+                    e.pause()
+                    let start = a.load.start.clone()
+                    start.decide = false
+                    a.start_play(move start)
+                } else if s.snap.finished || a.ending.is_some() {
+                    e.pause()
+                    a.finish_play(s, a.ending ?? true)
+                } else { session = .Some(move s) }
+            },
+        }
+        a.end_scene(motion)
+        a.draw_notice()
+        a.g.present()
+        a.apply_mouse()
+        player.tick(e)
+        for tone in a.tones {
+            if menu.effect(player, tone) is .Some(id) { e.ui_play(player.next_slot(), id, false, a.cfg.sfx_volume) }
+        }
+        a.tones.clear()
+        let music: Option<u64> = .None
+        if a.scene is .Select | .Settings | .Versus {
+            music = menu.music
+            if menu.select is .Some(path) && player.sound(path) is .Some(id) { music = .Some(id) }
+        }
+        if a.scene is .Select && a.sel.preview is .Some(p) {
+            preview.want(.Some(p.path.clone()), p.from_chart)
+            if preview.ready() is .Some(r) {
+                if !r.graph.is_empty() { music = .Some(r.sound) }
+                else if a.sel.graph_of != r.path { std.Log.warn("preview failed to load: ${r.path}") }
+                a.sel.graph_of = r.path
+                a.sel.graph = r.graph
+            }
+        } else { preview.want(.None, false) }
+        menu.switch_music(e, music, a.cfg.bgm_volume)
+    }
+    online.close()
+}
+
+fn Online.close(move o: Online) {
+    let Online { room, download, .. } = move o
+    leave(move room)
+    drop_download(move download)
+}
+
+fn App.dispatch(mut a: App, mut o: Online, j: Jobs, wish: Wish) needs { Ui, std.sys.Env } {
+    match wish {
+        .Board(sha) => { let _ = j.ranks.try_send(.Board(a.ir(), sha.clone())) },
+        .BoardPage { sha256, offset, result } => { let _ = j.ranks.try_send(.Page(a.ir(), sha256.clone(), offset, result, a.res.shown_at)) },
+        .Upload(play) => { let _ = j.ranks.try_send(.Upload(a.ir(), play.clone(), a.res.shown_at)) },
+        .Query { id, path, body } => { let _ = j.ranks.try_send(.Query(a.ir(), id, path.clone(), body.clone())) },
+        .Account { name, secret, action } => if !o.account {
+            o.account = true
+            a.say("Talking to the IR server...")
+            let _ = j.ranks.try_send(.Account(a.ir(), name.clone(), secret.clone(), action))
+        },
+        .Sync { upload } => if o.sync.is_none() {
+            o.sync = .Some(upload)
+            j.sync.done.store(0, .Release)
+            j.sync.total.store(0, .Release)
+            let _ = j.transfers.try_send(.Sync(a.ir(), upload, a.cfg.ir_send_failed))
+        },
+        .Tables(urls) => { let _ = j.transfers.try_send(.Tables(urls.clone())) },
+        .CreateRoom { sha256, title } => o.enter(j, actuon_client.room.Room.create(a.ir(), sha256, title)),
+        .JoinRoom(code) => {
+            let r = actuon_client.room.Room.join(a.ir(), code) ?? { a.versus.view.status = .NotFound; return }
+            o.enter(j, move r)
+        },
+        .LeaveRoom => leave(std.mem.take(mut o.room)),
+        .StartRoom => if o.room is .Some(room) { room.with { r => r.start() } },
+        .RoomChart { sha256, title } => if o.room is .Some(room) { room.with { r => r.set_chart(sha256, title) } },
+        .Report(report) => if o.room is .Some(room) { room.with { r => r.set_report(report) } },
+        .Download { url, own_url, id } => {
+            if !a.cfg.roots.is_empty() && actuon_client.download.Job.new(url, own_url, a.cfg.roots[0], id) is .Some(d) {
+                let job = Shared.new(move d)
+                match j.downloads.try_send(job.share()) {
+                    .Ok(_) => { drop_download(std.mem.replace(mut o.download, .Some(move job))); return },
+                    .Err(.Closed { item }) | .Err(.Full { item }) => Shared.release(move item),
+                }
+                Shared.release(move job)
+            }
+            a.sel.download = .None
+            a.sel.status = a.g.tr("Could not start download")
+        },
+        .DropDownload => drop_download(std.mem.take(mut o.download)),
+        .CheckUpdate | .InstallUpdate => if !o.updating && !o.installed {
+            if o.found is .Some(found) {
+                if !found.can_install() {
+                    if !App.open_url(actuon_client.update.RELEASES_PAGE) { a.say("Could not open the browser") }
+                    return
+                }
+                let _ = j.updates.try_send(.Install(found.clone()))
+                a.version = a.g.tr("Downloading...")
+            } else {
+                let _ = j.updates.try_send(.Check(actuon_client.update.appimage_path()))
+                a.version = a.g.tr("Checking...")
+            }
+            o.updating = true
+        },
+        _ => {},
+    }
+}
+
+fn App.poll_online(mut a: App, mut o: Online, j: Jobs) needs { Ui } {
+    if o.room is .Some(room) {
+        a.versus.view = room.with({ r => r.snapshot() })
+        a.tick_versus()
+        a.fill_target()
+        room.with { r => r.set_report(a.versus.report) }
+    }
+    if o.download is .Some(job) {
+        let view = job.with({ d => DownloadView {
+            state: d.state.load(.Acquire), extracting: d.extracting.load(.Acquire),
+            done: d.progress.done.load(.Acquire), total: d.progress.total.load(.Acquire),
+        } })
+        a.sel.download = .Some(view)
+        if view.state != actuon_client.download.RUNNING { drop_download(std.mem.take(mut o.download)) }
+    }
+    if o.sync is .Some(upload) {
+        if upload { a.say("Uploading {d} of {d}...", ["${j.sync.done.load(.Acquire)}", "${j.sync.total.load(.Acquire)}"]) }
+        else { a.say("Downloading...") }
+    }
+    if o.updating && o.found.is_some() {
+        let total = j.install.total.load(.Acquire)
+        if total > 0 { a.version = a.g.fill("Downloading {d}%", ["${j.install.done.load(.Acquire) * 100 / total}"]) }
+    }
+}
+
+fn App.apply_reply(mut a: App, mut o: Online, move reply: Reply) needs { Ui } {
+    match move reply {
+        .Board(s, sha, b) => if s.base == a.cfg.ir_url && s.token == a.cfg.ir_token && sha == a.sel.board_sha { a.sel.board = .Some(move b) },
+        .Page(s, sha, result, at, got) => if s.base == a.cfg.ir_url && s.token == a.cfg.ir_token && got is .Some(page) {
+            if result {
+                if sha == a.res.sha256 && at == a.res.shown_at && std.mem.take(mut a.res.board) is .Some(b) {
+                    b.take_page(move page)
+                    a.res.board = .Some(move b)
+                }
+            } else if sha == a.sel.board_sha && std.mem.take(mut a.sel.board) is .Some(b) {
+                b.take_page(move page)
+                a.sel.board = .Some(move b)
+            }
+        },
+        .Upload(sha, at, b) => if sha == a.res.sha256 && at == a.res.shown_at {
+            a.res.board = .Some(move b)
+            if sha == a.sel.board_sha { a.drop_board() }
+        },
+        .Query(id, lines) => if id == a.sel.query_id && std.mem.take(mut a.sel.query) is .Some(q) {
+            q.failed = lines.is_none()
+            q.lines = move lines
+            a.sel.query = .Some(move q)
+        },
+        .Account(s, name, action, got) => {
+            o.account = false
+            if s.base != a.cfg.ir_url || s.token != a.cfg.ir_token { return }
+            let .Some(reply) = got else { return a.say("Could not reach the IR server") }
+            if reply.status != 200 { return a.say(actuon_client.ir.account_refusal(reply.status, action)) }
+            if reply.token is .Some(token) {
+                a.cfg.ir_token = token
+                a.save_config()
+                a.drop_board()
+                a.say("Signed in as {s}", [name])
+            } else { a.say("Your IR name is now {s}", [name]) }
+        },
+        .Pushed(stats) => {
+            o.sync = .None
+            a.say("Uploaded {d} replays, {d} unverified scores, {d} failed", ["${stats.accepted}", "${stats.claimed}", "${stats.failed}"])
+            a.drop_board()
+        },
+        .Pulled(n) => {
+            o.sync = .None
+            a.say("Downloaded {d} scores", ["$n"])
+            a.reload()
+        },
+        .SyncFailed(err) => { o.sync = .None; a.say("IR sync failed: {t}", [err]) },
+        .Tables(failed, total) => a.tables_done(failed, total),
+        .Checked(found) => {
+            o.updating = false
+            a.version = if found is .Some(f) { a.g.fill("{s}, {s} available", [BUILD.version, f.release.version.clone()]) } else { a.g.fill("{s} (latest)", [BUILD.version]) }
+            o.found = move found
+        },
+        .Installed(version) => {
+            o.updating = false
+            o.installed = true
+            a.version = a.g.fill("Updated to {s}. Restart to use it.", [version])
+        },
+        .UpdateFailed(err) => {
+            o.updating = false
+            a.version = a.g.fill("{s}, update failed", [BUILD.version])
+            a.say("Update failed: {t}", [err])
+        },
+    }
+}

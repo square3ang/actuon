@@ -1,0 +1,205 @@
+// Sounds are decoded fully up front at the device rate, so playback does no I/O and no allocation.
+namespace actuon_client.decode
+
+shareable extern service Decoders {
+    fn open(@ptr bytes: [u8], len: u64, kind: u8, mut channels: u32, mut rate: u32, mut total: u64) -> u64 = "actuon_decoder_open";
+    fn read(handle: u64, frames: u64, @ptr mut out: [f32]) -> u64 = "actuon_decoder_read";
+    fn ogg_length(handle: u64) -> u64 = "actuon_decoder_ogg_length";
+    fn seek(handle: u64, frame: u64) -> i32 = "actuon_decoder_seek";
+    fn close(handle: u64) = "actuon_decoder_close";
+}
+
+const MAX_SECONDS: u64 = 1800
+/// Decoders stop here, before resampling: a small file of silence can unpack into gigabytes.
+const MAX_RAW_SAMPLES: u64 = 172_800_000
+const MAX_CHANNELS: u32 = 16
+const CHUNK_FRAMES: u64 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum DecodeError { Undecodable, Canceled }
+
+/// Interleaved stereo.
+pub struct Sample { pub data: Vec<f32> = [] }
+
+pub fn Sample.frames(s: Sample) -> u64 { s.data.len() / 2 }
+
+struct Raw { samples: Vec<f32>, channels: u32, rate: u32 }
+
+@derive(Copy)
+struct Open { handle: u64, kind: u8, channels: u32, rate: u32, total: u64 }
+
+struct Header { rate: u32, total: u64 }
+
+fn is_riff(bytes: [u8]) -> bool {
+    bytes.starts_with(b"RIFF") || bytes.starts_with(b"RF64") || bytes.starts_with(b"BW64")
+}
+
+/// Content first, as charts mislabel files; the others stay as fallbacks.
+fn try_order(bytes: [u8], name: str) -> [u8; 4] {
+    if is_riff(bytes) { return b"wofm" }
+    if bytes.starts_with(b"OggS") { return b"owfm" }
+    if bytes.starts_with(b"fLaC") { return b"fwom" }
+    if bytes.starts_with(b"ID3") { return b"mwof" }
+    let ext = std.text.lower(name)
+    if ext.ends_with(".ogg") { return b"owfm" }
+    if ext.ends_with(".flac") { return b"fwom" }
+    if ext.ends_with(".mp3") { return b"mwof" }
+    b"wofm"
+}
+
+fn open(bytes: [u8], kind: u8) -> Option<Open> needs { Decoders } {
+    let channels: u32 = 0
+    let rate: u32 = 0
+    let total: u64 = 0
+    let handle = Decoders.open(bytes, bytes.len(), kind, mut channels, mut rate, mut total)
+    if handle == 0 { return .None }
+    if channels == 0 || channels > MAX_CHANNELS || rate == 0 {
+        Decoders.close(handle)
+        return .None
+    }
+    .Some(Open { handle, kind, channels, rate, total })
+}
+
+fn max_frames(d: Open) -> u64 {
+    std.num.min(MAX_RAW_SAMPLES / d.channels.to_u64(), MAX_SECONDS * d.rate.to_u64())
+}
+
+fn decode_raw(bytes: [u8], name: str, cancel: Atomic<bool>) -> Raw needs { Decoders } fails { DecodeError } {
+    for kind in try_order(bytes, name) {
+        if cancel.load(.Relaxed) { fail DecodeError.Canceled }
+        let d = open(bytes, kind) ?? continue
+        defer Decoders.close(d.handle)
+        if d.total > max_frames(d) { fail DecodeError.Undecodable }
+        let samples = read_all(d, cancel)?
+        if !samples.is_empty() { return Raw { samples: move samples, channels: d.channels, rate: d.rate } }
+    }
+    fail DecodeError.Undecodable
+}
+
+fn read_all(d: Open, cancel: Atomic<bool>) -> Vec<f32> needs { Decoders } fails { DecodeError } {
+    let ch = d.channels.to_u64()
+    let out: Vec<f32> = []
+    let chunk: Vec<f32> = Vec.filled(CHUNK_FRAMES * ch, 0.0)
+    loop {
+        if cancel.load(.Relaxed) { fail DecodeError.Canceled }
+        let got = std.num.min(Decoders.read(d.handle, CHUNK_FRAMES, mut chunk), CHUNK_FRAMES)
+        chunk.truncate(got * ch)
+        out.append_copy(chunk)
+        if out.len() / ch > max_frames(d) { fail DecodeError.Undecodable }
+        if got < CHUNK_FRAMES { break }
+    }
+    out
+}
+
+/// A set `cancel` stops the decode between chunks, so one long song does not hold a backed-out load.
+pub fn decode(bytes: [u8], name: str, out_rate: u32, cancel: Atomic<bool>) -> Sample needs { Decoders } fails { DecodeError } {
+    let raw = decode_raw(bytes, name, cancel)?
+    if raw.channels == 2 && raw.rate == out_rate { return Sample { data: raw.samples } }
+    resample(raw.samples, raw.channels, raw.rate, out_rate)?
+}
+
+pub fn decode_span(bytes: [u8], name: str, out_rate: u32, from_us: i64, len_us: i64) -> Sample needs { Decoders } fails { DecodeError } {
+    if read_span(bytes, from_us, len_us)? is .Some(span) {
+        return resample(span.samples, span.channels, span.rate, out_rate)?
+    }
+    let raw = decode_raw(bytes, name, Atomic.new(false))?
+    let ch = raw.channels.to_u64()
+    let frames = raw.samples.len() / ch
+    let from = std.num.min(frames_at(from_us, raw.rate), frames)
+    let to = std.num.min(from + frames_at(len_us, raw.rate), frames)
+    resample(raw.samples.view_of()[from * ch..to * ch], raw.channels, raw.rate, out_rate)?
+}
+
+/// `.None` when the format has no cheap seek.
+fn read_span(bytes: [u8], from_us: i64, len_us: i64) -> Option<Raw> needs { Decoders } fails { DecodeError } {
+    let kind: u8 = if is_riff(bytes) { 'w' } else if bytes.starts_with(b"OggS") { 'o' } else if bytes.starts_with(b"fLaC") { 'f' } else { return .None }
+    let d = open(bytes, kind)?
+    defer Decoders.close(d.handle)
+    let total = if kind == 'o' { Decoders.ogg_length(d.handle) } else { d.total }
+    if total == 0 { return .None }
+    let ch = d.channels.to_u64()
+    let from = std.num.min(frames_at(from_us, d.rate), total)
+    let n = std.num.min(frames_at(len_us, d.rate), total - from)
+    if n == 0 { return .Some(Raw { samples: [], channels: d.channels, rate: d.rate }) }
+    if n * ch > MAX_RAW_SAMPLES { fail DecodeError.Undecodable }
+    if from > 0 && Decoders.seek(d.handle, from) == 0 { return .None }
+    let out: Vec<f32> = Vec.filled(n * ch, 0.0)
+    let got = std.num.min(Decoders.read(d.handle, n, mut out), n)
+    out.truncate(got * ch)
+    .Some(Raw { samples: move out, channels: d.channels, rate: d.rate })
+}
+
+fn frames_at(us: i64, rate: u32) -> u64 {
+    let bounded = std.num.clamp(us, 0, MAX_SECONDS.to_i64() * 1_000_000).to_u64()
+    bounded * rate.to_u64() / 1_000_000
+}
+
+pub fn length_us(bytes: [u8]) -> Option<i64> needs { Decoders } {
+    if ogg_header(bytes) is .Some(h) { return us_of(h.total, h.rate) }
+    let kind: u8 = if is_riff(bytes) { 'w' } else if bytes.starts_with(b"fLaC") { 'f' } else { return .None }
+    let d = open(bytes, kind)?
+    defer Decoders.close(d.handle)
+    us_of(d.total, d.rate)
+}
+
+/// Last granule over the first packet's rate: stb_vorbis would build codebooks, costing more than a short decode.
+fn ogg_header(bytes: [u8]) -> Option<Header> {
+    if bytes.len() < 28 || !bytes.starts_with(b"OggS") { return .None }
+    let id = 27 + bytes[26].to_u64()
+    if bytes.len() < id + 16 || !bytes[id..].starts_with(b"\x01vorbis") { return .None }
+    let last = std.bytes.rfind(bytes, b"OggS")?
+    if bytes.len() < last + 14 { return .None }
+    .Some(Header { rate: std.bytes.load_u32_le(bytes, id + 12), total: std.bytes.load_u64_le(bytes, last + 6) })
+}
+
+fn us_of(frames: u64, rate: u32) -> Option<i64> {
+    if frames == 0 || rate == 0 { return .None }
+    let r = rate.to_u64()
+    let secs = frames / r
+    // Longer than any song: a forged header, and the sum below would overflow.
+    if secs > 1_000_000_000 { return .Some(std.i64.MAX) }
+    .Some((secs * 1_000_000 + frames % r * 1_000_000 / r).to_i64())
+}
+
+fn hermite(x0: f32, x1: f32, x2: f32, x3: f32, t: f32) -> f32 {
+    let a = -0.5 * x0 + 1.5 * x1 - 1.5 * x2 + 0.5 * x3
+    let b = x0 - 2.5 * x1 + 2.0 * x2 - 0.5 * x3
+    let c = -0.5 * x0 + 0.5 * x2
+    ((a * t + b) * t + c) * t + x1
+}
+
+// shortcut: scalar, where the Zig build had SIMD paths; vectorise it if song loads get slow.
+fn resample(samples: [f32], channels: u32, rate: u32, out_rate: u32) -> Sample fails { DecodeError } {
+    let ch = channels.to_u64()
+    let frames = samples.len() / ch
+    if frames == 0 { return Sample {} }
+    let right: u64 = if ch > 1 { 1 } else { 0 }
+    if rate == out_rate {
+        let same: Vec<f32> = Vec.with_capacity(frames * 2)
+        for i in 0..frames {
+            same.push(samples[i * ch])
+            same.push(samples[i * ch + right])
+        }
+        return Sample { data: move same }
+    }
+    let ratio = rate.to_f64() / out_rate.to_f64()
+    let out_len = (frames.to_f64() / ratio).ceil()
+    // A tiny header rate would make a small file resample into gigabytes.
+    if out_len > (MAX_SECONDS * out_rate.to_u64()).to_f64() { fail DecodeError.Undecodable }
+    let out_frames = out_len.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(out_frames * 2)
+    let last = frames - 1
+    for i in 0..out_frames {
+        let pos = i.to_f64() * ratio
+        let p = std.num.min(pos.to_u64(), last)
+        let t = (pos - p.to_f64()).to_f32()
+        let a = (if p > 0 { p - 1 } else { 0 }) * ch
+        let b = p * ch
+        let c = std.num.min(p + 1, last) * ch
+        let d = std.num.min(p + 2, last) * ch
+        let left = hermite(samples[a], samples[b], samples[c], samples[d], t)
+        out.push(left)
+        out.push(if right == 0 { left } else { hermite(samples[a + 1], samples[b + 1], samples[c + 1], samples[d + 1], t) })
+    }
+    Sample { data: move out }
+}

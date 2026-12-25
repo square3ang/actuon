@@ -1,0 +1,120 @@
+namespace actuon_server
+
+const SECOND: u64 = SECOND_NS
+
+fn live_report(ex: u32) -> Report {
+    Report { round: 1, has_chart: true, ex, judged: ex, gauge: 50.0, done: false }
+}
+
+fn room_with_two(now: u64) -> Rooms fails { RoomError } {
+    let rooms = Rooms.new()
+    rooms.create("AAAAAA", 1, "one", "a", "t", now)?
+    rooms.join("AAAAAA", 2, "two", now)?
+    rooms
+}
+
+test "codes are checked and avoid lookalikes" {
+    assert valid_code(code_from([0, 255, 3, 200, 9, 31]))
+    assert !valid_code("AAAAA")
+    assert !valid_code("AAAAA0")
+    assert !valid_code("../../")
+}
+
+test "only the host starts and a start clears the last round" {
+    let now = 5 * SECOND
+    let rooms = room_with_two(now)?
+    assert (try rooms.start("AAAAAA", 2, 7, now)) is .Err(.NotHost)
+    rooms.start("AAAAAA", 1, 7, now)?
+    let v = rooms.report("AAAAAA", 2, live_report(10), now)?
+    assert v.seed == "7"
+    assert v.starts_in_ms == .Some(8000)
+    assert v.players[1].ex == 10
+    assert (try rooms.start("AAAAAA", 1, 8, now)) is .Err(.Busy)
+    assert (try rooms.set_chart("AAAAAA", 1, "b", "t", now)) is .Err(.Busy)
+    let later = now + START_DELAY_NS
+    rooms.start("AAAAAA", 1, 8, later)?
+    let v = rooms.report("AAAAAA", 2, live_report(10), later)?
+    assert v.players[1].ex == 0
+}
+
+test "a report never sets the final score and the check only counts on the room chart" {
+    let now = 5 * SECOND
+    let rooms = room_with_two(now)?
+    rooms.start("AAAAAA", 1, 1, now)?
+    assert rooms.report("AAAAAA", 2, live_report(9999), now)?.players[1].final_ex.is_none()
+    rooms.record_final("AAAAAA", 2, "other", 1, 5)
+    rooms.record_final("AAAAAA", 2, "a", 99, 5)
+    assert rooms.report("AAAAAA", 2, live_report(9999), now)?.players[1].final_ex.is_none()
+    let later = now + START_DELAY_NS
+    rooms.set_chart("AAAAAA", 1, "b", "t", later)?
+    rooms.record_final("AAAAAA", 2, "a", 1, 5)
+    rooms.record_final("AAAAAA", 2, "a", 1, 9)
+    let v = rooms.report("AAAAAA", 1, live_report(1), later)?
+    // The first check of the round counts, whatever the chart is now.
+    assert v.players[1].final_ex == .Some(5)
+    assert v.starts_in_ms.is_none()
+}
+
+test "a full room refuses and a silent host hands over" {
+    let now = 5 * SECOND
+    let rooms = room_with_two(now)?
+    for user in 3i64..=8 { rooms.join("AAAAAA", user, "p", now)? }
+    assert (try rooms.join("AAAAAA", 99, "p", now)) is .Err(.Full)
+    assert (try rooms.join("BBBBBB", 99, "p", now)) is .Err(.NotFound)
+    for user in 2i64..=8 { let _ = rooms.report("AAAAAA", user, live_report(0), now + 29 * SECOND)? }
+    let v = rooms.report("AAAAAA", 2, live_report(0), now + 32 * SECOND)?
+    assert v.host
+    assert v.players.len() == 7
+}
+
+test "a new room leaves the old one and an empty room goes" {
+    let rooms = Rooms.new()
+    rooms.create("AAAAAA", 1, "one", "a", "t", 0)?
+    rooms.create("BBBBBB", 1, "one", "a", "t", 0)?
+    assert (try rooms.join("AAAAAA", 2, "two", 0)) is .Err(.NotFound)
+    rooms.leave(1)
+    assert rooms.rooms.is_empty()
+}
+
+test "leave and rejoin keeps the final score and a start resets it" {
+    let now = 5 * SECOND
+    let rooms = room_with_two(now)?
+    rooms.start("AAAAAA", 1, 7, now)?
+    let _ = rooms.report("AAAAAA", 2, live_report(50), now)?
+    rooms.record_final("AAAAAA", 2, "a", 7, 100)
+    // A late live report must not overwrite the checked score.
+    let after = rooms.report("AAAAAA", 2, live_report(999), now)?
+    assert after.players[1].final_ex == .Some(100)
+    assert after.players[1].ex == 100
+    assert after.players[1].done
+    rooms.leave(2)
+    rooms.join("AAAAAA", 2, "two", now)?
+    rooms.record_final("AAAAAA", 2, "a", 7, 999)
+    let back = rooms.view_for("AAAAAA", 1, now)?
+    assert back.players[1].final_ex == .Some(100)
+    assert back.players[1].ex == 100
+    assert back.players[1].done
+    let later = now + START_DELAY_NS
+    rooms.start("AAAAAA", 1, 8, later)?
+    let next = rooms.view_for("AAAAAA", 1, later)?
+    assert next.players[1].gauge == 0.0
+    assert next.players[1].final_ex.is_none()
+    rooms.record_final("AAAAAA", 2, "a", 8, 200)
+    assert rooms.view_for("AAAAAA", 1, later)?.players[1].final_ex == .Some(200)
+}
+
+test "a report prunes at most once a second and a full table is pruned at once" {
+    let now = 5 * SECOND
+    let ms: u64 = 1_000_000
+    let rooms = room_with_two(now)?
+    let just_before = now + PLAYER_TIMEOUT_NS - 200 * ms
+    let _ = rooms.report("AAAAAA", 1, live_report(0), just_before)?
+    assert rooms.report("AAAAAA", 1, live_report(0), just_before + 300 * ms)?.players.len() == 2
+    assert rooms.report("AAAAAA", 1, live_report(0), just_before + PRUNE_GAP_NS)?.players.len() == 1
+    let full = Rooms.new()
+    for i in 0..MAX_ROOMS { full.create("R$i", i.to_i64() + 1, "p", "a", "t", now)? }
+    assert (try full.create("NEW000", 99_998, "new", "a", "t", now)) is .Err(.TooMany)
+    let stale = now + PLAYER_TIMEOUT_NS + 100 * ms
+    full.last_prune = .Some(stale)
+    full.create("NEW001", 99_999, "new", "a", "t", stale)?
+}

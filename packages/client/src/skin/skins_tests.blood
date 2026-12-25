@@ -1,0 +1,126 @@
+namespace actuon_client.skins
+
+test "the choices files players already have keep their names" {
+    // From Zig's std.hash.Wyhash.hash(0, ..).
+    assert wyhash("") == 0x409638ee2bde459
+    assert wyhash("abc") == 0x2a4f1d7cb516c72
+    assert wyhash("/home/a/skins") == 0x43e5c397facfd195
+    assert wyhash("0123456789abcdef") == 0xc304e72c387cd229
+    assert wyhash("/home/player/.local/share/actuon/skins") == 0xea083e8f8539133f
+    assert wyhash("0123456789abcdef0123456789abcdef0123456789abcdef") == 0xf838bb251f427d71
+    assert wyhash("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123") == 0xbfb73faa4d8a1bb
+}
+
+test "a saved pick reaches the option, the wildcard and the offset, and comes back from disk" {
+    provide { std.sys.Host, actuon_client.lua.Access, actuon_client.skin_osu.Stbi } {
+        let tmp = std.test.TempDir.with_prefix("skinconf")?
+        defer tmp.close()?
+        let dir = std.path.join(tmp.path(), "s")
+        for f in ["f/a.ttf", "f/b.ttf"] { actuon_client.skin_files.put(dir, f, b"")? }
+        actuon_client.skin_files.put_text(dir, "play.json", r#"{"type":0,"property":[{"name":"P","def":"on","item":[{"name":"on","op":901},{"name":"off","op":902}]}],
+            "filepath":[{"name":"Font","path":"f/*.ttf","def":"a.ttf"}],
+            "offset":[{"name":"O","id":40,"y":true}]}"#)?
+        let got = options(dir, 0)
+        assert got.len() == 3 && got[0].def == "on" && got[1].choices.len() == 2 && got[2].field == 1
+        let conf = actuon_client.skin_files.Conf {}
+        conf.property.insert("P", "off")
+        conf.file.insert("Font", "b.ttf")
+        conf.offset.insert("O", actuon_client.skin_files.Offset { y: -3 })
+        let data = "${tmp.path()}/"
+        save_conf(data, dir, 0, conf)?
+        assert load_conf(data, dir, 0) == conf
+        // A file in the folder shares its choices; another screen has its own.
+        assert load_conf(data, std.path.join(dir, "play.json"), 0) == conf
+        assert load_conf(data, dir, 5) == actuon_client.skin_files.Conf {}
+        let skin = load(actuon_client.skin.Load { path: std.path.join(dir, "play.json"), conf, cache: "" }, actuon_client.lua.Song {})?
+        assert skin.enabled.contains(902) && !changed(skin, 1.0)
+        close(skin)
+    }
+}
+
+test "choices saved by the Zig build are read" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skinold")?
+        defer tmp.close()?
+        let data = "${tmp.path()}/"
+        actuon_client.skin_files.put_text(tmp.path(), "skinconf/${std.text.fmt_hex_u64(wyhash("/gone"), 1)}.json", "{\n  \"property\": {\n    \"P\": \"off\"\n  },\n  \"file\": {},\n  \"offset\": {\n    \"O\": {\n      \"x\": 0,\n      \"y\": -3,\n      \"w\": 0,\n      \"h\": 0,\n      \"r\": 0,\n      \"a\": 0\n    }\n  },\n  \"later\": 1\n}")?
+        let conf = load_conf(data, "/gone", 7)
+        assert conf.property.lookup("P") == .Some("off")
+        assert (conf.offset.lookup("O") ?? actuon_client.skin_files.Offset {}).y == -3
+    }
+}
+
+test "only folders holding a skin are listed, in name order, and listing stops when asked" {
+    provide { std.sys.Host, actuon_client.lua.Access, actuon_client.skin_osu.Stbi } {
+        let tmp = std.test.TempDir.with_prefix("skinlist")?
+        defer tmp.close()?
+        for f in ["b/play7.luaskin", "A/inner/x.lr2skin", "empty/readme.txt"] { actuon_client.skin_files.put(tmp.path(), f, b"")? }
+        assert names(tmp.path()) == ["A", "b"]
+        actuon_client.skin_files.put_text(tmp.path(), "osu/skin.ini", "[Mania]\nKeys: 7\n")?
+        let stop = Atomic.new(false)
+        assert all_files(tmp.path(), stop)?.len() == OSU_TYPES.len()
+        stop.store(true, .Release)
+        assert (try all_files(tmp.path(), stop)).ok().is_none()
+    }
+}
+
+test "a skin.ini stands for every play screen only" {
+    provide { std.sys.Host, actuon_client.lua.Access, actuon_client.skin_osu.Stbi } {
+        let tmp = std.test.TempDir.with_prefix("skinini")?
+        defer tmp.close()?
+        actuon_client.skin_files.put_text(tmp.path(), "skin.ini", "[Mania]\nKeys: 8\n")?
+        let ini = std.path.join(tmp.path(), "skin.ini")
+        for t in OSU_TYPES { assert find(tmp.path(), t) == .Some(ini.clone()) }
+        assert find(ini, play_type(.Beat5)) == .Some(ini.clone())
+        assert find(tmp.path(), TYPE_SELECT).is_none() && find(tmp.path(), TYPE_RESULT).is_none()
+        let rows = options(tmp.path(), play_type(.Beat7))
+        assert rows.len() == 4 && rows[3].name == actuon_client.skin_osu.SCRATCH_SIDE
+        assert options(tmp.path(), play_type(.Beat14)).len() == 3
+        assert options("", play_type(.Beat5)).len() == 1
+        assert options("", play_type(.Beat14)).is_empty() && options("", TYPE_SELECT).is_empty()
+    }
+}
+
+test "each screen offers only its own file's options" {
+    provide { std.sys.Host, actuon_client.lua.Access, actuon_client.skin_osu.Stbi } {
+        let tmp = std.test.TempDir.with_prefix("skinown")?
+        defer tmp.close()?
+        for (file, t, name) in [("play.json", 0i32, "Play"), ("result.json", TYPE_RESULT, "Result")] {
+            actuon_client.skin_files.put_text(tmp.path(), file, "{\"type\":$t,\"property\":[{\"name\":\"$name\",\"item\":[{\"name\":\"on\",\"op\":901},{\"name\":\"off\",\"op\":902}]}]}")?
+        }
+        let play = options(tmp.path(), 0)
+        assert play.len() == 1 && play[0].name == "Play"
+        let result = options(tmp.path(), TYPE_RESULT)
+        assert result.len() == 1 && result[0].name == "Result"
+    }
+}
+
+test "types are read from each format, and a huge one is none" {
+    provide { std.sys.Host, actuon_client.lua.Access, actuon_client.skin_osu.Stbi } {
+        let tmp = std.test.TempDir.with_prefix("skintype")?
+        defer tmp.close()?
+        let lua = std.path.join(tmp.path(), "s.luaskin")
+        actuon_client.skin_files.put_text(tmp.path(), "s.luaskin", "return { type = 1 << 40 }")?
+        assert type_of_file(lua).is_none()
+        actuon_client.skin_files.put_text(tmp.path(), "s.luaskin", "return { type = 3 }")?
+        assert type_of_file(lua) == .Some(3i32)
+        actuon_client.skin_files.put_text(tmp.path(), "s.lr2skin", "x\n#information, 7 ,Title,Maker\n")?
+        assert type_of_file(std.path.join(tmp.path(), "s.lr2skin")) == .Some(7i32)
+    }
+    assert json_type("// file type: 1\n/* another type: 2 */\n{\"name\": \"Prototype\", \"type\":\n  7}") == .Some(7i32)
+    assert json_type("{\"desc\":\"type = 9\",\"type\":0}") == .Some(0i32)
+    assert json_type("{\"name\":\"Prototype\"}").is_none()
+    assert json_type("{\"type").is_none()
+    assert json_type("/* open").is_none()
+}
+
+test "an osu! skin reloads when the window changes shape" {
+    provide { std.sys.Host } {
+        let s = actuon_client.skin.Skin { path: "missing/skin.ini", w: 640.0, h: 480.0 }
+        assert !changed(s, 1.3333334) && changed(s, 1.7777778)
+        // Any window narrower than 4:3 gets the same canvas, so it must not reload every poll.
+        assert !changed(s, 0.6)
+        s.path = "missing/skin.json"
+        assert !changed(s, 1.7777778)
+    }
+}

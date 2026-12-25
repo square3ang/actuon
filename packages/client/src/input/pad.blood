@@ -1,0 +1,56 @@
+// Joystick buttons and axes as key codes.
+namespace actuon_client.input
+
+const AXES: u64 = 16
+const AXIS_NOISE: i32 = 8
+const AXIS_RELEASE_NS: u64 = 60_000_000
+
+pub fn button_code(button: u8) -> Option<u16> {
+    let code = JOY_BASE + button.to_u16()
+    if code < JOY_AXIS_BASE { .Some(code) } else { .None }
+}
+
+/// Turntables report an ever-moving axis: any movement is a press, a short pause in it the release.
+pub struct Pad {
+    last: Vec<i16>
+    /// By code above JOY_AXIS_BASE, when each direction last moved. 0 is released.
+    moved_at: Vec<u64>
+}
+
+pub fn Pad.new() -> Pad { Pad { last: Vec.filled(AXES, 0i16), moved_at: Vec.filled(AXES * 2, 0u64) } }
+
+/// The code of the direction an axis moved in, for `press` or for binding a key.
+pub fn Pad.moved(mut p: Pad, axis: u8, value: i16) -> Option<u16> {
+    let at = axis.to_u64()
+    if at >= AXES { return .None }
+    let delta = value.to_i32() - p.last[at].to_i32()
+    if delta.abs() < AXIS_NOISE { return .None }
+    p.last[at] = value
+    // A turntable passing its end jumps nearly the whole range the other way.
+    let forward = if delta > 32768 { false } else if delta < -32768 { true } else { delta > 0 }
+    .Some(JOY_AXIS_BASE + axis.to_u16() * 2 + if forward { 0 } else { 1 })
+}
+
+/// `code` is what `moved` answered.
+pub fn Pad.press(mut p: Pad, code: u16, now: u64) -> Vec<Raw> {
+    let out: Vec<Raw> = []
+    let at = (code - JOY_AXIS_BASE).to_u64()
+    if p.moved_at[at ^ 1] != 0 {
+        out.push(Raw { mono_ns: now, code: JOY_AXIS_BASE + (at ^ 1).to_u16(), down: false })
+        p.moved_at[at ^ 1] = 0
+    }
+    if p.moved_at[at] == 0 { out.push(Raw { mono_ns: now, code, down: true }) }
+    p.moved_at[at] = now
+    out
+}
+
+/// Once a frame: the directions that have stopped moving.
+pub fn Pad.release(mut p: Pad, now: u64) -> Vec<Raw> {
+    let out: Vec<Raw> = []
+    for at in 0..p.moved_at.len() {
+        if p.moved_at[at] == 0 || now.saturating_sub(p.moved_at[at]) <= AXIS_RELEASE_NS { continue }
+        out.push(Raw { mono_ns: now, code: JOY_AXIS_BASE + at.to_u16(), down: false })
+        p.moved_at[at] = 0
+    }
+    out
+}

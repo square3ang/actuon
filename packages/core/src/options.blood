@@ -1,0 +1,254 @@
+// Deterministic for a seed, so a replay stores just the seed and the option.
+namespace actuon_core
+
+/// beatoraja's order. The EX kinds move the scratch too.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Random { Off, Mirror, Random, RRandom, SRandom, Spiral, HRandom, AllScratch, RandomEx, SRandomEx }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Double { Off, Flip, Battle, BattleAutoScratch }
+
+/// Which note a press takes when several are in reach, as beatoraja's JudgeAlgorithm.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Algorithm { Combo, Duration, Lowest }
+
+/// Gauge auto shift, in beatoraja's order.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Gas { None, ContinuePlay, SurvivalToGroove, BestClear, SelectToUnder }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum LnMode { Ln, Cn, Hcn }
+
+fn scratch_of_side(mode: Mode, side: u8) -> Option<u8> {
+    let per = mode.keys() / mode.players()
+    for i in 0..per {
+        if mode.scratch_of(side * per + i) is .Some(_) { return .Some(side * per + i) }
+    }
+    .None
+}
+
+/// The side's keys, then its scratch when asked for.
+fn side_lanes(mode: Mode, side: u8, with_scratch: bool) -> Vec<u8> {
+    let per = mode.keys() / mode.players()
+    let lanes: Vec<u8> = Vec.with_capacity(9)
+    for i in 0..per {
+        if mode.scratch_of(side * per + i) is .None { lanes.push(side * per + i) }
+    }
+    if with_scratch && scratch_of_side(mode, side) is .Some(s) { lanes.push(s) }
+    lanes
+}
+
+fn recount(mut chart: Chart) {
+    let n: u32 = 0
+    for note in chart.notes {
+        if note.kind is .Normal | .LnStart || (note.kind == .LnEnd && note.ln_type != .Ln) { n += 1 }
+    }
+    chart.total_notes = n
+    if !chart.total_defined { chart.total = default_total(n) }
+}
+
+fn drop_notes(mut chart: Chart, gone: NoteKind) {
+    let map: Vec<i32> = Vec.with_capacity(chart.notes.len())
+    let kept: i32 = 0
+    for note in chart.notes {
+        map.push(if note.kind == gone { -1 } else { kept })
+        if note.kind != gone { kept += 1 }
+    }
+    chart.notes.retain { n => n.kind != gone }
+    for note in mut chart.notes {
+        if note.pair >= 0 { note.pair = map[note.pair.to_u64()] }
+    }
+}
+
+/// beatoraja's NO MINE assist.
+pub fn drop_mines(mut chart: Chart) { drop_notes(mut chart, .Mine) }
+
+/// beatoraja's LEGACY NOTE assist.
+pub fn legacy_notes(mut chart: Chart) {
+    drop_notes(mut chart, .LnEnd)
+    for n in mut chart.notes {
+        if n.kind == .LnStart {
+            n.kind = .Normal
+            n.pair = -1
+        }
+    }
+    recount(mut chart)
+}
+
+/// Copies a single chart to both sides; false when the mode has no double form.
+pub fn battle(mut chart: Chart) -> bool {
+    let to: Mode = match chart.mode {
+        .Beat7 => .Beat14,
+        .Beat5 => .Beat10,
+        _ => return false,
+    }
+    let offset = chart.mode.keys()
+    let both: Vec<Note> = Vec.with_capacity(chart.notes.len() * 2)
+    for n in chart.notes {
+        let paired = n.pair >= 0
+        both.push(Note { pair: if paired { n.pair * 2 } else { n.pair }, ..n })
+        both.push(Note { pair: if paired { n.pair * 2 + 1 } else { n.pair }, lane: n.lane + offset, ..n })
+    }
+    chart.notes = both
+    chart.mode = to
+    recount(mut chart)
+    true
+}
+
+pub fn flip(mut chart: Chart) {
+    if chart.mode.players() < 2 { return }
+    let per = chart.mode.keys() / 2
+    for n in mut chart.notes { n.lane = if n.lane < per { n.lane + per } else { n.lane - per } }
+    for h in mut chart.hidden { h.lane = if h.lane < per { h.lane + per } else { h.lane - per } }
+}
+
+pub fn apply_ln_mode(mut chart: Chart, mode: LnMode) -> bool {
+    if mode == .Ln { return false }
+    let changed = false
+    let ends: u32 = 0
+    for n in mut chart.notes {
+        if !n.ln_open { continue }
+        changed = true
+        n.ln_type = if mode == .Cn { .Cn } else { .Hcn }
+        // LN scores once, CN and HCN at both ends.
+        if n.kind == .LnEnd { ends += 1 }
+    }
+    chart.total_notes += ends
+    if changed && !chart.total_defined { chart.total = default_total(chart.total_notes) }
+    changed
+}
+
+fn Random.per_note(r: Random) -> bool { r is .SRandom | .Spiral | .HRandom | .AllScratch | .SRandomEx }
+
+/// beatoraja's H-RANDOM jack threshold (a 16th at 120 BPM); ALL-SCR keeps scratch notes this far apart too.
+const JACK_GAP_US: i64 = 125000
+
+@derive(Copy)
+struct Spiral { head: u8, step: u8 }
+
+/// Scratch stays on scratch, as in LR2, except under the EX options and ALL-SCR.
+pub fn apply_random(mut chart: Chart, opts: [Random; 2], seed: u64) {
+    let sides = chart.mode.players()
+    if opts[0] == .Off && (sides < 2 || opts[1] == .Off) { return }
+    let rng = LaneRng.new(seed)
+    let map = [0u8; 18]
+    for i in 0..MAX_LANES { map[i] = i.to_u8() }
+    let spirals = [Spiral { head: 0, step: 1 }; 2]
+    for side in 0..sides {
+        let opt = opts[side]
+        let lanes = side_lanes(chart.mode, side, opt == .RandomEx)
+        let to = lanes.clone()
+        let n = lanes.len()
+        // At least 1, so a one-lane side still draws.
+        let turns = std.num.max<u64>(n, 2) - 1
+        match opt {
+            .Mirror => to.reverse(),
+            .Random | .RandomEx => {
+                for i in 0..n - 1 { to.swap(i, i + rng.below(n - i)) }
+            }
+            .RRandom => {
+                let by = 1 + rng.below(turns)
+                for i in 0..n { to[i] = lanes[(i + by) % n] }
+                if rng.flip() { to.reverse() }
+            }
+            .Spiral => {
+                let head = rng.below_u8(n)
+                spirals[side] = Spiral { head, step: 1 + rng.below_u8(turns) }
+            }
+            _ => {}
+        }
+        for i in 0..n { map[lanes[i]] = to[i] }
+    }
+    for n in mut chart.notes { n.lane = map[n.lane] }
+    for h in mut chart.hidden { h.lane = map[h.lane] }
+    if opts[0].per_note() || (sides == 2 && opts[1].per_note()) { reroll(mut chart, opts, spirals, mut rng) }
+}
+
+struct LaneUse {
+    busy_until: [i64; 18]
+    last_at: [i64; 18]
+    used: [bool; 18]
+}
+
+fn LaneUse.free(u: LaneUse, lane: u8, t: i64) -> bool { !u.used[lane] && u.busy_until[lane] < t }
+
+fn reroll(mut chart: Chart, opts: [Random; 2], spirals_in: [Spiral; 2], mut rng: LaneRng) {
+    let mode = chart.mode
+    let per = mode.keys() / mode.players()
+    let spirals = spirals_in
+    let lanes = LaneUse { busy_until: [-1; 18], last_at: [std.i64.MIN / 2; 18], used: [false; 18] }
+    let i: u64 = 0
+    while i < chart.notes.len() {
+        let t = chart.notes[i].time_us
+        let j = i
+        while j < chart.notes.len() && chart.notes[j].time_us == t { j += 1 }
+        lanes.used = [false; 18]
+        for k in i..j {
+            let n = chart.notes[k]
+            if n.pair >= 0 && n.pair.to_u64() < i {
+                let lane = chart.notes[n.pair.to_u64()].lane
+                chart.notes[k].lane = lane
+                lanes.used[lane] = true
+            } else if mode.scratch_of(n.lane) is .Some(_) && opts[n.lane / per] != .SRandomEx {
+                lanes.used[n.lane] = true
+            }
+        }
+        for side in 0..mode.players() {
+            if opts[side] != .Spiral { continue }
+            let keys = side_lanes(mode, side, false)
+            // Turning while an LN is held would move its end.
+            if !keys.any({ l => lanes.busy_until[l] >= t }) {
+                spirals[side].head = (spirals[side].head + spirals[side].step) % keys.len().to_u8()
+            }
+        }
+        for k in i..j {
+            let n = chart.notes[k]
+            let pair = n.pair.to_u64()
+            if n.pair >= 0 && (pair < i || (n.kind == .LnEnd && pair < j)) { continue }
+            let opt = opts[n.lane / per]
+            if !opt.per_note() { continue }
+            let lane = n.lane
+            if mode.scratch_of(lane) is .None || opt == .SRandomEx {
+                lane = pick_lane(mode, opt, n, lanes, spirals[n.lane / per].head, mut rng)
+                chart.notes[k].lane = lane
+                lanes.used[lane] = true
+            }
+            // Scratch notes that stay put still hold their lane, so ALL-SCR adds nothing inside a scratch LN.
+            lanes.last_at[lane] = t
+            if n.pair >= 0 { lanes.busy_until[lane] = std.num.max(lanes.busy_until[lane], chart.notes[pair].time_us) }
+        }
+        // Same-time LN ends wait until their paired start has its final lane.
+        for k in i..j {
+            let n = chart.notes[k]
+            if n.kind == .LnEnd && n.pair >= 0 && n.pair.to_u64() >= i && n.pair.to_u64() < j {
+                let lane = chart.notes[n.pair.to_u64()].lane
+                chart.notes[k].lane = lane
+            }
+        }
+        i = j
+    }
+}
+
+fn pick_lane(mode: Mode, opt: Random, n: Note, lanes: LaneUse, head: u8, mut rng: LaneRng) -> u8 {
+    let t = n.time_us
+    let side = n.lane / (mode.keys() / mode.players())
+    let all = side_lanes(mode, side, opt == .SRandomEx)
+    let free = all.filter({ l => lanes.free(l, t) })
+    match opt {
+        .SRandom | .SRandomEx if !free.is_empty() => free[rng.below(free.len())],
+        .HRandom if !free.is_empty() => {
+            let rested = free.filter({ l => t - lanes.last_at[l] >= JACK_GAP_US })
+            if rested.is_empty() { free[rng.below(free.len())] } else { rested[rng.below(rested.len())] }
+        }
+        .Spiral => {
+            let k = all.find_index({ l => l == n.lane }) ?? 0
+            let to = all[(k + head.to_u64()) % all.len()]
+            if lanes.free(to, t) { to } else if free.is_empty() { n.lane } else { free[0] }
+        }
+        .AllScratch if n.kind == .Normal => match scratch_of_side(mode, side) {
+            .Some(s) if lanes.free(s, t) && t - lanes.last_at[s] >= JACK_GAP_US => s,
+            _ => n.lane,
+        },
+        _ => n.lane,
+    }
+}

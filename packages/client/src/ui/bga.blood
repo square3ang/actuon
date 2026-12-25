@@ -1,0 +1,188 @@
+// A chart's pictures and videos, shown by the song's time.
+namespace actuon_client.ui
+
+/// The handles are for the window's thread; each video decodes on its own thread behind them.
+extern service Videos {
+    fn open(@ptr path: [u8], deblock: bool, mut w: i32, mut h: i32) -> u64 = "actuon_video_open";
+    fn close(v: u64) = "actuon_video_close";
+    fn clock(v: u64, us: i64) = "actuon_video_clock";
+    fn length(v: u64) -> i64 = "actuon_video_length";
+    fn lock(v: u64) -> u64 = "actuon_video_lock";
+    fn unlock(v: u64) = "actuon_video_unlock";
+    fn frame_us(ts: i64, tb: f64) -> i64 = "actuon_video_frame_us";
+}
+
+const BGA_EXTS: [str; 16] = ["png", "bmp", "jpg", "jpeg", "gif", "tga", "mpg", "mpeg", "avi", "wmv", "mp4", "m4v", "webm", "mkv", "ogv", "flv"]
+const VIDEO_EXTS: [str; 10] = [".mpg", ".mpeg", ".avi", ".wmv", ".mp4", ".m4v", ".webm", ".mkv", ".ogv", ".flv"]
+const POOR_SHOW_US: i64 = 1_000_000
+const MAX_IMAGE_FILE: u64 = 67_108_864
+
+pub fn is_video(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    VIDEO_EXTS.any({ x => lower.ends_with(x) })
+}
+
+/// What each layer shows, and since when. Apart from the media so seeking can be tested without any.
+struct Cursor { next: u64 = 0, last_t: i64 = -9223372036854775808, id: [i32; 3] = [-1i32; 3], since: [i64; 3] = [0i64; 3] }
+
+fn Cursor.advance(mut c: Cursor, events: [actuon_core.BgaEvent], t: i64) {
+    if t < c.last_t { c = Cursor {} }
+    c.last_t = t
+    while c.next < events.len() && events[c.next].time_us <= t {
+        let e = events[c.next]
+        let layer: u64 = match e.layer {
+            .Base => 0,
+            .Layer => 1,
+            .Poor => 2,
+        }
+        c.id[layer] = e.id
+        c.since[layer] = e.time_us
+        c.next += 1
+    }
+}
+
+@derive(Copy)
+struct Video {
+    id: u64
+    tex: Texture
+    scaled: Option<Texture> = .None
+    stale: bool = false
+    uploaded_frame: u64 = 0
+}
+
+fn Video.open(g: Gfx, path: str) -> Option<Video> needs { Gpu, Videos } {
+    let w: i32 = 0
+    let h: i32 = 0
+    let id = Videos.open(actuon_client.fs.c_bytes(path), g.upscale_on, mut w, mut h)
+    if id == 0 { return .None }
+    if g.texture(w, h) is .Some(tex) { return .Some(Video { id, tex }) }
+    Videos.close(id)
+    .None
+}
+
+fn Video.close(v: Video, mut g: Gfx) needs { Videos } {
+    Videos.close(v.id)
+    if v.scaled is .Some(t) { g.destroy(t) }
+    g.destroy(v.tex)
+}
+
+fn Video.upload(mut v: Video, g: Gfx) needs { Gpu, Videos } {
+    // The clock tick and the draw both land here, and a texture streams once a frame.
+    if v.uploaded_frame == g.frame { return }
+    let px = Videos.lock(v.id)
+    if px == 0 { return }
+    v.uploaded_frame = g.frame
+    g.stream(v.tex, px)
+    Videos.unlock(v.id)
+    v.stale = true
+}
+
+/// For a skin's own looping video.
+fn Video.tick_loop(mut v: Video, g: Gfx, now_ms: i64) needs { Gpu, Videos } {
+    let length = Videos.length(v.id)
+    let us = std.num.max(now_ms, 0) * 1000
+    Videos.clock(v.id, if length > 0 { us % length } else { us })
+    v.upload(g)
+}
+
+fn Video.shown(mut v: Video, g: Gfx, from: actuon_client.skin.Rect, at: actuon_client.skin.Rect) -> Texture needs { Gpu } {
+    let scaled = v.scaled
+    let stale = v.stale
+    let out = g.upscaled(v.tex, mut scaled, mut stale, from, at)
+    v.scaled = scaled
+    v.stale = stale
+    out
+}
+
+@derive(Copy)
+enum Media { None, Image(Texture), Video(Video) }
+
+fn clip_us(shown_us: i64, freq: u32) -> i64 { shown_us.saturating_mul(freq.to_i64()) / 100 }
+
+struct Bga {
+    media: Vec<Media>
+    cur: Cursor = Cursor {}
+    shown: [i32; 3] = [-1i32; 3]
+    /// Practice FREQ percent: chart time runs that much faster, and a clip with it.
+    freq: u32 = 100
+}
+
+/// Black is transparent on layer images, as in LR2, and the base draws over black anyway.
+fn clear_black(mut px: Vec<u8>) {
+    for i in 0..px.len() / 4 { if px[4 * i] == 0 && px[4 * i + 1] == 0 && px[4 * i + 2] == 0 { px[4 * i + 3] = 0 } }
+}
+
+fn load_bga_image(g: Gfx, path: str) -> Option<Texture> needs { Access, std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE)).ok()?
+    let image = decode(bytes, MAX_CHART_IMAGE_PX)?
+    clear_black(mut image.px)
+    g.texture_fitted(image)
+}
+
+fn load_media(mut g: Gfx, path: str) -> Media needs { Access, Videos, std.sys.Fs, std.Log } {
+    if !is_video(path) { return if load_bga_image(g, path) is .Some(t) { .Image(t) } else { .None } }
+    g.prepare_upscaler()
+    if Video.open(g, path) is .Some(v) { return .Video(v) }
+    std.Log.warn("bga $path did not open")
+    .None
+}
+
+fn Bga.load(mut g: Gfx, chart: actuon_core.Chart, p: actuon_client.session.Params) -> Option<Bga> needs { Access, Videos, std.sys.Fs, std.Log } {
+    if chart.bga.is_empty() || chart.bmps.is_empty() { return .None }
+    let dir = std.path.parent(p.path) ?? "."
+    let used = Vec.filled(chart.bmps.len(), false)
+    for e in chart.bga { if e.id >= 0 && e.id.to_u64() < used.len() { used[e.id.to_u64()] = true } }
+    let media: Vec<Media> = []
+    for i in 0..used.len() {
+        let path: Option<str> = if used[i] { actuon_client.fs.resolve_asset(dir, chart.bmps[i], BGA_EXTS) } else { .None }
+        media.push(if path is .Some(found) { load_media(mut g, found) } else { .None })
+    }
+    .Some(Bga { media, freq: if p.practice is .Some(section) { section.freq } else { 100 } })
+}
+
+fn Bga.close(b: Bga, mut g: Gfx) needs { Videos } {
+    for m in b.media {
+        match m {
+            .None => {},
+            .Image(t) => g.destroy(t),
+            .Video(v) => v.close(mut g),
+        }
+    }
+}
+
+/// `stretch` is beatoraja's: 0 fills, 1 fits inside keeping the shape, 3 covers and crops.
+fn Bga.draw_slot(mut b: Bga, mut g: Gfx, layer: u64, t: i64, dst: actuon_client.skin.Rect, stretch: i32, alpha: u8) needs { Gpu, Videos } {
+    let id = b.cur.id[layer]
+    if id < 0 || id.to_u64() >= b.media.len() { return }
+    let look = actuon_client.skin.Look { color: OPAQUE.alpha(alpha) }
+    match b.media[id.to_u64()] {
+        .None => {},
+        .Image(tex) => {
+            let (from, at) = actuon_client.skin.fit(stretch, tex.w, tex.h, dst)
+            g.sprite(tex, from, at, look)
+        },
+        .Video(shown) => {
+            let v = shown
+            Videos.clock(v.id, clip_us(t - b.cur.since[layer], b.freq))
+            v.upload(g)
+            let (from, at) = actuon_client.skin.fit(stretch, v.tex.w, v.tex.h, dst)
+            g.sprite(v.shown(g, from, at), from, at, look)
+            b.media[id.to_u64()] = .Video(v)
+        },
+    }
+}
+
+fn Bga.draw(mut b: Bga, mut g: Gfx, events: [actuon_core.BgaEvent], t: i64, snap: actuon_client.session.Snapshot, dst: actuon_client.skin.Rect, stretch: i32 = 0, alpha: u8 = 255) needs { Gpu, Videos } {
+    b.cur.advance(events, t)
+    // A clip that left the screen must stop consuming the decoder.
+    for i in 0..3u64 {
+        let id = b.shown[i]
+        if id != b.cur.id[i] && id >= 0 && id.to_u64() < b.media.len() && b.media[id.to_u64()] is .Video(v) { Videos.clock(v.id, -1) }
+    }
+    b.shown = b.cur.id
+    g.rect(dst.x, dst.y, dst.w, dst.h, actuon_client.skin.Color { r: 0, g: 0, b: 0 })
+    let poor = snap.last_judge >= 3 && snap.last_judge != 255 && t - snap.judge_at_us < POOR_SHOW_US && b.cur.id[2] >= 0
+    if poor { return b.draw_slot(mut g, 2, t, dst, stretch, alpha) }
+    b.draw_slot(mut g, 0, t, dst, stretch, alpha)
+    b.draw_slot(mut g, 1, t, dst, stretch, alpha)
+}

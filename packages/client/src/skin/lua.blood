@@ -1,0 +1,138 @@
+// Scripts of Lua skins. The sandbox is lua_host.c; this side feeds it what main_state answers and reads what a script gives back.
+namespace actuon_client.lua
+
+pub shareable extern service Lua {
+    fn open(@ptr dir: [u8]) -> u64 = "actuon_lua_open";
+    fn close(h: u64) = "actuon_lua_close";
+    fn file(h: u64, @ptr path: [u8]) -> i32 = "actuon_lua_file";
+    fn text(h: u64, @ptr text: [u8], results: i32, short_call: i32) -> i32 = "actuon_lua_text";
+    fn config(h: u64, @ptr text: [u8]) -> i32 = "actuon_lua_config";
+    fn pick(h: u64, @ptr path: [u8], @ptr name: [u8]) = "actuon_lua_pick";
+    fn facts(h: u64, now_ms: i64, @ptr num_ids: [i32], nums: [i64], @ptr float_ids: [i32], floats: [f64], option_ids: [i32], @ptr text_ids: [i32], text_ends: [u64], text: [u8], timers: [i64]) = "actuon_lua_facts";
+    fn loading(h: u64, on: i32, quiet: i32) = "actuon_lua_loading";
+    fn truth(h: u64, ref: i32) -> i32 = "actuon_lua_bool";
+    fn number(h: u64, ref: i32) -> f64 = "actuon_lua_num";
+    fn string(h: u64, ref: i32) = "actuon_lua_str";
+    fn out(h: u64) -> u64 = "actuon_lua_out";
+    fn out_len(h: u64) -> u64 = "actuon_lua_out_len";
+    fn sound(h: u64, @ptr mut gain: [f32]) -> i32 = "actuon_lua_sound";
+    fn ref(h: u64, @ptr text: [u8]) -> i32 = "actuon_lua_ref";
+}
+
+pub bundle Access = { Lua, actuon_client.fs.Libc }
+
+/// What main_state answers for one frame, by ascending id. An id left out is 0, false or "".
+pub struct Facts {
+    pub num_ids: Vec<i32> = []
+    pub nums: Vec<i64> = []
+    pub float_ids: Vec<i32> = []
+    pub floats: Vec<f64> = []
+    pub option_ids: Vec<i32> = []
+    pub text_ids: Vec<i32> = []
+    pub text_ends: Vec<u64> = []
+    pub text: Vec<u8> = []
+}
+
+pub fn set_facts(h: u64, f: Facts, timers: [i64], now_ms: i64) needs { Lua } {
+    Lua.facts(h, now_ms, f.num_ids, f.nums, f.float_ids, f.floats, f.option_ids, f.text_ids, f.text_ends, f.text, timers)
+}
+
+fn output(h: u64) -> str needs { Access } { std.text.from_utf8_lossy(actuon_client.fs.copy_bytes(Lua.out(h), Lua.out_len(h))) }
+
+pub fn call_text(h: u64, ref: i32) -> str needs { Access } {
+    Lua.string(h, ref)
+    output(h)
+}
+
+pub struct Sound { pub path: str, pub op: actuon_client.skin_sound.Op, pub gain: f32 }
+
+/// The sounds scripts asked for since the last time.
+pub fn sounds(h: u64) -> Vec<Sound> needs { Access } {
+    let out: Vec<Sound> = []
+    let gain = [0.0f32]
+    while h != 0 {
+        let op: actuon_client.skin_sound.Op = match Lua.sound(h, mut gain) {
+            0 => .Cache,
+            1 => .Play,
+            2 => .Loop,
+            3 => .Stop,
+            _ => return out,
+        }
+        out.push(Sound { path: output(h), op, gain: gain[0] })
+    }
+    out
+}
+
+fn new_state(path: str) -> u64 needs { Lua } fails { actuon_client.skin_files.SkinError } {
+    let h = Lua.open(actuon_client.fs.c_bytes(std.path.parent(path) ?? "."))
+    if h == 0 { fail .Script }
+    h
+}
+
+/// Runs a script file and reads the table it answers.
+fn run_file(h: u64, path: str) -> std.json.Value needs { Access, std.sys.Stdio } fails { actuon_client.skin_files.SkinError } {
+    let got = Lua.file(h, actuon_client.fs.c_bytes(path))
+    if got == 1 {
+        std.sys.Stdio.eprintln("skin lua: ${output(h)}")
+        fail .Script
+    }
+    if got != 0 { fail .BadSkin }
+    try { actuon_client.skin_json.parse(output(h))? } catch { std.json.Bad { .. } => fail .BadSkin }
+}
+
+/// Without skin_config, beatoraja Lua skins return just their header.
+pub fn header(path: str) -> std.json.Value needs { Access, std.sys.Stdio } fails { actuon_client.skin_files.SkinError } {
+    let h = new_state(path)?
+    defer Lua.close(h)
+    run_file(h, path)?
+}
+
+/// Every byte outside plain letters is escaped, so a skin's names cannot end the string.
+fn quoted(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push(s[i..i + 1]) } else { out.push("\\${if b < 10 { "00" } else if b < 100 { "0" } else { "" }}$b") }
+    }
+    out.push("\"")
+    out
+}
+
+/// Options default to each property's first item, like a fresh beatoraja config.
+fn config_text(head: std.json.Value, conf: actuon_client.skin_files.Conf) -> str {
+    let option = ""
+    let enabled = ""
+    for p in actuon_client.skin_json.items(head, "property") {
+        let .Some(op) = actuon_client.skin_json.default_op(p) else { continue }
+        option.push("[${quoted(actuon_client.skin_json.text(p, "name"))}]=$op,")
+        enabled.push("$op,")
+    }
+    let offset = ""
+    for (name, o) in conf.offset.entries() { offset.push("[${quoted(name)}]={x=${o.x},y=${o.y},w=${o.w},h=${o.h},r=${o.r},a=${o.a}},") }
+    "return{option={$option},enabled_options={$enabled},offset=setmetatable({$offset},{__index=function()return{x=0,y=0,w=0,h=0,r=0,a=0}end})}"
+}
+
+fn set_config(h: u64, dir: str, head: std.json.Value, conf: actuon_client.skin_files.Conf) needs { Access, std.sys.Fs } fails { actuon_client.skin_files.SkinError } {
+    for f in actuon_client.skin_json.file_rules(head) {
+        let picked = actuon_client.skin_files.resolve_wild(dir, [f.clone()], f.path)
+        Lua.pick(h, actuon_client.fs.c_bytes(f.path), actuon_client.fs.c_bytes(picked))
+    }
+    if Lua.config(h, actuon_client.fs.c_bytes(config_text(head, conf))) != 0 { fail .Script }
+}
+
+/// `quiet` for a load ahead of the scene: audio_play only decodes.
+pub struct Song { pub facts: Facts = Facts {}, pub timers: Vec<i64> = [], pub quiet: bool = false }
+
+pub fn load(l: actuon_client.skin.Load, song: Song) -> actuon_client.skin.Skin needs { Access, std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let head = actuon_client.skin_json.with_conf(header(l.path)?, l.conf)
+    let h = new_state(l.path)?
+    errdefer Lua.close(h)
+    set_facts(h, song.facts, song.timers, 0)
+    Lua.loading(h, 1, if song.quiet { 1 } else { 0 })
+    set_config(h, std.path.parent(l.path) ?? ".", head, l.conf)?
+    let root = run_file(h, l.path)?
+    Lua.loading(h, 0, 0)
+    let skin = actuon_client.skin_json.build(l, root, head)?
+    skin.lua = h
+    skin
+}

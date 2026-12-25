@@ -1,0 +1,40 @@
+namespace actuon_client.keysounds
+
+fn loaded(autoplay: bool, missing: u64 = 9) -> actuon_client.session.Loaded {
+    let text = "#BPM 120\n#WAV01 a\n#WAV02 b\n#00111:01\n#00201:02\n"
+    let chart = actuon_core.parse_chart(.Bms, std.bytes.of_str(text), actuon_core.ParseOptions {}) ?? actuon_core.Chart {}
+    let wavs: Vec<actuon_client.session.WavFile> = []
+    for i in 0..2u64 { wavs.push(actuon_client.session.WavFile { wav: i, path: .Some(if i == missing { "gone.wav" } else { "tests/audio/short_tone.flac" }) }) }
+    actuon_client.session.Loaded { chart, params: actuon_client.session.Params { path: "", autoplay }, wavs }
+}
+
+test "sounds are decoded to their WAV numbers, and a missing one is counted" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
+        let p = Progress.new()
+        let s = load(loaded(false, 1), 48000, actuon_client.mixer.Gains {}, 4, p)?
+        assert s.wav_us[0] > 0 && s.wav_us[1] == 0 && s.failed == 1
+        assert p.done.load(.Acquire) == 2 && p.total.load(.Acquire) == 2
+        // The key's sound waits for the player; the background's is scheduled.
+        assert !s.premixed && s.song.schedule.len() == 1 && s.song.schedule[0].wav == 1
+    }
+}
+
+test "an autoplay is mixed up front with room for its last sound" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
+        let l = loaded(true)
+        let s = load(l, 48000, actuon_client.mixer.Gains {}, 4, Progress.new())?
+        assert s.premixed && s.song.schedule.all({ x => x.premixed })
+        let mix = s.song.samples[s.song.samples.len() - 1]
+        assert mix.data.any({ x => x != 0.0 })
+        assert mix.frames().to_i64() * 1_000_000 / 48000 >= l.chart.bg[0].time_us + s.wav_us[1]
+    }
+}
+
+test "a cancelled load answers nothing" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
+        let p = Progress.new()
+        p.cancel.store(true, .Release)
+        assert (try load(loaded(false), 48000, actuon_client.mixer.Gains {}, 4, p)).ok().is_none()
+        assert p.done.load(.Acquire) == 0
+    }
+}

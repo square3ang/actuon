@@ -1,0 +1,282 @@
+namespace actuon_client.web
+
+pub shareable extern service Curl {
+    @c_symbol("actuon_private_ip")
+    fn check_ip() -> std.ffi.CFn<fn(u64) -> i32>;
+    fn new(@ptr url: [u8], allow: i32, check: std.ffi.CFn<fn(u64) -> i32>) -> u64 = "actuon_http_new";
+    fn header(id: u64, @ptr line: [u8]) -> i32 = "actuon_http_header";
+    fn start(id: u64, @ptr method: [u8], @ptr data: [u8], len: u64, limit: u64) -> i32 = "actuon_http_start";
+    fn read(id: u64, @ptr mut out: [u8], cap: u64, mut len: u64, mut total: u64, mut status: u16) -> i32 = "actuon_http_read";
+    fn location(id: u64) -> u64 = "actuon_http_location";
+    fn close(id: u64) = "actuon_http_close";
+    fn ws_open(id: u64, timeout: u64) -> i32 = "actuon_ws_open";
+    fn ws_send(id: u64, @ptr data: [u8], len: u64, timeout: u64, closing: i32) -> i32 = "actuon_ws_send";
+    fn ws_receive(id: u64, @ptr mut data: [u8], cap: u64, timeout: u64) -> i32 = "actuon_ws_receive";
+}
+
+pub bundle Net = { Curl, actuon_client.fs.Libc, std.sys.Clock.Live, std.tasks.PoolTasks }
+
+@c_fn("actuon_private_ip")
+pub fn private_ip(addr: u64) -> i32 {
+    provide { actuon_client.fs.Libc } {
+        if is_private_ip(actuon_client.fs.copy_c_str(addr)) { 1 } else { 0 }
+    }
+}
+
+pub enum Error {
+    BadUrl,
+    PrivateAddress,
+    TooLarge,
+    TooManyRedirects,
+    Canceled,
+    Timeout,
+    Status { status: u16 },
+    Failed { why: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadUrl => s.push("bad address"),
+            .PrivateAddress => s.push("the address is on the home network"),
+            .TooLarge => s.push("the answer is too large"),
+            .TooManyRedirects => s.push("too many redirects"),
+            .Canceled => s.push("canceled"),
+            .Timeout => s.push("timed out"),
+            .Status(status) => { s.push("HTTP "); s.push_u64(status.to_u64()) },
+            .Failed(why) => s.push(why),
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Response { pub status: u16, pub body: Vec<u8> }
+
+/// Far above any table or IR answer. Servers are untrusted, and an endless body must not fill memory.
+const MAX_BODY: u64 = 67_108_864
+/// The largest package `download` would unpack.
+const MAX_DOWNLOAD: u64 = 8_589_934_592
+const READ_CHUNK: u64 = 65536
+const MAX_HOPS: u64 = 4
+
+fn check(code: i32) fails { Error } {
+    if code >= 0 { return }
+    if code == -2 { fail Error.Timeout }
+    if code == -3 { fail Error.TooLarge }
+    if code == -4 { fail Error.BadUrl }
+    if code == -5 { fail Error.PrivateAddress }
+    if code == -6 { fail Error.Failed("the server closed the connection") }
+    fail Error.Failed("network request failed")
+}
+
+fn open(url: str, allow: bool) -> u64 needs { Curl } fails { Error } {
+    if std.bytes.of_str(url).contains(0u8) { fail Error.BadUrl }
+    let id = Curl.new(actuon_client.fs.c_bytes(url), if allow { 1 } else { 0 }, Curl.check_ip())
+    if id == 0 { fail Error.BadUrl }
+    id
+}
+
+fn start(id: u64, req: http.ClientRequest, limit: u64) needs { Curl } fails { Error } {
+    for h in req.headers.entries() {
+        let line = std.bytes.Bytes.new()
+        line.push_str(h.name)
+        line.push_str(": ")
+        line.push_bytes(h.value)
+        line.push_byte(0)
+        check(Curl.header(id, line))?
+    }
+    if !req.headers.contains("Content-Type") && req.body.default_content_type() is .Some(kind) {
+        check(Curl.header(id, actuon_client.fs.c_bytes("Content-Type: $kind")))?
+    }
+    let method = actuon_client.fs.c_bytes(http.method_name(req.method))
+    let code = match req.body {
+        .Empty => Curl.start(id, method, b"", 0, limit),
+        .Bytes(data) => Curl.start(id, method, data, data.len(), limit),
+        .Json(text) | .Text(text) => Curl.start(id, method, std.bytes.of_str(text), text.len(), limit),
+    }
+    check(code)?
+}
+
+/// Never follows a redirect: the headers may hold a token, and would go with it.
+pub fn send(move req: http.ClientRequest) -> Response needs { Curl } fails { Error } {
+    send_capped(move req, MAX_BODY)?
+}
+
+fn send_capped(move req: http.ClientRequest, limit: u64) -> Response needs { Curl } fails { Error } {
+    let _ = url_host(req.url) ?? fail Error.BadUrl
+    let id = open(req.url, true)?
+    defer Curl.close(id)
+    start(id, req, limit)?
+    let body: Vec<u8> = []
+    let status = receive(id, limit, false) { chunk, _ =>
+        body.push_bytes(chunk)
+        .Ok(())
+    }?
+    Response { status, body }
+}
+
+fn receive(id: u64, limit: u64, public: bool, each: |[u8], u64| -> Result<(), Error>) -> u16 needs { Curl } fails { Error } {
+    let buf = Vec.zeroed_u8(READ_CHUNK)
+    let seen: u64 = 0
+    let len: u64 = 0
+    let total: u64 = 0
+    let status: u16 = 0
+    loop {
+        if std.tasks.scope_cancelled() { fail Error.Canceled }
+        let code = Curl.read(id, mut buf, READ_CHUNK, mut len, mut total, mut status)
+        check(code)?
+        if public && status >= 300 { return status }
+        seen += len
+        if total > limit || seen > limit { fail Error.TooLarge }
+        if each(buf[..len], total) is .Err(err) { fail err }
+        if code == 0 { return status }
+    }
+}
+
+/// A GET that refuses every hop, redirects included, whose connection lands on the home network,
+/// except on the host of `own_url` when the player wrote a home-network host there.
+pub fn get_public(url: str, own_url: str) -> Vec<u8> needs { Net } fails { Error } {
+    let out: Vec<u8> = []
+    stream_public(url, own_url, MAX_BODY) { chunk, _ =>
+        out.push_bytes(chunk)
+        .Ok(())
+    }?
+    out
+}
+
+/// Written by the downloading task, read by the UI. `cancel` is read back between chunks.
+pub struct Progress {
+    pub done: Atomic<u64>,
+    /// 0 until the response head arrives, and when the server names no size.
+    pub total: Atomic<u64>,
+    pub cancel: Atomic<bool>,
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { done: Atomic.new(0u64), total: Atomic.new(0u64), cancel: Atomic.new(false) }
+}
+
+/// Checked like `get_public`, as the address may come from a stranger's table or a server's answer.
+pub fn download(url: str, own_url: str, path: str, progress: Progress) needs { Net, std.sys.Fs } fails { Error } {
+    download_capped(url, own_url, path, progress, MAX_DOWNLOAD)?
+}
+
+fn download_capped(url: str, own_url: str, path: str, progress: Progress, limit: u64) needs { Net, std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .Truncate)? } catch { err => fail Error.Failed("$err") }
+    defer std.sys.close_quiet(move fd)
+    progress.done.store(0u64, .Release)
+    stream_public(url, own_url, limit) { chunk, total => try save_chunk(fd, chunk, total, progress) }?
+}
+
+fn save_chunk(fd: std.os.Fd, chunk: [u8], total: u64, progress: Progress) needs { std.sys.Fs } fails { Error } {
+    if progress.cancel.load(.Acquire) { fail Error.Canceled }
+    try { std.sys.Fs.write_all(fd, chunk)? } catch { err => fail Error.Failed("$err") }
+    progress.total.store(total, .Release)
+    let _ = progress.done.fetch_add(chunk.len(), .Release)
+}
+
+/// Follows redirects by hand, so every hop gets the check `get_public` describes.
+fn stream_public(url: str, own_url: str, limit: u64, each: |[u8], u64| -> Result<(), Error>) needs { Net } fails { Error } {
+    let own = home_host(own_url)
+    let target = url.clone()
+    for _ in 0..MAX_HOPS {
+        let host = url_host(target) ?? fail Error.BadUrl
+        let allow = !own.is_empty() && std.text.eq_ignore_ascii_case(host, own)
+        let id = open(target, allow)?
+        defer Curl.close(id)
+        start(id, http.ClientRequest.get(target), limit)?
+        let status = receive(id, limit, true, each)?
+        if status < 300 { return }
+        let addr = Curl.location(id)
+        if status >= 400 || addr == 0 { fail Error.Status(status) }
+        let location = actuon_client.fs.copy_c_str(addr)
+        target = join(target, location)?
+    }
+    fail Error.TooManyRedirects
+}
+
+/// The host of `own_url` that may skip the address check, or "" when it is written as a public name a stranger could point home.
+fn home_host(own_url: str) -> str {
+    let host = url_host(own_url) ?? return ""
+    if is_private_host(host) { host } else { "" }
+}
+
+pub fn url_host(url: str) -> Option<str> {
+    .Some((try http.parse_url(url)).ok()?.host)
+}
+
+/// Refuses before any connection is made; `get_public` then checks where a public name really leads.
+pub fn is_private_host(written: str) -> bool {
+    let host = std.text.lower(written.trim_matches("."))
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    if host.starts_with("[") { return is_private_ip(host.trim_matches("[").trim_matches("]")) }
+    // Single-label names and these suffixes only resolve inside a home network, so a LAN table by name keeps working.
+    let dot = host.rfind(".") ?? return true
+    if [".local", ".home.arpa", ".internal"].any({ s => host.ends_with(s) }) { return true }
+    let last = host[dot + 1..]
+    let number = last.starts_with("0x") || std.bytes.of_str(last).all({ b => std.text.is_ascii_digit(b) })
+    // A resolver also reads 2130706433, 127.1, 0x7f.0.0.1 and 0177.0.0.1 as addresses, so only a plain quad can pass.
+    number && is_private_ip(host)
+}
+
+fn is_private_ip(text: str) -> bool { http.parse_ip(text) is .None || http.is_private(text) }
+
+pub fn join(base: str, ref: str) -> str fails { Error } {
+    if ref.contains("://") { return ref.clone() }
+    let scheme_end = (base.find("://") ?? fail Error.BadUrl) + 3
+    let host_end = base.find_from("/", scheme_end) ?? base.len()
+    if ref.starts_with("/") { return "${base[..host_end]}$ref" }
+    let path = base[..base.find("?") ?? base.len()]
+    path = path[..path.find("#") ?? path.len()]
+    let dir_end = std.num.max(path.rfind("/") ?? host_end, host_end)
+    let rest = ref
+    while rest.starts_with("./") { rest = rest[2..] }
+    "${base[..dir_end]}/$rest"
+}
+
+const QUIET_MS: u64 = 10_000
+/// Far above any room: eight names and a title.
+const MAX_MESSAGE: u64 = 16384
+
+pub struct Socket { priv id: u64 }
+
+pub fn ws_open(url: str, token: str) -> Socket needs { Net } fails { Error } {
+    ws_open_within(url, token, QUIET_MS)?
+}
+
+fn ws_open_within(url: str, token: str, wait_ms: u64) -> Socket needs { Net } fails { Error } {
+    if !url.starts_with("http") || url_host(url).is_none() { fail Error.BadUrl }
+    let id = open("ws${url[4..]}", true)?
+    errdefer Curl.close(id)
+    if std.bytes.of_str(token).contains(0u8) { fail Error.BadUrl }
+    check(Curl.header(id, actuon_client.fs.c_bytes("Authorization: Bearer $token")))?
+    check(Curl.ws_open(id, wait_ms))?
+    Socket { id }
+}
+
+pub fn ws_send(mut ws: Socket, text: str) needs { Net } fails { Error } {
+    check(Curl.ws_send(ws.id, std.bytes.of_str(text), text.len(), QUIET_MS, 0))?
+}
+
+pub fn ws_receive(mut ws: Socket) -> str needs { Net } fails { Error } {
+    ws_receive_within(mut ws, QUIET_MS)?
+}
+
+fn ws_receive_within(mut ws: Socket, wait_ms: u64) -> str needs { Net } fails { Error } {
+    let buf = Vec.zeroed_u8(MAX_MESSAGE)
+    let n = Curl.ws_receive(ws.id, mut buf, MAX_MESSAGE, wait_ms)
+    check(n)?
+    if !std.bytes.is_valid_utf8(buf[..n.to_u64()]) { fail Error.Failed("invalid WebSocket text") }
+    std.text.from_utf8_lossy(buf[..n.to_u64()])
+}
+
+pub fn ws_close(move ws: Socket) needs { Net } {
+    let _ = Curl.ws_send(ws.id, b"\x03\xe8", 2, 1000, 1)
+    Curl.close(ws.id)
+}
+
+/// Plain HTTP past the player's own network: a password or IR token sent there could be read on the way.
+pub fn sends_in_clear(url: str) -> bool {
+    if !std.text.lower(url).starts_with("http://") { return false }
+    !is_private_host(url_host(url) ?? return true)
+}

@@ -1,0 +1,494 @@
+// osu!mania skins. Stable's 480-high space; an image counts 1.6 px per unit, as on lazer's 768-high stage.
+namespace actuon_client.skin_osu
+
+const STAGE_H: f32 = 480.0
+const UNIT: f32 = 1.6
+const MAX_INI: u64 = 4_194_304
+const MAX_IMAGE: u64 = 268_435_456
+
+shareable extern service Stbi {
+    fn info(@ptr bytes: [u8], len: i32, @ptr mut w: [i32], @ptr mut h: [i32], @ptr mut n: [i32]) -> i32 = "stbi_info_from_memory";
+}
+
+pub fn is_ini(path: str) -> bool { std.text.eq_ignore_ascii_case(std.path.file_name(path) ?? "", "skin.ini") }
+
+fn read_ini(path: str) -> str needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let room = MAX_INI
+    actuon_client.skin_files.read_text(path, mut room)?
+}
+
+pub fn has_mania(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(text) = (try read_ini(path)).ok() else { return false }
+    if actuon_client.skin_files.find_ci(text, "[Mania]").is_some() { return true }
+    let walk = actuon_client.skin_files.Walk.new(std.path.parent(path) ?? ".")
+    find_image(mut walk, "mania-note1", true).is_some()
+}
+
+/// Mania repeats its section per key count, and `Keys` may come anywhere in one. The last value of a key wins.
+fn section(text: str, name: str, keys: Option<u8> = .None) -> Map<str, str> {
+    // As osu!, what comes before any header counts as [General].
+    let cur: Option<Map<str, str>> = if name == "General" { .Some(Map.new()) } else { .None }
+    for raw in text.split("\n") {
+        let line = std.text.trim(raw)
+        if line.len() > 1 && line.starts_with("[") && line.ends_with("]") {
+            let same = line[1..line.len() - 1] == name
+            // Only mania repeats a section as a new one.
+            if same && keys.is_none() && cur.is_some() { continue }
+            if cur is .Some(done) { if serves(done, keys) { return done.clone() } }
+            cur = if same { .Some(Map.new()) } else { .None }
+            continue
+        }
+        let body = line[..line.find("//") ?? line.len()]
+        if (try body.find(":")).ok() is .Some(colon) && std.mem.take(mut cur) is .Some(m) {
+            let grown = m
+            grown.insert(std.text.trim(body[..colon]).clone(), std.text.trim(body[colon + 1..]).clone())
+            cur = .Some(grown)
+        }
+    }
+    if cur is .Some(last) && serves(last, keys) { return last.clone() }
+    Map.new()
+}
+
+fn serves(sec: Map<str, str>, keys: Option<u8>) -> bool {
+    let .Some(want) = keys else { return true }
+    (std.num.parse_i64(sec.lookup("Keys") ?? "") ?? -1) == want.to_i64()
+}
+
+fn finite(s: str) -> Option<f32> {
+    let v = (try std.num.parse_f32(s)).ok()?
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+fn number(sec: Map<str, str>, key: str, def: f32) -> f32 { if sec.lookup(key) is .Some(v) { finite(v) ?? def } else { def } }
+
+fn list_at(sec: Map<str, str>, key: str, i: u64, def: f32) -> f32 {
+    let .Some(all) = sec.lookup(key) else { return def }
+    let n: u64 = 0
+    for v in all.split(",") {
+        if n == i { return finite(std.text.trim(v)) ?? 0.0 }
+        n += 1
+    }
+    def
+}
+
+fn flag(sec: Map<str, str>, key: str, def: bool) -> bool { if sec.lookup(key) is .Some(v) { v == "1" } else { def } }
+
+fn colour(sec: Map<str, str>, key: str, def: [f32; 4]) -> [f32; 4] {
+    let .Some(all) = sec.lookup(key) else { return def }
+    let out = [def[0], def[1], def[2], 255.0]
+    let n: u64 = 0
+    for v in all.split(",") {
+        if n == 4 { break }
+        let .Some(x) = finite(std.text.trim(v)) else { return def }
+        out[n] = x
+        n += 1
+    }
+    out
+}
+
+/// Version 2.5 onward; the wiki gives 1.0 for a skin without one.
+fn modern(general: Map<str, str>) -> bool { std.text.eq_ignore_ascii_case(general.lookup("Version") ?? "", "latest") || number(general, "Version", 0.0) >= 2.5 }
+
+struct Found { path: str, scale: f32 }
+
+/// Lazer's lookup order: frame 0 of an animation first, the @2x file before the plain one.
+fn find_image(mut walk: actuon_client.skin_files.Walk, raw: str, animated: bool) -> Option<Found> needs { std.sys.Fs } {
+    let name = actuon_client.skin_files.slashes(raw)
+    if actuon_client.skin_files.outside(name) { return .None }
+    for frame in ["-0", ""] {
+        if !animated && !frame.is_empty() { continue }
+        for scale in [2.0f32, 1.0] {
+            for ext in [".png", ".jpg"] {
+                if walk.find("$name$frame${if scale == 2.0 { "@2x" } else { "" }}$ext") is .Some(path) { return .Some(Found { path, scale }) }
+            }
+        }
+    }
+    .None
+}
+
+fn pixel_size(path: str) -> Option<(f32, f32)> needs { std.sys.Fs, Stbi } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE)).ok()?
+    let (w, h, n) = ([0i32], [0i32], [0i32])
+    if Stbi.info(bytes.view_of(), bytes.len().to_i32(), mut w, mut h, mut n) == 0 || w[0] <= 0 || h[0] <= 0 { return .None }
+    .Some((w[0].to_f32(), h[0].to_f32()))
+}
+
+/// Size as osu! counts it: @2x halved.
+@derive(Copy)
+struct Image { tex: i32, w: f32, h: f32 }
+
+fn Image.src(i: Image) -> actuon_client.skin.Src { actuon_client.skin.Src { tex: i.tex, w: -1, h: -1 } }
+
+const WHITE: [f32; 4] = [255.0; 4]
+
+struct Build {
+    skin: actuon_client.skin.Skin
+    mania: Map<str, str>
+    walk: actuon_client.skin_files.Walk
+    loaded: Map<str, Image> = Map.new()
+}
+
+fn Build.file(mut b: Build, name: str, animated: bool) -> Option<Image> needs { std.sys.Fs, Stbi } {
+    let f = find_image(mut b.walk, name, animated)?
+    if b.loaded.lookup(f.path) is .Some(img) { return .Some(img) }
+    let size = pixel_size(f.path)?
+    let img = Image { tex: b.skin.add_image(.Some(f.path.clone())), w: size.0 / f.scale, h: size.1 / f.scale }
+    b.loaded.insert(f.path.clone(), img)
+    .Some(img)
+}
+
+fn Build.image(mut b: Build, key: str, def: str, animated: bool) -> Option<Image> needs { std.sys.Fs, Stbi } {
+    let name = b.mania.lookup(key) ?? def
+    b.file(name, animated)
+}
+
+fn Build.note_image(mut b: Build, col: u64, suffix: str, kind: str) -> Option<Image> needs { std.sys.Fs, Stbi } { b.image("NoteImage$col$suffix", "mania-note$kind$suffix", true) }
+
+fn at_rest(x: f32, y: f32, w: f32, h: f32, c: [f32; 4] = WHITE) -> Vec<actuon_client.skin.Key> { [actuon_client.skin.Key { x, y, w, h, r: c[0], g: c[1], b: c[2], a: c[3] }] }
+
+fn Build.rect(mut b: Build, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
+    let solid = actuon_client.skin.Color { r: actuon_client.skin.byte(c[0]), g: actuon_client.skin.byte(c[1]), b: actuon_client.skin.byte(c[2]) }
+    b.skin.objects.push(actuon_client.skin.Object { src: solid_src(solid), keys: at_rest(x, y, w, h, c) })
+}
+
+fn solid_src(c: actuon_client.skin.Color) -> actuon_client.skin.Src { actuon_client.skin.Src { solid: .Some(c) } }
+
+fn Build.sprite(mut b: Build, img: Image, x: f32, y: f32, w: f32, h: f32) { b.skin.objects.push(actuon_client.skin.Object { src: img.src(), keys: at_rest(x, y, w, h) }) }
+
+/// LegacyManiaColumnElement: the middle of an odd count is special, the rest alternate from the edges.
+fn column_kind(col: u64, n: u64) -> str { if n % 2 == 1 && col == n / 2 { "S" } else if std.num.min(col, n - 1 - col) % 2 == 0 { "1" } else { "2" } }
+
+/// Double play is two stages, as osu!'s co-op, and each takes its kinds from its own edges.
+fn stage_kind(mode: actuon_core.Mode, col: u64) -> str {
+    let per = (mode.keys() / mode.players()).to_u64()
+    column_kind(col % per, per)
+}
+
+struct Layout { order: Vec<u8>, xs: Vec<f32> = [], ws: Vec<f32> = [], x: f32, w: f32 = 0.0, min_w: f32 = 1e9 }
+
+fn layout_of(mania: Map<str, str>, move order: Vec<u8>) -> Layout {
+    let start = number(mania, "ColumnStart", 136.0)
+    let l = Layout { order, x: start }
+    let x = start
+    for i in 0..l.order.len() {
+        let w = list_at(mania, "ColumnWidth", i, 30.0)
+        l.xs.push(x)
+        l.ws.push(w)
+        l.min_w = std.f32.min(l.min_w, w)
+        x += w
+        if i + 1 < l.order.len() { x += list_at(mania, "ColumnSpacing", i, 0.0) }
+    }
+    l.w = x - start
+    l
+}
+
+fn hit_position(mania: Map<str, str>) -> f32 { std.f32.clamp(number(mania, "HitPosition", 402.0), 240.0, 480.0) }
+
+fn Build.keys(mut b: Build, mode: actuon_core.Mode, l: Layout) needs { std.sys.Fs, Stbi } {
+    for i in 0..l.order.len() {
+        let kind = stage_kind(mode, i)
+        let held = actuon_client.skin.KEY_HELD + actuon_client.skin.lane_timer(mode, l.order[i])
+        for down in [false, true] {
+            let suffix = if down { "D" } else { "" }
+            let .Some(img) = b.image("KeyImage$i$suffix", "mania-key$kind$suffix", false) else { continue }
+            let h = img.h / UNIT
+            b.skin.objects.push(actuon_client.skin.Object { src: img.src(), ops: [if down { held } else { 0 - held }], keys: at_rest(l.xs[i], STAGE_H - h, l.ws[i], h) })
+        }
+    }
+}
+
+fn src_or(img: Option<Image>, c: actuon_client.skin.Color) -> actuon_client.skin.Src { if img is .Some(i) { i.src() } else { solid_src(c) } }
+
+fn Build.notes(mut b: Build, general: Map<str, str>, mode: actuon_core.Mode, l: Layout) needs { std.sys.Fs, Stbi } {
+    let hit = hit_position(b.mania)
+    let given = number(b.mania, "WidthForNoteHeightScale", 0.0)
+    let scale_w = if given > 0.0 { given } else { l.min_w }
+    b.skin.notes.ln_end_flip = modern(general)
+    b.skin.notes.ln_osu = true
+    // LegacyManiaSkinDecoder takes any number; only 0 stretches, and it is what a skin before 2.5 gets by default.
+    let stretches = if b.mania.lookup("NoteBodyStyle") is .Some(v) { v == "0" } else { !modern(general) }
+    b.skin.notes.ln_body_span = if stretches { 0.0 } else { 32800.0 / UNIT }
+    for i in 0..l.order.len() {
+        let kind = stage_kind(mode, i)
+        let note = b.note_image(i, "", kind)
+        let head = b.note_image(i, "H", kind)
+        if head.is_none() { head = note }
+        let tail = b.note_image(i, "T", kind)
+        if tail.is_none() { tail = head }
+        let body = b.note_image(i, "L", kind)
+        // A missing image takes the built-in play screen's colour for the lane; a body is darker so the head and tail stand out.
+        let c = actuon_client.skin.note_color(mode, l.order[i])
+        let shape = if note.is_some() { note } else { head }
+        let h = if shape is .Some(x) { x.h * scale_w / x.w } else { l.ws[i] / 3.0 }
+        b.skin.notes.lanes[l.order[i].to_u64()] = actuon_client.skin.LaneArt {
+            note: src_or(note, c),
+            ln_start: src_or(head, c),
+            ln_end: src_or(tail, c),
+            ln_body: src_or(body, c.dimmed()),
+            // osu! has no mines; these must still show.
+            mine: solid_src(actuon_client.skin.DANGER),
+            place: .Some(actuon_client.skin.Rect { x: l.xs[i], y: hit, w: l.ws[i], h }),
+        }
+    }
+}
+
+/// Time, scale and alpha. LegacyManiaJudgementPiece: a miss shrinks, others pulse, and both fade over 220 ms.
+const MISS_STEPS: [(i32, f32, f32); 5] = [(0, 1.2, 0.0), (20, 1.16, 255.0), (100, 1.0, 255.0), (180, 1.0, 255.0), (220, 1.0, 0.0)]
+const HIT_STEPS: [(i32, f32, f32); 7] = [(0, 0.8, 0.0), (20, 0.9, 255.0), (40, 1.0, 255.0), (41, 0.85, 255.0), (80, 0.7, 255.0), (180, 0.7, 255.0), (220, 0.4, 0.0)]
+
+fn judge_keys(img: Image, cx: f32, cy: f32, steps: [(i32, f32, f32)]) -> Vec<actuon_client.skin.Key> {
+    let out: Vec<actuon_client.skin.Key> = []
+    for s in steps {
+        let (w, h) = (img.w / UNIT * s.1, img.h / UNIT * s.1)
+        out.push(actuon_client.skin.Key { time: s.0, x: cx - w / 2.0, y: cy - h / 2.0, w, h, a: s.2 })
+    }
+    out
+}
+
+fn Build.judge(mut b: Build, l: Layout) needs { std.sys.Fs, Stbi } {
+    let cx = l.x + l.w / 2.0
+    let cy = number(b.mania, "ScorePosition", 300.0)
+    let images: Vec<actuon_client.skin.Object> = []
+    // PG, GR, GD, BD, then PR and empty POOR, which osu! has no word for, both as its miss.
+    for name in ["Hit300g", "Hit300", "Hit200", "Hit100", "Hit0", "Hit0"] {
+        let o = actuon_client.skin.Object { timer: 46, loop_ms: -1 }
+        if b.image(name, "mania-${std.text.ascii_lower_str(name)}", true) is .Some(img) {
+            o.src = img.src()
+            o.keys = if name == "Hit0" { judge_keys(img, cx, cy, MISS_STEPS) } else { judge_keys(img, cx, cy, HIT_STEPS) }
+        }
+        images.push(o)
+    }
+    b.skin.objects.push(actuon_client.skin.Object { kind: .Judge, judge_images: images })
+}
+
+/// `w` and `h` are the reference digit's; `ws` gives every digit's width over its.
+struct Font { digits: Vec<actuon_client.skin.Src>, ws: Vec<f32>, w: f32, h: f32 }
+
+/// A skin font is one file per digit. Lazer sizes fixed width text by the 5.
+fn Build.font(mut b: Build, prefix: str, reference: u64) -> Option<Font> needs { std.sys.Fs, Stbi } {
+    let images: Vec<Image> = []
+    for i in 0..10u64 { images.push(b.file("$prefix-$i", false)?) }
+    let of = images[reference]
+    let digits: Vec<actuon_client.skin.Src> = []
+    let ws: Vec<f32> = []
+    for img in images {
+        digits.push(img.src())
+        ws.push(img.w / of.w)
+    }
+    .Some(Font { digits, ws, w: of.w, h: of.h })
+}
+
+fn Font.number(f: Font, ref: i32, digits: i32, gap: f32, move keys: Vec<actuon_client.skin.Key>) -> actuon_client.skin.Object {
+    actuon_client.skin.Object { kind: .Number, ref, digits, digit_gap: gap, digit_srcs: f.digits.clone(), digit_ws: f.ws.clone(), keys }
+}
+
+fn Build.combo(mut b: Build, fonts: Map<str, str>, l: Layout) needs { std.sys.Fs, Stbi } {
+    let .Some(font) = b.font(fonts.lookup("ComboPrefix") ?? "score", 0) else { return }
+    let (w, h) = (font.w / UNIT, font.h / UNIT)
+    let gap = number(fonts, "ComboOverlap", 0.0) / UNIT
+    let x = l.x + l.w / 2.0 - (w - gap) * 3.0
+    let o = font.number(104, 6, gap, at_rest(x, number(b.mania, "ComboPosition", 111.0) - h / 2.0, w, h))
+    o.align = 2
+    o.ops = [actuon_client.skin.COMBO_ON]
+    b.skin.objects.push(o)
+}
+
+/// The score shown is the EX score. Lazer's score and accuracy are fixed width, its combo not.
+fn Build.score(mut b: Build, fonts: Map<str, str>) needs { std.sys.Fs, Stbi } {
+    let prefix = fonts.lookup("ScorePrefix") ?? "score"
+    let overlap = number(fonts, "ScoreOverlap", 0.0)
+    let .Some(font) = b.font(prefix, 5) else { return }
+    let scale: f32 = 0.96 / UNIT
+    let (w, h, gap) = (font.w * scale, font.h * scale, overlap * scale)
+    let score = font.number(71, 8, gap, at_rest(b.skin.w - 10.0 / UNIT - w - (w - gap) * 7.0, 0.0, w, h))
+    score.digit_cells = true
+    score.zero_pad = true
+    b.skin.objects.push(score)
+    b.accuracy(font, prefix, overlap, h + 9.0 / UNIT)
+}
+
+fn Build.accuracy(mut b: Build, font: Font, prefix: str, overlap: f32, y: f32) needs { std.sys.Fs, Stbi } {
+    let scale: f32 = 0.6 * 0.96 / UNIT
+    let (w, h, gap) = (font.w * scale, font.h * scale, overlap * scale)
+    let right = b.skin.w - 17.0 / UNIT
+    if b.file("$prefix-percent", false) is .Some(img) {
+        right -= img.w * scale
+        b.sprite(img, right, y, img.w * scale, img.h * scale)
+        right += gap
+    }
+    right -= w * 2.0 - gap
+    let part = font.number(actuon_client.skin.ACC_FRAC, 2, gap, at_rest(right, y, w, h))
+    part.digit_cells = true
+    part.zero_pad = true
+    b.skin.objects.push(part)
+    if b.file("$prefix-dot", false) is .Some(img) {
+        right -= img.w * scale - gap
+        b.sprite(img, right, y, img.w * scale, img.h * scale)
+    }
+    right -= (w - gap) * 3.0
+    let whole = font.number(actuon_client.skin.ACC_WHOLE, 3, gap, at_rest(right, y, w, h))
+    whole.digit_cells = true
+    b.skin.objects.push(whole)
+}
+
+/// A marker image makes it LegacyHealthDisplay's new style, placed a little differently.
+fn Build.gauge(mut b: Build, conf: actuon_client.skin_files.Conf) needs { std.sys.Fs, Stbi } {
+    let .Some(bg) = b.file("scorebar-bg", false) else { return }
+    b.sprite(bg, 0.0, 0.0, bg.w / UNIT, bg.h / UNIT)
+    let marker = b.file("scorebar-marker", false)
+    let fresh = marker.is_some()
+    let (fx, fy): (f32, f32) = if fresh { (7.5, 7.8) } else { (3.0, 10.0) }
+    let .Some(fill) = b.file("scorebar-colour", true) else { return }
+    let (fw, fh) = (fill.w / UNIT, fill.h / UNIT)
+    b.skin.objects.push(actuon_client.skin.Object { kind: .Graph, ref: actuon_client.skin.GAUGE_VALUE, gauge_tint: gauge_color_on(conf), src: fill.src(), keys: at_rest(fx, fy, fw, fh) })
+    if !fresh { marker = b.file("scorebar-ki", false) }
+    let .Some(m) = marker else { return }
+    let (mw, mh) = (m.w / UNIT, m.h / UNIT)
+    let my = if fresh { fy + fh / 2.0 } else { fy }
+    b.skin.objects.push(actuon_client.skin.Object { kind: .Slider, ref: actuon_client.skin.GAUGE_VALUE, dir: 1, range: fw, src: m.src(), keys: at_rest(fx - mw / 2.0, my - mh / 2.0, mw, mh) })
+}
+
+fn light_scale(mania: Map<str, str>, general: Map<str, str>, key: str, col: u64, col_w: f32) -> f32 {
+    if !modern(general) { return 1.0 }
+    let given = list_at(mania, key, col, 0.0)
+    (if given != 0.0 { given } else { col_w }) / 30.0
+}
+
+fn Build.lighting(mut b: Build, general: Map<str, str>, mode: actuon_core.Mode, l: Layout) needs { std.sys.Fs, Stbi } {
+    let hit = hit_position(b.mania)
+    let normal = b.image("LightingN", "lightingN", true)
+    let long = b.image("LightingL", "lightingL", true)
+    for i in 0..l.order.len() {
+        let code = actuon_client.skin.lane_timer(mode, l.order[i])
+        let cx = l.xs[i] + l.ws[i] / 2.0
+        if normal is .Some(img) {
+            let s = light_scale(b.mania, general, "LightingNWidth", i, l.ws[i])
+            let (w, h) = (img.w * s / UNIT, img.h * s / UNIT)
+            let shown = actuon_client.skin.Key { time: 80, x: cx - w / 2.0, y: hit - h / 2.0, w, h }
+            b.skin.objects.push(actuon_client.skin.Object {
+                src: img.src(),
+                blend: 2,
+                timer: 50 + code,
+                loop_ms: -1,
+                keys: [actuon_client.skin.Key { time: 0, a: 0.0, ..shown }, shown, actuon_client.skin.Key { time: 200, a: 0.0, ..shown }],
+            })
+        }
+        if long is .Some(img) {
+            let s = light_scale(b.mania, general, "LightingLWidth", i, l.ws[i])
+            let (w, h) = (img.w * s / UNIT, img.h * s / UNIT)
+            b.skin.objects.push(actuon_client.skin.Object { src: img.src(), blend: 2, timer: 70 + code, keys: at_rest(cx - w / 2.0, hit - h / 2.0, w, h) })
+        }
+    }
+}
+
+pub const BGA_STRETCH: str = "BGA stretch"
+pub const GAUGE_COLOR: str = "Gauge color"
+pub const BGA_DIM: str = "BGA dim"
+pub const SCRATCH_SIDE: str = "Scratch side"
+
+fn chooser(name: str, move choices: Vec<str>, def: str) -> actuon_client.skin_files.Choice { actuon_client.skin_files.Choice { kind: .Property, name: name.clone(), choices, def: def.clone() } }
+
+fn dims() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..11u64 { out.push("${i * 10}%") }
+    out
+}
+
+pub fn scratch_side_choice() -> actuon_client.skin_files.Choice { chooser(SCRATCH_SIDE, ["Left", "Right"], "Left") }
+
+/// What every osu! skin lets the player choose.
+pub fn choices() -> Vec<actuon_client.skin_files.Choice> {
+    [chooser(BGA_STRETCH, ["Fit", "Fill", "Stretch"], "Fit"), chooser(BGA_DIM, dims(), "0%"), chooser(GAUGE_COLOR, ["On", "Off"], "On")]
+}
+
+pub fn scratch_right(conf: actuon_client.skin_files.Conf) -> bool { (conf.property.lookup(SCRATCH_SIDE) ?? "") == "Right" }
+
+fn gauge_color_on(conf: actuon_client.skin_files.Conf) -> bool { (conf.property.lookup(GAUGE_COLOR) ?? "") != "Off" }
+
+/// The types of actuon_client.skin.fit: keep the shape and fit inside, keep it and crop, or fill the screen out of shape.
+fn stretch_of(conf: actuon_client.skin_files.Conf) -> i32 {
+    match conf.property.lookup(BGA_STRETCH) ?? "" {
+        "Fill" => 3,
+        "Stretch" => 0,
+        _ => 1,
+    }
+}
+
+fn dim_alpha(conf: actuon_client.skin_files.Conf) -> f32 {
+    let pick = conf.property.lookup(BGA_DIM) ?? ""
+    let all = dims()
+    for i in 0..all.len() { if all[i] == pick { return i.to_f32() * 25.5 } }
+    0.0
+}
+
+fn Build.columns(mut b: Build, mode: actuon_core.Mode, l: Layout) needs { std.sys.Fs, Stbi } {
+    let light = b.image("StageLight", "mania-stage-light", true)
+    let light_y = number(b.mania, "LightPosition", 413.0)
+    let hit = hit_position(b.mania)
+    let n = l.order.len()
+    for i in 0..n {
+        let back = colour(b.mania, "Colour${i + 1}", [0.0, 0.0, 0.0, 255.0])
+        b.rect(l.xs[i], 0.0, l.ws[i], STAGE_H, back)
+        let .Some(img) = light else { continue }
+        let tint = colour(b.mania, "ColourLight${i + 1}", WHITE)
+        let h = img.h / UNIT
+        b.skin.objects.push(actuon_client.skin.Object { src: img.src(), timer: 100 + actuon_client.skin.lane_timer(mode, l.order[i]), keys: at_rest(l.xs[i], light_y - h, l.ws[i], h, tint) })
+    }
+    let line = colour(b.mania, "ColourColumnLine", WHITE)
+    for i in 0..n + 1 {
+        let w = list_at(b.mania, "ColumnLineWidth", i, 2.0) * 0.74 / UNIT
+        if w <= 0.0 { continue }
+        let x = if i < n { l.xs[i] } else { l.x + l.w }
+        b.rect(x - w / 2.0, 0.0, w, hit, line)
+    }
+}
+
+fn Build.stage(mut b: Build, mode: actuon_core.Mode, l: Layout, conf: actuon_client.skin_files.Conf) needs { std.sys.Fs, Stbi } {
+    let w = b.skin.w
+    b.skin.objects.push(actuon_client.skin.Object { kind: .Bga, stretch: stretch_of(conf), keys: at_rest(0.0, 0.0, w, STAGE_H) })
+    let dim = dim_alpha(conf)
+    if dim > 0.0 { b.rect(0.0, 0.0, w, STAGE_H, [0.0, 0.0, 0.0, dim]) }
+    if b.image("StageLeft", "mania-stage-left", true) is .Some(img) { b.sprite(img, l.x - img.w / UNIT, 0.0, img.w / UNIT, STAGE_H) }
+    if b.image("StageRight", "mania-stage-right", true) is .Some(img) { b.sprite(img, l.x + l.w, 0.0, img.w / UNIT, STAGE_H) }
+    b.columns(mode, l)
+    let hit = hit_position(b.mania)
+    if b.image("StageHint", "mania-stage-hint", false) is .Some(img) {
+        // LegacyHitTarget's height scale, centred on the hit line.
+        let h = img.h * 0.9 * 1.6025 / UNIT
+        b.sprite(img, l.x, hit - h / 2.0, l.w, h)
+    }
+    if flag(b.mania, "JudgementLine", true) {
+        let line = colour(b.mania, "ColourJudgementLine", WHITE)
+        b.rect(l.x, hit, l.w, 1.0 / UNIT, line)
+    }
+    if b.image("StageBottom", "mania-stage-bottom", true) is .Some(img) { b.sprite(img, l.x + l.w / 2.0 - img.w / 2.0, STAGE_H - img.h, img.w, img.h) }
+}
+
+/// `aspect` is the window's width over height. Narrower than 4:3 squashes instead, as the stage is placed from the left and would fall off the right.
+pub fn canvas_width(aspect: f32) -> f32 { STAGE_H * std.f32.max(aspect, 4.0 / 3.0) }
+
+/// A key count the ini has no section for takes every default, as in lazer.
+pub fn load(from: actuon_client.skin.Load) -> actuon_client.skin.Skin needs { std.sys.Fs, Stbi } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let text = read_ini(from.path)?
+    let general = section(text, "General")
+    let fonts = section(text, "Fonts")
+    let b = Build {
+        skin: actuon_client.skin.Skin { w: canvas_width(from.aspect), h: STAGE_H, plain_loading: true },
+        mania: section(text, "Mania", .Some(from.mode.keys())),
+        walk: actuon_client.skin_files.Walk.new(std.path.parent(from.path) ?? "."),
+    }
+    let l = layout_of(b.mania, actuon_client.scroll.lane_order(from.mode, scratch_right(from.conf)))
+    b.stage(from.mode, l, from.conf)
+    let keys_under = flag(b.mania, "KeysUnderNotes", false)
+    if keys_under { b.keys(from.mode, l) }
+    b.notes(general, from.mode, l)
+    b.skin.objects.push(actuon_client.skin.Object { kind: .Notes })
+    if !keys_under { b.keys(from.mode, l) }
+    b.lighting(general, from.mode, l)
+    b.judge(l)
+    b.combo(fonts, l)
+    b.score(fonts)
+    b.gauge(from.conf)
+    let Build { skin, .. } = move b
+    skin
+}

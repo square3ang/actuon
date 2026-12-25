@@ -1,0 +1,62 @@
+namespace actuon_tools.release_sign
+
+/// From the Zig release_sign, whose keys and installed public keys stay in use.
+const ZIG_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+const ZIG_SIG: str = "935b7f3e280c183fdfdca7ea8453df76508bbc27a003cc3bed9ce46537d3ce28bdcc8fdf18042b280e94c32306618a79792dba0eab18612133b8d3e80b15cc00"
+
+fn unhex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text)?
+    out
+}
+
+test "signatures match the Zig tool's and are never signed themselves" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sign")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let key = tmp.join("key")?
+        let asset = tmp.join("a.zip")?
+        std.sys.Fs.write(key, unhex(ZIG_KEY)?)?
+        std.sys.write_text(asset, "asset bytes")?
+        sign_assets(key, "v1.2.3", [asset.clone(), "$asset.sig"])?
+        assert std.enc.hex_str(std.sys.Fs.read("$asset.sig")?) == ZIG_SIG
+        assert !std.sys.Fs.exists("$asset.sig.sig")?
+        assert (try { sign_assets(key, "1.2.3", [asset.clone()])?; false } catch { std.Malformed { .. } => true, _ => ? })
+    }
+}
+
+test "a damaged key signs nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sign")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let key = tmp.join("key")?
+        let asset = tmp.join("a.zip")?
+        std.sys.write_text(asset, "asset bytes")?
+        let bytes = unhex(ZIG_KEY)?
+        bytes[40] = bytes[40] ^ 1
+        for bad in [bytes.clone(), bytes.slice(0, 32)] {
+            std.sys.Fs.write(key, bad)?
+            assert (try { sign_assets(key, "v1.2.3", [asset.clone()])?; false } catch { BadSecretKey {} => true, _ => ? })
+        }
+        assert !std.sys.Fs.exists("$asset.sig")?
+    }
+}
+
+test "keygen writes a private key once and it signs for its public key" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("keygen")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let key = tmp.join("key")?
+        let asset = tmp.join("a.zip")?
+        std.sys.write_text(asset, "asset bytes")?
+        let public = keygen(key)?
+        let bytes = std.sys.Fs.read(key)?
+        assert std.enc.hex_str(bytes[32..64]) == public
+        assert std.sys.Fs.stat(key)?.mode & 0x1ff == 0x180
+        sign_assets(key, "v1.2.3", [asset.clone()])?
+        let text = actuon_core.release_sig.message("v1.2.3/a.zip", std.crypto.sha256("asset bytes"))
+        assert std.crypto.ed25519_verify_bytes(std.crypto.ed25519_public_slice(bytes[0..32]), text, std.sys.Fs.read("$asset.sig")?) == .Valid
+        assert (try { let _ = keygen(key)?; false } catch { std.sys.IoError { kind, .. } => kind is .Exists, _ => ? })
+        assert std.sys.Fs.read(key)? == bytes
+    }
+}

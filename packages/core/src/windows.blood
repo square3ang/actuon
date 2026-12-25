@@ -1,0 +1,53 @@
+// LR2 judge windows [late, early] in µs of note - input time, ported from lr2oraja-endlessdream's JudgeProperty (GPLv3).
+namespace actuon_core
+
+pub const NOTE_WINDOWS: [[i64; 2]; 5] = [[-21000, 21000], [-60000, 60000], [-120000, 120000], [-200000, 200000], [0, 1000000]]
+pub const LN_END_WINDOWS: [[i64; 2]; 4] = [[-120000, 120000], [-120000, 120000], [-120000, 120000], [-200000, 200000]]
+
+const WINDOW_SCALING: [[i64; 5]; 4] = [
+    [0, 0, 0, 0, 0],
+    [0, 8000, 15000, 18000, 21000],
+    [0, 24000, 30000, 40000, 60000],
+    [0, 40000, 60000, 100000, 120000],
+]
+
+fn scale_window(base_in: i64, judgerank: i64) -> i64 {
+    let base = base_in.abs()
+    let sign: i64 = if base_in < 0 { -1 } else { 1 }
+    if judgerank >= 100 { return sign * base * judgerank / 100 }
+    let ji = (judgerank / 25).to_u64()
+    let s: u64 = 0
+    while s < 4 && base >= WINDOW_SCALING[s][4] { s += 1 }
+    let d: i64 = 0
+    let x1: i64 = 0
+    let x2: i64 = 0
+    if s < 4 {
+        let low = WINDOW_SCALING[s - 1]
+        let high = WINDOW_SCALING[s]
+        let n = base - low[4]
+        d = high[4] - low[4]
+        x1 = d * low[ji] + n * (high[ji] - low[ji])
+        x2 = d * low[ji + 1] + n * (high[ji + 1] - low[ji + 1])
+    } else {
+        d = WINDOW_SCALING[3][4]
+        x1 = base * WINDOW_SCALING[3][ji]
+        x2 = base * WINDOW_SCALING[3][ji + 1]
+    }
+    sign * (x1 + (judgerank - ji.to_i64() * 25) * (x2 - x1) / 25) / d
+}
+
+pub fn scale_windows(base: [[i64; 2]], judgerank: i32) -> Vec<[i64; 2]> {
+    let judge = base.to_vec()
+    let rank = std.num.max<i64>(judgerank.to_i64(), 0)
+    for i in 0..3u64 {
+        for j in 0..2u64 { judge[i][j] = scale_window(base[i][j], rank) }
+    }
+    for k in 0..3u64 {
+        let i = 2 - k
+        for j in 0..2u64 {
+            let next = judge[i + 1][j]
+            if judge[i][j].abs() > next.abs() { judge[i][j] = next }
+        }
+    }
+    judge
+}

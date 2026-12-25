@@ -1,0 +1,92 @@
+namespace actuon_client.decode
+
+/// A PCM WAV header for `data` bytes of sound.
+priv fn wav_header(channels: u16, rate: u32, bits: u16, data: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let block = channels.to_u32() * (bits / 8).to_u32()
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(36 + data)
+    out.push_bytes(b"WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(channels)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * block)
+    out.push_u16_le(block.to_u16())
+    out.push_u16_le(bits)
+    out.push_bytes(b"data")
+    out.push_u32_le(data)
+    out
+}
+
+/// 2000 mono frames at `rate`, a sawtooth.
+priv fn saw(rate: u32) -> Vec<u8> {
+    let out = wav_header(1, rate, 16, 4000)
+    for k in 0..2000 {
+        let k: u64 = k
+        out.push_u16_le((k * 97 % 20000).to_u16() - 0)
+    }
+    out
+}
+
+priv fn error_of(bytes: [u8], name: str, canceled: bool) -> Option<DecodeError> needs { Decoders } {
+    match try decode(bytes, name, 48000, Atomic.new(canceled)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "a sound longer than any song is refused, and a canceled decode stops" {
+    provide { std.sys.Host, Decoders } {
+        let tone = std.sys.Fs.read("tests/audio/short_tone.flac")?
+        assert decode(tone, "short_tone.flac", 48000, Atomic.new(false))?.frames() == 48000
+        assert error_of(tone, "short_tone.flac", true) == .Some(DecodeError.Canceled)
+        // 30.5 minutes of silence in 9 KB.
+        let long = std.sys.Fs.read("tests/audio/long_silence.flac")?
+        assert error_of(long, "long_silence.flac", false) == .Some(DecodeError.Undecodable)
+    }
+}
+
+test "a WAV keeps its duration through the resampler" {
+    provide { Decoders } {
+        let wav = saw(8000)
+        assert decode(wav, "x.wav", 48000, Atomic.new(false))?.frames() == 12000
+        assert length_us(wav) == .Some(250000i64)
+        assert length_us(b"not audio") == .None
+        assert error_of(saw(1), "x.wav", false) == .Some(DecodeError.Undecodable)
+        assert error_of(wav_header(65535, 48000, 8, 0), "x.wav", false) == .Some(DecodeError.Undecodable)
+    }
+}
+
+test "an Ogg's length comes from its last page" {
+    provide { Decoders } {
+        let ogg = Vec.zeroed_u8(58)
+        ogg.copy_from_slice(0, b"OggS", 0, 4)
+        ogg[26] = 1
+        ogg.copy_from_slice(28, b"\x01vorbis", 0, 7)
+        ogg.put_u32_le(40, 44100)
+        ogg.copy_from_slice(44, b"OggS", 0, 4)
+        ogg.put_u64_le(50, 88200)
+        assert length_us(ogg) == .Some(2000000i64)
+        assert length_us(ogg.view_of()[0..40]) == .None
+    }
+}
+
+test "a decoded span matches the same part of the whole sound" {
+    provide { std.sys.Host, Decoders } {
+        let wav = saw(8000)
+        let whole = decode(wav, "x.wav", 8000, Atomic.new(false))?
+        let part = decode_span(wav, "x.wav", 8000, 100000, 100000)?
+        assert part.data.view_of() == whole.data.view_of()[1600..3200]
+
+        let tone = std.sys.Fs.read("tests/audio/short_tone.flac")?
+        assert length_us(tone) == .Some(1000000i64)
+        let full = decode(tone, "t.flac", 48000, Atomic.new(false))?
+        let span = decode_span(tone, "t.flac", 48000, 250000, 500000)?
+        assert span.frames() == 24000
+        // The edges differ, as a span clamps where the whole sound has neighbours.
+        let worst: f32 = 0.0
+        for f in 16..span.frames() - 16 { worst = std.f32.max(worst, (span.data[f * 2] - full.data[(12000 + f) * 2]).abs()) }
+        assert worst < 0.00001
+    }
+}

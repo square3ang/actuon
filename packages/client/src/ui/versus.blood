@@ -1,0 +1,502 @@
+// Versus rounds: a private room, its lounge, and the score board over play and the result.
+namespace actuon_client.ui
+
+/// How long the result waits for scores that may never come, from a player who quit or was refused.
+const WINNER_WAIT_MS: u64 = 30_000
+
+struct VersusState {
+    /// The main loop holds the room itself and copies `view` out of it each frame.
+    in_room: bool = false
+    view: actuon_client.room.View = actuon_client.room.View {}
+    /// The lounge's cursor is on joining, not creating.
+    join_row: bool = false
+    joining: bool = false
+    picking: bool = false
+    played_round: u32 = 0
+    chart: Option<actuon_client.db.Song> = .None
+    /// `.None` looks the room's chart up again.
+    chart_checked: Option<str> = .None
+    /// From loading to the result screen.
+    in_round: bool = false
+    /// Kept here because the view's clock moves as soon as the host starts another round.
+    start_ms: u64 = 0
+    result_at: u64 = 0
+    message: str = ""
+    report: actuon_client.room.Report = actuon_client.room.Report {}
+}
+
+/// The clock a room's start is given in.
+fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn App.leave_room(mut a: App) {
+    a.wishes.push(.LeaveRoom)
+    a.versus = VersusState {}
+    a.skin_state.versus = []
+}
+
+fn App.create_room(mut a: App) {
+    // With nothing selected the room opens without a chart, and the host picks one inside it.
+    let (sha256, title) = if a.sel.song() is .Some(s) { (s.sha256.clone(), s.title.clone()) } else { ("", "") }
+    a.versus.message = ""
+    a.versus.in_room = true
+    a.versus.view = actuon_client.room.View {}
+    a.wishes.push(.CreateRoom { sha256, title })
+}
+
+fn App.join_room(mut a: App) needs { Window } {
+    a.stop_text()
+    a.versus.joining = false
+    a.versus.message = ""
+    if !actuon_client.room.is_code(a.text) {
+        a.versus.message = a.g.tr("No room has that code")
+        return
+    }
+    a.versus.in_room = true
+    a.versus.view = actuon_client.room.View {}
+    a.wishes.push(.JoinRoom(a.text.clone()))
+}
+
+/// Makes a chart the room's, unless it already is.
+fn App.offer_chart(mut a: App, song: actuon_client.db.Song) {
+    if a.versus.in_room && a.versus.view.host && song.sha256 != a.versus.view.sha256 { a.wishes.push(.RoomChart { sha256: song.sha256.clone(), title: song.title.clone() }) }
+}
+
+fn App.open_versus(mut a: App) {
+    if !a.signed_in() {
+        a.sel.status = a.g.tr("Sign in to IR first")
+        return
+    }
+    a.sfx(.Confirm)
+    a.scene = .Versus
+    a.versus.picking = false
+    if a.sel.song() is .Some(song) { a.offer_chart(song) }
+}
+
+fn App.pick_chart(mut a: App, song: actuon_client.db.Song) {
+    a.offer_chart(song)
+    a.sfx(.Confirm)
+    a.stop_picking()
+}
+
+fn App.stop_picking(mut a: App) {
+    a.versus.picking = false
+    a.sel.status = ""
+    a.scene = .Versus
+}
+
+fn App.key_versus(mut a: App, sc: u32) needs { Window } {
+    let joined = a.versus.in_room && a.versus.view.status is .Joined
+    let hosting = joined && a.versus.view.host
+    match sc {
+        KEY_ESCAPE => a.sfx(.Back),
+        KEY_RETURN => if !a.versus.in_room || hosting { a.sfx(.Confirm) },
+        KEY_TAB => if hosting { a.sfx(.Confirm) },
+        KEY_L => if joined { a.sfx(.Adjust) },
+        _ => {},
+    }
+    if a.versus.joining {
+        match sc {
+            KEY_RETURN => a.join_room(),
+            KEY_ESCAPE => {
+                a.stop_text()
+                a.versus.joining = false
+            },
+            KEY_BACKSPACE => a.backspace(),
+            _ => {},
+        }
+        return
+    }
+    if !a.versus.in_room { return a.key_lounge(sc) }
+    // A refused or lost room leaves the same way, back to the lounge.
+    if sc == KEY_ESCAPE { return a.leave_room() }
+    if !joined { return }
+    match sc {
+        KEY_TAB => if hosting {
+            a.versus.picking = true
+            a.sel.status = a.g.tr("Open a chart to play it in the room. Esc goes back to the room.")
+            a.scene = .Select
+        },
+        KEY_RETURN => if hosting { a.wishes.push(.StartRoom) },
+        KEY_L => a.cfg.versus_panel_left = !a.cfg.versus_panel_left,
+        _ => {},
+    }
+}
+
+fn App.key_lounge(mut a: App, sc: u32) needs { Window } {
+    match sc {
+        KEY_ESCAPE => a.scene = .Select,
+        KEY_UP | KEY_DOWN => {
+            a.sfx(.Move)
+            a.versus.join_row = !a.versus.join_row
+        },
+        // Not a letter key: its own press would land in the code.
+        KEY_RETURN => if a.versus.join_row {
+            a.versus.joining = true
+            a.start_text("")
+        } else { a.create_room() },
+        _ => {},
+    }
+}
+
+fn App.find_room_chart(mut a: App) needs { actuon_client.db.Access } {
+    let sha = a.versus.view.sha256.clone()
+    if a.versus.chart_checked == .Some(sha.clone()) { return }
+    a.versus.chart_checked = .Some(sha.clone())
+    a.versus.chart = (try find_song(a.db, "sha256", sha)).ok() ?? .None
+}
+
+/// Runs every frame on every screen, after the loop copied the room's view.
+fn App.tick_versus(mut a: App) needs { Ui } {
+    if !a.versus.in_room { return }
+    a.find_room_chart()
+    // Not the room's round: one skipped here must not take the last round's score, or a song played alone.
+    a.versus.report.round = a.versus.played_round
+    a.versus.report.has_chart = a.versus.chart.is_some()
+    if a.versus.in_round {
+        a.skin_state.versus = a.versus.view.players.clone()
+        if a.scene is .Play {
+            a.versus.report.ex = a.now.snap.score.ex_score()
+            a.versus.report.judged = a.now.snap.score.passed
+            a.versus.report.gauge = a.now.snap.gauge
+        }
+        a.versus.report.done = a.scene is .Result
+        if a.scene is .Result && a.versus.result_at == 0 { a.versus.result_at = clock_ms() }
+    }
+    if !(a.scene is .Select | .Versus) { return }
+    // The result screen leaves for song select, and a round ends back in its room.
+    if a.versus.in_round {
+        a.versus.in_round = false
+        a.scene = .Versus
+    }
+    let round = a.versus.view.start_round
+    if round != 0 && round != a.versus.played_round { a.start_round() }
+}
+
+/// The song takes the keyboard from whatever was open over song select.
+fn App.close_over_select(mut a: App) needs { Window } {
+    a.practice.open = false
+    a.sel.searching = false
+    a.versus.picking = false
+    a.stop_text()
+}
+
+fn App.start_round(mut a: App) needs { Ui } {
+    a.versus.played_round = a.versus.view.start_round
+    a.versus.report = actuon_client.room.Report {}
+    a.versus.message = ""
+    if clock_ms() >= a.versus.view.start_ms {
+        a.versus.message = a.g.tr("That round has already started")
+        return
+    }
+    let .Some(song) = a.versus.chart else {
+        a.versus.message = a.g.tr("You do not have this chart")
+        return
+    }
+    a.versus.in_round = true
+    a.versus.start_ms = a.versus.view.start_ms
+    a.versus.result_at = 0
+    a.close_over_select()
+    a.start_versus(song, a.versus.view.seed)
+}
+
+/// How far past the room's start a load ended: the song begins there, level with the others.
+fn VersusState.late_us(v: VersusState, now: u64) -> i64 { if v.in_round { now.saturating_sub(v.start_ms).to_i64() * 1000 } else { 0 } }
+
+fn opponent(v: actuon_client.room.View) -> Option<actuon_client.room.Player> {
+    let best: Option<actuon_client.room.Player> = .None
+    for p in v.players {
+        if p.you { continue }
+        if best is .Some(b) && p.ex <= b.ex { continue }
+        best = .Some(p.clone())
+    }
+    best
+}
+
+fn shows_number(skin: actuon_client.skin.Skin, wanted: |i32| -> bool) -> bool {
+    for o in skin.objects { if o.kind is .Number && wanted(o.ref) { return true } }
+    false
+}
+
+/// A skin that reads the versus numbers draws the board itself.
+fn skin_draws_board(skin: actuon_client.skin.Skin) -> bool {
+    shows_number(skin, { ref => ref >= actuon_client.skin.VERSUS_EX && ref < actuon_client.skin.VERSUS_EX + actuon_client.skin.VERSUS_SEATS })
+}
+
+/// A skin with a target number shows the one opponent there; osu! skins have none.
+fn skin_shows_target(skin: actuon_client.skin.Skin) -> bool { shows_number(skin, { ref => ref == 121 || ref == 151 || ref == 153 }) }
+
+fn App.fill_target(mut a: App) {
+    if !a.versus.in_round { return }
+    let .Some(o) = opponent(a.versus.view) else { return }
+    a.skin_state.target_ex = o.ex
+    a.skin_state.target_label = o.name.clone()
+    a.skin_state.target_live = true
+    if std.mem.take(mut a.view) is .Some(v) {
+        v.target_ex = o.ex
+        v.target_label = o.name.clone()
+        v.target_live = true
+        a.view = .Some(move v)
+    }
+}
+
+fn shown_ex(p: actuon_client.room.Player) -> u32 { p.final_ex ?? p.ex }
+
+/// Best first; players level with each other keep the room's order.
+fn sorted_players(v: actuon_client.room.View) -> Vec<actuon_client.room.Player> {
+    let out: Vec<actuon_client.room.Player> = []
+    for p in v.players {
+        let at = out.len()
+        while at > 0 && shown_ex(out[at - 1]) < shown_ex(p) { at -= 1 }
+        out.insert(at, p.clone()) ?? return out
+    }
+    out
+}
+
+/// For what skins have no place for: more than one opponent, no target slot, or a lost connection.
+fn App.draw_play_board(mut a: App) needs { Ui } {
+    if !a.versus.in_round { return }
+    let u = a.g.unit()
+    if a.versus.view.status is .Lost { a.g.text_centered(a.g.tr("Connection to the room was lost"), a.g.w / 2.0, 12.0 * u, a.g.scaled(14.0), AMBER) }
+    let n = a.versus.view.players.len()
+    if n < 2 { return }
+    if a.play_skin is .Some(sk) {
+        if skin_draws_board(sk.skin) || (n == 2 && skin_shows_target(sk.skin)) { return }
+    } else if n == 2 { return } // the built-in deck shows the one opponent as its target
+    let x = if a.cfg.versus_panel_left { 12.0 * u } else { a.g.w - 232.0 * u }
+    let y = 84.0 * u
+    let row_h = 20.0 * u
+    let list = sorted_players(a.versus.view)
+    a.g.panel(x, y, 220.0 * u, 8.0 * u + row_h * n.to_f32(), "")
+    for i in 0..n {
+        let ry = y + 4.0 * u + row_h * i.to_f32()
+        let col = if list[i].you { SKY } else { WHITE }
+        a.g.text_clip(list[i].name, x + 10.0 * u, ry, 130.0 * u, a.g.scaled(14.0), col)
+        a.g.text_right(score_text(shown_ex(list[i])), x + 210.0 * u, ry, a.g.scaled(14.0), col)
+    }
+}
+
+const RESULT_LIST_TOP: f32 = 200.0
+const RESULT_ROW: f32 = 22.0
+
+/// In 720p units: the built-in result screen puts its grade below this.
+fn result_list_bottom(players: u64) -> f32 { RESULT_LIST_TOP + 34.0 + RESULT_ROW * players.to_f32() }
+
+/// A score not checked yet is shown, and cannot win.
+fn App.draw_versus_result(mut a: App) needs { Ui } {
+    if !a.versus.in_round { return }
+    let u = a.g.unit()
+    let skinned = a.result_skin.is_some()
+    let w = if skinned { 330.0 * u } else { std.f32.min(a.g.w * 0.36, 420.0 * u) }
+    let x = if skinned { 30.0 * u } else { a.g.w * 0.2465 - w / 2.0 }
+    let y = if skinned { 124.0 * u } else { RESULT_LIST_TOP * u + a.g.body_inset() }
+    let list = sorted_players(a.versus.view)
+    let size = a.g.scaled(14.0)
+    a.g.panel(x, y, w, (result_list_bottom(list.len()) - RESULT_LIST_TOP) * u, a.g.tr("Versus"))
+    let top = a.versus.round_winner(list, clock_ms())
+    for i in 0..list.len() {
+        let p = list[i].clone()
+        let ry = y + 26.0 * u + RESULT_ROW * u * i.to_f32()
+        let col = if top == .Some(i) { AMBER } else if p.you { SKY } else { WHITE }
+        a.g.text_clip(p.name, x + 12.0 * u, ry, w - 128.0 * u, size, col)
+        let score = score_text(shown_ex(p))
+        a.g.text_right(if p.final_ex.is_some() { score } else { "$score ..." }, x + w - 12.0 * u, ry, size, col)
+    }
+}
+
+fn VersusState.round_winner(v: VersusState, list: [actuon_client.room.Player], now: u64) -> Option<u64> {
+    winner(list, v.result_at != 0 && now.saturating_sub(v.result_at) >= WINNER_WAIT_MS)
+}
+
+/// An index into `list`.
+fn winner(list: [actuon_client.room.Player], waited_out: bool) -> Option<u64> {
+    if !waited_out { for p in list { if p.has_chart && p.final_ex is .None { return .None } } }
+    let best: Option<(u64, u32)> = .None
+    for i in 0..list.len() {
+        if list[i].final_ex is .Some(ex) {
+            if best is .Some(b) && ex <= b.1 { continue }
+            best = .Some((i, ex))
+        }
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+enum Seat { Idle, NoChart, Playing, Results, Winner }
+
+/// Derived from what the room already sends: it keeps no ready state.
+fn seat_of(p: actuon_client.room.Player, v: actuon_client.room.View, won: bool) -> Seat {
+    if won { return .Winner }
+    if !p.has_chart { return if v.sha256.is_empty() { .Idle } else { .NoChart } }
+    if v.round == 0 { return .Idle }
+    if p.done { return .Results }
+    if p.judged > 0 { .Playing } else { .Idle }
+}
+
+fn App.draw_versus(mut a: App) needs { Ui } {
+    a.draw_frame(a.g.tr("Versus"))
+    if !a.versus.in_room { return a.draw_lounge() }
+    let status = a.versus.view.status
+    if status is .Joined { return a.draw_room() }
+    let u = a.g.unit()
+    let text = match status {
+        .Connecting | .Joined => a.g.tr("Connecting..."),
+        .Full => a.g.tr("That room is full"),
+        .NotFound => a.g.tr("No room has that code"),
+        .Failed => a.g.tr("Could not reach the room"),
+        .Lost => a.g.tr("Connection to the room was lost"),
+    }
+    a.g.text_centered(a.g.tr("Room"), a.g.w / 2.0, a.g.h / 2.0 - 71.0 * u, a.g.scaled(32.0), WHITE)
+    a.g.text_centered(text, a.g.w / 2.0, a.g.h / 2.0 - 6.0 * u, a.g.scaled(20.0), if status is .Connecting { SKY } else { AMBER })
+    a.draw_commands([(KEY_ESCAPE, a.g.tr("Esc Leave"))])
+}
+
+/// Rooms are private, so a code takes the place of osu!lazer's room list.
+fn App.draw_lounge(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    let song = a.sel.song()
+    let body = a.g.slide(0.0, a.g.body_inset())
+    if song.is_some() { a.draw_room_chart(song) }
+    let rw = a.g.w * 0.462
+    let rx = if song.is_some() { a.g.w * 0.498 } else { (a.g.w - rw) / 2.0 }
+    a.g.text(a.g.tr("Lounge"), rx, 211.0 * u, a.g.scaled(32.0), WHITE)
+    a.draw_lounge_row(false, rx, 276.0 * u, rw, if song is .Some(s) { s.title.clone() } else { a.g.tr("No chart yet") })
+    a.draw_lounge_row(true, rx, 372.0 * u, rw, a.g.tr("Room code"))
+    a.g.end_slide(body)
+    a.draw_help_line(if a.versus.join_row { a.g.tr("Type the code the host shares, then press Enter.") } else { a.g.tr("Opens a room for the selected chart, or with none for now. Others join with its code.") }, a.versus.message)
+    let cmds: Vec<(u32, str)> = if a.versus.joining {
+        [(KEY_RETURN, a.g.tr("Enter Join")), (KEY_ESCAPE, a.g.tr("Esc Back"))]
+    } else {
+        [(KEY_DOWN, a.g.tr("Up/Down Choose")), (KEY_RETURN, a.g.tr("Enter Open")), (KEY_ESCAPE, a.g.tr("Esc Back"))]
+    }
+    a.draw_commands(cmds)
+}
+
+fn App.draw_lounge_row(mut a: App, join: bool, rx: f32, ry: f32, rw: f32, value: str) needs { Ui } {
+    let u = a.g.unit()
+    let rh = 80.0 * u
+    let s20 = a.g.scaled(20.0)
+    let on = join == a.versus.join_row
+    let joining = a.versus.joining
+    let hover = !joining && a.g.hit(rx, ry, rw, rh)
+    a.g.round(rx, ry, rw, rh, 22.0 * u, if on { if hover { HOVER } else { ACCENT } } else if hover { SLAB } else { PLATE })
+    let label = if join { a.g.tr("Join a room") } else { a.g.tr("Create a room") }
+    let label_w = a.g.measure(label, s20)
+    a.g.text(label, rx + 26.0 * u, ry + 26.0 * u, s20, if on { INK } else { WHITE })
+    let fx = rx + label_w + 50.0 * u
+    let fw = rw - label_w - 76.0 * u
+    if join && joining {
+        a.g.round(fx, ry + 18.0 * u, fw, 44.0 * u, 12.0 * u, INK)
+        a.g.text_clip("${std.text.upper(a.text)}_", fx + 16.0 * u, ry + 26.0 * u, fw - 32.0 * u, s20, WHITE)
+    } else {
+        let size = a.g.scaled(16.0)
+        a.g.text_clip(value, fx + std.f32.max(0.0, fw - a.g.measure(value, size)), ry + 29.0 * u, fw, size, if on { INK } else { DIM })
+    }
+    if !joining && a.g.click_in(rx, ry, rw, rh) {
+        a.versus.join_row = join
+        a.click_key = .Some(KEY_RETURN)
+    }
+}
+
+fn App.draw_help_line(mut a: App, help: str, message: str) needs { Ui } {
+    let u = a.g.unit()
+    let size = a.g.scaled(16.0)
+    let text = if message.is_empty() { help } else { message }
+    let w = std.f32.min(a.g.measure(text, size), a.g.w * 0.92)
+    a.g.text_clip(text, (a.g.w - w) / 2.0, a.g.h - 71.0 * u, w, size, if message.is_empty() { WHITE } else { AMBER })
+}
+
+fn App.draw_room(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    let v = a.versus.view.clone()
+    let code_w = a.g.measure(v.code, a.g.scaled(32.0))
+    a.g.text_right(v.code, a.g.w * 0.96, 13.0 * u, a.g.scaled(32.0), ACCENT)
+    a.g.text_right(a.g.tr("Room code"), a.g.w * 0.96 - 16.0 * u - code_w, 26.0 * u, a.g.scaled(14.0), DIM)
+
+    let body = a.g.slide(0.0, a.g.body_inset())
+    let rx = a.g.w * 0.498
+    let rw = a.g.w * 0.462
+    let players = a.g.tr("Players")
+    a.g.text(players, rx, 110.0 * u, a.g.scaled(24.0), WHITE)
+    let label_w = a.g.measure(players, a.g.scaled(24.0))
+    a.g.text("${v.players.len()} / ${actuon_client.room.MAX_PLAYERS}", rx + label_w + 14.0 * u, 117.0 * u, a.g.scaled(16.0), DIM)
+    let list = sorted_players(v)
+    let top = a.versus.round_winner(list, clock_ms())
+    for i in 0..list.len() { a.draw_player(list[i], top == .Some(i), rx, (158.0 + 47.0 * i.to_f32()) * u, rw) }
+    a.draw_room_chart(a.versus.chart.clone())
+    let active = v.host && !v.sha256.is_empty()
+    let (sy, h) = (546.0 * u, 54.0 * u)
+    a.g.round(rx, sy, rw, h, h / 2.0, if !active { PLATE } else if a.g.hit(rx, sy, rw, h) { HOVER } else { ACCENT })
+    a.g.text_centered(if v.host { a.g.tr("Start") } else { a.g.tr("Waiting for the host") }, rx + rw / 2.0, sy + 15.0 * u, a.g.scaled(16.0), if active { INK } else { DIM })
+    if active && a.g.click_in(rx, sy, rw, h) { a.click_key = .Some(KEY_RETURN) }
+    a.g.end_slide(body)
+    a.draw_help_line(a.g.tr("Everyone plays with the same seed, in LN mode, with no assist options."), if v.order_failed { a.g.tr("The room did not take that") } else { a.versus.message.clone() })
+
+    let board = if a.cfg.versus_panel_left { a.g.tr("L Score board: left") } else { a.g.tr("L Score board: right") }
+    let cmds: Vec<(u32, str)> = []
+    if v.host {
+        cmds.push((KEY_RETURN, a.g.tr("Enter Start")))
+        cmds.push((KEY_TAB, a.g.tr("Tab Change chart")))
+    }
+    cmds.push((KEY_L, board))
+    cmds.push((KEY_ESCAPE, a.g.tr("Esc Leave")))
+    a.draw_commands(cmds)
+}
+
+fn App.draw_player(mut a: App, p: actuon_client.room.Player, won: bool, x: f32, y: f32, w: f32) needs { Ui } {
+    let u = a.g.unit()
+    let (s14, s16) = (a.g.scaled(14.0), a.g.scaled(16.0))
+    let seat = seat_of(p, a.versus.view, won)
+    let score = if a.versus.view.round == 0 || (p.final_ex is .None && p.judged == 0) { "" } else { score_text(shown_ex(p)) }
+    if p.you { a.g.round(x, y, w, 44.0 * u, 14.0 * u, SHEET) }
+    let ty = y + 11.0 * u
+    let right = x + w - 16.0 * u
+    a.g.text_right(score, right, ty, s16, if won { AMBER } else if p.final_ex is .None { SKY } else { WHITE })
+    let tx = right - std.f32.max(90.0 * u, a.g.measure(score, s16) + 12.0 * u)
+    let (tag, col) = match seat {
+        .Idle => ("", DIM),
+        .NoChart => (a.g.tr("NO CHART"), AMBER),
+        .Playing => (a.g.tr("PLAYING"), SKY),
+        .Results => (a.g.tr("RESULTS"), DIM),
+        .Winner => (a.g.tr("WINNER"), AMBER),
+    }
+    a.g.text_right(tag, tx, ty + u, s14, col)
+    tx -= a.g.measure(tag, s14) + 16.0 * u
+    if p.host {
+        let host = a.g.tr("HOST")
+        a.g.text_right(host, tx, ty + u, s14, SKY)
+        tx -= a.g.measure(host, s14) + 16.0 * u
+    }
+    a.g.text_clip(p.name, x + 16.0 * u, ty, tx - x - 16.0 * u, s16, if p.you { SKY } else { WHITE })
+}
+
+fn App.draw_room_chart(mut a: App, chart: Option<actuon_client.db.Song>) needs { Ui } {
+    let u = a.g.unit()
+    let x = a.g.w * 0.04
+    let w = a.g.w * 0.413
+    let s16 = a.g.scaled(16.0)
+    let .Some(song) = chart else {
+        a.g.round(x, 122.0 * u, w, 460.0 * u, 30.0 * u, PLATE)
+        let missing = !a.versus.view.sha256.is_empty()
+        let title = if missing { a.versus.view.title.clone() } else { a.g.tr("No chart yet") }
+        let hint = if missing { a.g.tr("You do not have this chart") } else if a.versus.view.host { a.g.tr("Tab opens song select to pick one.") } else { "" }
+        a.g.text_clip(title, x + 24.0 * u, 306.0 * u, w - 48.0 * u, a.g.scaled(24.0), WHITE)
+        a.g.text_clip(hint, x + 24.0 * u, 352.0 * u, w - 48.0 * u, s16, if missing { AMBER } else { DIM })
+        return
+    }
+    a.tick_jacket(Artwork.of(song))
+    a.g.text_clip(song.genre, x, 120.0 * u, w * 0.55, s16, DIM)
+    let level = song.shown_level()
+    let lw = std.f32.min(a.g.measure(level, s16), 0.18 * w)
+    a.g.text_clip(level, x + w - lw, 120.0 * u, lw, s16, SKY)
+    let diff = difficulty_name(song.difficulty)
+    a.g.text_right(if diff.is_empty() { a.g.tr("LEVEL") } else { diff }, x + w - lw - 8.0 * u, 120.0 * u, s16, SKY)
+    a.draw_cover(Row { label: song.title.clone(), song: .Some(song.clone()) }, x, 158.0 * u, w, 374.0 * u, false)
+    a.g.metadata(song, x, 562.0 * u, w)
+}
+
+fn App.draw_round_countdown(mut a: App) needs { Ui } {
+    if !a.versus.in_round { return }
+    let now = clock_ms()
+    if now >= a.versus.start_ms { return }
+    a.g.text_centered("${(a.versus.start_ms - now) / 1000 + 1}", a.g.w / 2.0, a.g.h * 0.2, a.g.scaled(72.0), WHITE)
+}

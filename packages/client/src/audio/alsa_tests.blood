@@ -1,0 +1,119 @@
+namespace actuon_client.alsa
+
+struct Seen { avails: u64 = 0, writes: u64 = 0, recovers: u32 = 0, sleeps: u32 = 0, slept_ns: u64 = 0, written: Vec<u8> = [] }
+
+service Probe { fn seen() -> Seen; }
+
+/// Answers each script in order, its last entry for good.
+layer Pcm.Fake(move avails: Vec<i64>, polled: Polled, move writes: Vec<i64>, recover_rc: i64): Pcm, Probe {
+    let state: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen {})
+
+    fn avail(_pcm: u64) -> i64 {
+        state.with_mutex { mut s =>
+            s.avails += 1
+            avails[std.num.min(s.avails, avails.len()) - 1]
+        }
+    }
+
+    fn wait(_pcm: u64, _timeout_ms: i32) -> Polled { polled }
+
+    fn write(_pcm: u64, data: [u8], frames: u64) -> i64 {
+        state.with_mutex { mut s =>
+            s.writes += 1
+            let n = writes[std.num.min(s.writes, writes.len()) - 1]
+            if n <= 0 { n } else {
+                let took = std.num.min(n.to_u64(), frames)
+                s.written.push_bytes(data[0..took * 8])
+                took.to_i64()
+            }
+        }
+    }
+
+    fn recover(_pcm: u64, _err: i64) -> i64 {
+        state.with_mutex { mut s =>
+            s.recovers += 1
+            recover_rc
+        }
+    }
+
+    fn sleep_ns(ns: u64) {
+        state.with_mutex { mut s =>
+            s.sleeps += 1
+            s.slept_ns += ns
+        }
+    }
+
+    fn seen() -> Seen { state.with_mutex({ mut s => s.clone() }) }
+}
+
+priv fn out() -> Out { Out { pcm: 1, format: .F32, channels: 2, rate: 48000, period: 64, lead_us: 0, scratch: Vec.zeroed_u8(512) } }
+
+priv fn period() -> Vec<f32> { Vec.from_fn(128, { i => i.to_f32() / 128.0 }) }
+
+test "a device with room is written without a sleep" {
+    provide { Pcm.Fake([0i64, 64], .Ready, [64i64], 0) } {
+        let o = out()
+        assert o.wait_room()
+        o.write(period())
+        assert Probe.seen().sleeps == 0
+        assert Probe.seen().written == o.scratch
+    }
+}
+
+test "a wakeup without room sleeps longer each time instead of spinning" {
+    provide { Pcm.Fake([0i64], .Ready, [64i64], 0) } {
+        let o = out()
+        assert !o.wait_room()
+        let first = Probe.seen().slept_ns
+        assert !o.wait_room() && !o.wait_room()
+        assert Probe.seen().sleeps == 3
+        assert Probe.seen().slept_ns > first * 3
+    }
+}
+
+test "a partial write goes on from where it stopped" {
+    provide { Pcm.Fake([0i64], .Ready, [20i64, EAGAIN, 44], 0) } {
+        let o = out()
+        o.write(period())
+        assert Probe.seen().sleeps == 1
+        assert Probe.seen().written == o.scratch
+        assert o.spins == 0
+    }
+}
+
+test "endless underruns, a lost device and a suspend all sleep and give up" {
+    provide { Pcm.Fake([0i64], .Ready, [EPIPE], 0) } {
+        let o = out()
+        o.write(period())
+        assert Probe.seen().recovers == 2
+        assert Probe.seen().sleeps >= 1
+    }
+    provide { Pcm.Fake([0i64], .Ready, [-19i64], -19) } {
+        let o = out()
+        o.write(period())
+        assert Probe.seen().sleeps == 1
+        assert Probe.seen().slept_ns >= 50000000
+    }
+    provide { Pcm.Fake([ESTRPIPE], .Ready, [64i64], EAGAIN) } {
+        let o = out()
+        assert !o.wait_room()
+        assert Probe.seen().sleeps == 1
+        assert Probe.seen().slept_ns >= 10000000
+    }
+}
+
+test "interleaving clips integers and silences extra channels" {
+    let s16 = Vec.zeroed_u8(8)
+    interleave(mut s16, [1.5f32, -1.5], 4, .S16)
+    assert s16.view_of() == b"\xff\x7f\x01\x80\x00\x00\x00\x00"
+    let s32 = Vec.zeroed_u8(8)
+    interleave(mut s32, [0.5f32, -2.0], 2, .S32)
+    assert std.bytes.load_i32_le(s32, 0) == 1073741760
+    assert std.bytes.load_i32_le(s32, 4) == -2147483520
+}
+
+test "a PortAudio hardware name maps to the ALSA one" {
+    assert from_portaudio_name("HDA Intel PCH: ALC897 Analog (hw:0,0)") == "hw:0,0"
+    assert from_portaudio_name("sidealsa_pro_lowlat") == "sidealsa_pro_lowlat"
+    assert from_portaudio_name("Odd (name)") == "Odd (name)"
+}

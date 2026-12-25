@@ -1,0 +1,235 @@
+namespace actuon_client.skin_lr2
+
+fn from(path: str) -> actuon_client.skin.Load { actuon_client.skin.Load { path: path.clone(), cache: "" } }
+
+fn read_as(tmp: std.test.TempDir, text: str) -> actuon_client.skin.Skin needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    actuon_client.skin_files.put_text(tmp.path(), "s.lr2skin", text)?
+    load(from(std.path.join(tmp.path(), "s.lr2skin")))?
+}
+
+test "a saved pick selects its #CUSTOMOPTION item, includes too" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2opt")?
+        defer tmp.close()?
+        actuon_client.skin_files.put_text(tmp.path(), "play/s.lr2skin", "#CUSTOMOPTION,T,900,A,B,C,\r\n#INCLUDE,LR2files\\Theme\\x\\play\\i.csv\r\n")?
+        actuon_client.skin_files.put_text(tmp.path(), "play/i.csv", "#CUSTOMOPTION,U,910,X,Y\n")?
+        let path = std.path.join(tmp.path(), "play/s.lr2skin")
+        let got = choices(path)?
+        assert got.len() == 2 && got[0].name == "T" && got[0].choices.len() == 3 && got[1].name == "U"
+        let l = from(path)
+        l.conf.property.insert("T", "C")
+        let skin = load(l)?
+        assert skin.enabled.contains(902) && !skin.enabled.contains(900) && skin.enabled.contains(910)
+    }
+}
+
+test "#CUSTOMFILE and #CUSTOMOFFSET are offered, and a saved pick moves the image and its rect" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2file")?
+        defer tmp.close()?
+        for f in ["frame/a.png", "frame/b.png", "frame/c.png"] { actuon_client.skin_files.put(tmp.path(), f, b"")? }
+        actuon_client.skin_files.put_text(tmp.path(), "play/s.lr2skin", r#"#CUSTOMFILE,Frame,LR2files\Theme\x\frame\*.png,b
+#CUSTOMOFFSET,Pos,40,1,1,0,0,0,0
+#IMAGE,LR2files\Theme\x\frame\*.png
+#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+#DST_IMAGE,0,0,5,6,10,10,0,255,255,255,255,0,0,0,0,0,0,0,0,0,40
+#DST_IMAGE,0,100,8,6,10,10"#)?
+        let path = std.path.join(tmp.path(), "play/s.lr2skin")
+        let got = choices(path)?
+        assert got.len() == 3 && got[0].choices.len() == 3 && got[0].def == "b.png"
+        assert got[1].field == 0 && got[2].field == 1
+        let plain = load(from(path))?
+        assert (plain.images[0].path ?? "").ends_with("b.png") && plain.objects[0].keys[0].x == 5.0
+        let l = from(path)
+        l.conf.file.insert("Frame", "c.png")
+        l.conf.offset.insert("Pos", actuon_client.skin_files.Offset { x: 2, y: 3 })
+        let picked = load(l)?
+        assert (picked.images[0].path ?? "").ends_with("c.png")
+        // The second line names no offset; the first line's moves it too.
+        let keys = picked.objects[0].keys
+        assert keys[0].x == 7.0 && keys[0].y == 3.0 && keys[1].x == 10.0 && keys[1].y == 3.0
+    }
+}
+
+test "LR2's numbered images become the chart's images and plain colors" {
+    let v = [0i32; 24]
+    v[2] = 100
+    assert image_of(v).kind is .Stagefile
+    v[2] = 102
+    assert image_of(v).kind is .Banner
+    v[2] = 111
+    assert image_of(v).src.solid == .Some(actuon_client.skin.WHITE)
+    v[2] = 150
+    assert image_of(v).src.tex == -1 && image_of(v).src.solid.is_none()
+    v[2] = 99
+    assert image_of(v).src.tex == 99
+}
+
+test "theme paths map to the skin's root, and climbing ones are refused" {
+    assert skin_rel("LR2files\\Theme\\x\\play\\a.png") == .Some("play/a.png")
+    assert skin_rel("LR2files\\Theme\\x\\..\\out.png").is_none()
+    assert skin_rel("../out.png").is_none()
+    assert skin_rel("/etc/hostname").is_none()
+    assert skin_root("/data/skins/my_skin/7key.lr2skin") == "/data/skins/my_skin"
+    assert skin_root("/data/skins/my_skin/Play/7key.lr2skin") == "/data/skins/my_skin"
+    assert skin_root("/tmp/s.lr2skin") == "/tmp"
+}
+
+test "nested #IF blocks keep the outer skip state" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2if")?
+        defer tmp.close()?
+        let skin = read_as(tmp, r#"#IF,999
+#IF,999
+#SETOPTION,10,1
+#ELSE
+#SETOPTION,11,1
+#ENDIF
+#SETOPTION,12,1
+#ELSE
+#IF,999
+#SETOPTION,13,1
+#ELSE
+#SETOPTION,14,1
+#ENDIF
+#SETOPTION,15,1
+#ENDIF
+#SETOPTION,16,1
+#IF,16
+#SETOPTION,17,1
+#ELSEIF,16
+#SETOPTION,18,1
+#ELSE
+#SETOPTION,19,1
+#ENDIF
+#IF,!16
+#SETOPTION,20,1
+#ENDIF"#)?
+        for op in [10i32, 11, 12, 13, 18, 19, 20] { assert !skin.enabled.contains(op) }
+        for op in [14i32, 15, 16, 17] { assert skin.enabled.contains(op) }
+    }
+}
+
+test "a skin that includes itself twice is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2self")?
+        defer tmp.close()?
+        let once = "#INCLUDE,LR2files\\Theme\\x\\play\\s.lr2skin\n"
+        let path = std.path.join(tmp.path(), "play/s.lr2skin")
+        actuon_client.skin_files.put_text(tmp.path(), "play/s.lr2skin", once.repeat(2))?
+        assert (try load(from(path))).ok().is_none()
+        assert (try choices(path)).ok().is_none()
+        // One self-include is only a long chain, which depth ends.
+        actuon_client.skin_files.put_text(tmp.path(), "play/s.lr2skin", once)?
+        let _ = load(from(path))?
+    }
+}
+
+test "hostile numbers in a CSV skin are bounded" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2num")?
+        defer tmp.close()?
+        let skin = read_as(tmp, r#"#RESOLUTION
+#IF,-2147483648
+#ENDIF
+#SRC_NUMBER,0,0,0,0,10,10,2147483647,2147483647,0,0,0,0,2147483647
+#DST_NUMBER,0,-2147483648,-2147483648,-2147483648,-2147483648,-2147483648
+#SRC_GROOVEGAUGE,0,0,0,0,40,10,1,1,0,0,2147483647,0,2147483647
+#DST_GROOVEGAUGE,0,0,0,0,40,10
+#SRC_NOWCOMBO_1P,0,0,0,0,10,10,2147483647,2147483647,0,0,0,0,-2147483648
+#DST_NOWCOMBO_1P,0,0,-2147483648,-2147483648,2147483647,2147483647
+#SRC_NOTE,-5
+#BAR_CENTER,99999999999999999999"#)?
+        assert skin.objects[0].src.divx == actuon_client.skin.MAX_DIV
+        assert skin.objects[0].digits <= 33 // 32 and a sign
+        assert skin.objects[1].parts == actuon_client.skin.MAX_PARTS
+    }
+}
+
+test "an LR2 HD skin without #RESOLUTION is read at the size its backdrop fills" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2hd")?
+        defer tmp.close()?
+        let body = "#SCENETIME,2600\n#STARTINPUT,500\n#FADEOUT,400\n#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0\n#DST_IMAGE,0,0,0,0,1280,720\n#DST_IMAGE,0,100,781.5,0,1280,720\n"
+        let hd = read_as(tmp, body)?
+        assert hd.w == 1280.0 && hd.h == 720.0
+        assert hd.scene_ms == 2600 && hd.input_ms == 500 && hd.fadeout_ms == 400
+        assert hd.objects[0].keys[1].x == 781.0
+        assert read_as(tmp, "#RESOLUTION,0\n$body")?.w == 640.0
+        let plain = read_as(tmp, "#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0\n#DST_IMAGE,0,0,0,0,1280,700\n")?
+        assert plain.h == 480.0 && plain.scene_ms == actuon_client.skin.NO_SCENE_LIMIT
+    }
+}
+
+test "LR2 lift parts ride the lift, and the lift cover cuts at its line" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2lift")?
+        defer tmp.close()?
+        let o = read_as(tmp, r#"#RESOLUTION,1
+#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+#DST_IMAGE,0,0,50,446,288,30,0,255,255,255,255,2,1,0,0,0,0,0,0,0,3
+#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+#DST_IMAGE,0,0,50,446,288,30
+#SRC_JUDGELINE,0,0,0,0,1,1,1,1,0,0
+#SRC_NOTE,1,0,0,0,10,10,1,1,0,0
+#DST_JUDGELINE,0,0,50,476,288,6
+#SRC_LIFT,0,0,0,0,288,482,1,1,0,0,482,0
+#DST_LIFT,0,0,50,482,288,482
+#SRC_HIDDEN,0,0,0,0,288,482,1,1,0,0
+#DST_HIDDEN,0,0,50,0,288,482
+#SRC_NOWJUDGE_1P,0,0,0,0,10,10,1,1,0,0
+#DST_NOWJUDGE_1P,0,0,50,300,100,30"#)?.objects
+        assert o[0].lifted && !o[1].lifted && o[2].lifted
+        assert o[2].keys[0].y == 476.0
+        assert o[3].kind is .LiftCover && o[3].lifted && o[3].disappear_line == 238.0
+        assert o[4].kind is .HiddenCover && o[4].disappear_line == -1.0
+        assert o[5].judge_images[5].lifted
+    }
+}
+
+test "LR2 song bars become the select list" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lr2bar")?
+        defer tmp.close()?
+        let skin = read_as(tmp, r#"#SRC_BAR_BODY,0,0,0,0,10,10,1,1,0,0
+#SRC_BAR_BODY,5,0,0,10,10,10,1,1,0,0
+#SRC_BAR_BODY,10,0,0,20,10,10,1,1,0,0
+#SRC_IMAGE,0,0,0,0,10,10,1,1,0,0
+#DST_IMAGE,0,0,0,0,10,10
+#DST_BAR_BODY_OFF,3,0,100,200,300,40
+#DST_BAR_BODY_ON,3,0,90,200,300,40
+#DST_BAR_BODY_OFF,60,0,0,0,1,1
+#DST_BAR_BODY_OFF,-1,0,0,0,1,1
+#BAR_CENTER,3
+#SRC_BAR_TITLE,1,0,0,0
+#DST_BAR_TITLE,1,0,99,2,720,34,0,255,255,255,255,1,1,0,0,0,0,1,0,0
+#SRC_BAR_LEVEL,2,0,0,0,100,10,10,1,0,0,0,2,2
+#DST_BAR_LEVEL,2,0,21,8,30,24
+#SRC_BAR_LAMP,4,0,0,0,10,10,1,1,0,0
+#DST_BAR_LAMP,4,0,-5,-5,32,50"#)?
+        assert skin.objects.len() == 2
+        let .Some(boxed) = skin.objects[1].songlist else { assert false; return }
+        let list = boxed.view()
+        assert list.from_top && list.center == 3 && list.off.len() == MAX_BAR_PLACES
+        assert list.off[3].keys[0].x == 100.0 && list.on[3].keys[0].x == 90.0
+        // A missing chart takes LR2's body 5.
+        assert list.off[3].src.set[4].y == 10 && list.off[3].src.set[0].y == 0
+        assert list.text[1].ops.is_empty()
+        assert list.level[2].kind is .Number && list.level[2].keys[0].x == 21.0
+        // LR2's hard lamp also stands in for EX hard, which the skin left out.
+        assert !list.lamp[6].keys.is_empty() && !list.lamp[7].keys.is_empty() && list.lamp[5].keys.is_empty()
+    }
+}
+
+test "lane codes" {
+    assert lane_of(.Beat7, 0) == .Some(7u64)
+    assert lane_of(.Beat7, 1) == .Some(0u64)
+    assert lane_of(.Beat7, 7) == .Some(6u64)
+    assert lane_of(.Beat7, 11).is_none()
+    assert lane_of(.Beat7, -1).is_none()
+    assert lane_of(.Beat14, 10) == .Some(15u64)
+    assert lane_of(.Beat14, 11) == .Some(8u64)
+    assert lane_of(.Beat5, 0) == .Some(5u64)
+    assert lane_of(.Popn9, 9) == .Some(8u64)
+    assert lane_of(.Popn9, 0).is_none()
+}

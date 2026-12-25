@@ -1,0 +1,88 @@
+// Decodes a chart's sounds on every core and lays out what the engine plays by itself.
+namespace actuon_client.keysounds
+
+pub bundle Access = { actuon_client.decode.Decoders, std.sys.Fs, std.tasks.Tasks }
+
+const MAX_FILE: u64 = 536_870_912
+const MAX_WORKERS: u64 = 32
+
+/// Shared with the loading screen: `done` of `total` sounds are read, and `cancel` ends the load.
+pub struct Progress { pub done: Atomic<u32>, pub total: Atomic<u32>, pub cancel: Atomic<bool> }
+
+pub fn Progress.new() -> Progress { Progress { done: Atomic.new(0u32), total: Atomic.new(0u32), cancel: Atomic.new(false) } }
+
+@derive(Copy, Eq, Show)
+pub enum LoadError { Canceled }
+
+/// `song` goes to `Engine.load`; `wav_us` and `premixed` go to `Session.new`.
+pub struct Sounds {
+    pub song: actuon_client.mixer.Song
+    pub wav_us: Vec<i64>
+    pub premixed: bool
+    /// Sounds missing or unreadable, which the play goes on without.
+    pub failed: u32
+}
+
+struct Batch { got: Vec<(u64, actuon_client.decode.Sample)> = [], failed: u32 = 0 }
+
+fn read_one(path: Option<str>, rate: u32, cancel: Atomic<bool>) -> Option<actuon_client.decode.Sample> needs { actuon_client.decode.Decoders, std.sys.Fs } {
+    let file = path.clone()?
+    let bytes = (try std.sys.Fs.read_regular_bounded(file, MAX_FILE)).ok()?
+    (try actuon_client.decode.decode(bytes, file, rate, cancel)).ok()
+}
+
+fn work(wavs: [actuon_client.session.WavFile], rate: u32, next: Atomic<u32>, p: Progress) -> Batch needs { actuon_client.decode.Decoders, std.sys.Fs } {
+    let out = Batch {}
+    while !p.cancel.load(.Acquire) {
+        let at = next.fetch_add(1, .Relaxed).to_u64()
+        if at >= wavs.len() { break }
+        if read_one(wavs[at].path, rate, p.cancel) is .Some(sample) { out.got.push((wavs[at].wav, sample)) } else { out.failed += 1 }
+        let _ = p.done.fetch_add(1, .Relaxed)
+    }
+    out
+}
+
+/// Blocking, on up to `workers` tasks. `rate` is the engine's, and its volumes are mixed into an autoplay.
+pub fn load(l: actuon_client.session.Loaded, rate: u32, gains: actuon_client.mixer.Gains, workers: u64, p: Progress) -> Sounds needs { Access } fails { LoadError } {
+    p.total.store(l.wavs.len().to_u32(), .Release)
+    let next = Atomic.new(0u32)
+    // A sound decoded for a lower rate than it plays at comes out faster and higher.
+    let decode_rate = l.params.decode_rate(rate)
+    let samples: Vec<actuon_client.decode.Sample> = Vec.from_fn(l.chart.wavs.len(), { _ => actuon_client.decode.Sample { data: [] } })
+    let failed: u32 = 0
+    scope {
+        let tasks: Vec<std.tasks.Task<Batch, std.tasks.NoError>> = Vec.new()
+        for _ in 0..std.num.clamp(std.num.min(workers, l.wavs.len()), 1, MAX_WORKERS) { tasks.push(fork { work(l.wavs, decode_rate, next, p) }) }
+        tasks.drain_with({ move task =>
+            let Batch { got, failed: bad } = std.tasks.Task.join_ok(move task)
+            failed += bad
+            for (wav, sample) in move got { samples[wav] = sample }
+        })
+    }
+    if p.cancel.load(.Acquire) { fail .Canceled }
+    let wav_us = samples.map({ s => (s.frames() * 1_000_000 / rate.to_u64()).to_i64() })
+    let song = actuon_client.mixer.Song { samples }
+    if l.params.autoplay {
+        song.schedule = timed(l.chart, false, true, rate)
+        let end = std.num.max(l.chart.last_time_us, end_us(song, rate))
+        if actuon_client.mixer.premix(mut song, rate, end, gains.key, gains.bg) { return Sounds { song, wav_us, premixed: true, failed } }
+    }
+    song.schedule = timed(l.chart, l.params.assist.auto_scratch, false, rate)
+    Sounds { song, wav_us, premixed: false, failed }
+}
+
+fn timed(chart: actuon_core.Chart, auto_scratch: bool, every_lane: bool, rate: u32) -> Vec<actuon_client.mixer.Sched> {
+    actuon_client.session.schedule(chart, auto_scratch, every_lane).map({ s => actuon_client.mixer.Sched.of(s, rate) })
+}
+
+/// When the last scheduled sound falls silent.
+fn end_us(song: actuon_client.mixer.Song, rate: u32) -> i64 {
+    let end: i64 = 0
+    for s in song.schedule {
+        if s.wav < 0 || s.wav.to_u64() >= song.samples.len() { continue }
+        let rest = song.samples[s.wav.to_u64()].frames().saturating_sub(s.start.to_u64())
+        let frames = if s.len > 0 { std.num.min(rest, s.len.to_u64()) } else { rest }
+        end = std.num.max(end, s.frame.saturating_add(frames.to_i64()))
+    }
+    end.saturating_mul(1_000_000) / rate.to_i64()
+}

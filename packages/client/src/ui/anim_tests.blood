@@ -1,0 +1,33 @@
+namespace actuon_client.ui
+
+test "loading progress waits for a total and caps at completion" {
+    let l = LoadState { done: 3 }
+    assert l.fraction() == 0.0
+    l.total = 4
+    assert l.fraction() == 0.75
+    l.done = 5
+    assert l.fraction() == 1.0
+}
+
+test "wheel easing follows elapsed time across frame rates" {
+    let half = scroll_step(0.0, 4.0, 1.0 / 120.0)
+    assert half > 0.0 && half < 1.0
+    assert (scroll_step(half, 4.0, 1.0 / 120.0) - 1.0).abs() < 0.001
+    assert scroll_step(0.0, 4.0, 1.0) == 4.0
+}
+
+test "scene entry slides native screens and restores mouse coordinates" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db, scene: .Settings, g: Gfx { w: 1600.0, h: 900.0, mx: 0.0 } }
+        let motion = a.begin_scene()
+        assert a.g.mx == -48.0 && a.last_scene == .Some(.Settings)
+        a.end_scene(motion)
+        assert a.g.mx == 0.0
+        a.scene = .Loading
+        assert a.begin_scene().is_none() && a.last_scene == .Some(.Loading)
+        a.decide_key(KEY_ESCAPE)
+        assert a.load.canceled && a.scene == .Select
+    }
+}

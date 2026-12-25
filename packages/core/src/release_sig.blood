@@ -1,0 +1,47 @@
+namespace actuon_core.release_sig
+
+/// `name` is "<tag>/<asset>", the end of the download URL, so a signature cannot vouch for an older release or another asset.
+pub fn message(name: str, sha256: [u8; 32]) -> str { "actuon-release $name ${std.enc.hex_32(sha256)}" }
+
+@derive(Eq, Show)
+pub struct Version { pub major: u64, pub minor: u64, pub patch: u64, pub pre: str }
+
+fn number(text: str) -> u64 fails { std.Malformed } {
+    if text.is_empty() || (text.len() > 1 && text.starts_with("0")) { fail std.Malformed { at: 0 } }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { fail std.Malformed { at: i } } }
+    std.num.parse_u64(text) ?? fail std.Malformed { at: 0 }
+}
+
+fn check_identifiers(text: str, numbers: bool) fails { std.Malformed } {
+    for id in text.split(".") {
+        if id.is_empty() { fail std.Malformed { at: 0 } }
+        let digits = true
+        for i in 0..id.len() {
+            let c = id.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' { fail std.Malformed { at: i } }
+            if !std.text.is_ascii_digit(c) { digits = false }
+        }
+        if numbers && digits { let _ = number(id)? }
+    }
+}
+
+/// Semantic versioning, https://semver.org.
+pub fn parse_version(text: str) -> Version fails { std.Malformed } {
+    let plus = text.find("+") ?? text.len()
+    if plus < text.len() { check_identifiers(text[plus + 1..text.len()], false)? }
+    let dash = std.num.min(text.find("-") ?? plus, plus)
+    let pre = ""
+    if dash < plus {
+        pre = text[dash + 1..plus].clone()
+        check_identifiers(pre, true)?
+    }
+    let parts = text[0..dash].clone().split(".")
+    if parts.len() != 3 { fail std.Malformed { at: 0 } }
+    Version { major: number(parts[0])?, minor: number(parts[1])?, patch: number(parts[2])?, pre }
+}
+
+/// Releases are tagged "v" plus the version; a signature made for any other tag would fail on every install.
+pub fn check_tag(tag: str) fails { std.Malformed } {
+    if !tag.starts_with("v") { fail std.Malformed { at: 0 } }
+    let _ = parse_version(tag[1..tag.len()])?
+}

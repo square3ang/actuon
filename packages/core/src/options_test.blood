@@ -1,0 +1,152 @@
+namespace actuon_core
+
+const ALL_RANDOMS: [Random; 10] = [.Off, .Mirror, .Random, .RRandom, .SRandom, .Spiral, .HRandom, .AllScratch, .RandomEx, .SRandomEx]
+
+fn playable(c: Chart) -> bool {
+    for i in 0..c.notes.len() {
+        let n = c.notes[i]
+        if n.lane >= c.mode.keys() { return false }
+        if n.kind == .LnStart && n.pair >= 0 && c.notes[n.pair.to_u64()].lane != n.lane { return false }
+        let k = i + 1
+        while k < c.notes.len() && c.notes[k].time_us == n.time_us {
+            if c.notes[k].lane == n.lane { return false }
+            k += 1
+        }
+    }
+    true
+}
+
+fn on_scratch(c: Chart, n: Note) -> bool { c.mode.scratch_of(n.lane).is_some() }
+
+test "each random option's lanes stay as they were, so saved replays play back the same" {
+    let src = "#BPM 150\n#WAV01 a.wav\n#00111:0101010101010101\n#00112:0001000100010001\n#00113:0100010001000100\n#00114:0000010000000100\n#00115:0100000001000000\n#00116:0001000000010000\n#00118:0000000100000001\n#00119:0100000000000100\n#00121:0101010101010101\n#00129:0000010000000100\n"
+    // One string per option: each note's lane, in chart order.
+    let want: [str; 10] = [
+        "0246801780238e01580248017802368e0158", "6420e657e643e8651e642e657e6430e8651e", "561385278560895248561852785603895248",
+        "4205e437e421ed436e420e437e4215ed436e", "5163d407c163dc03490439637b5036be0459", "13509567e245cb604a3508017d4603ba1269",
+        "5163d407c163dc03490439637b5036be0459", "7246f017f723fe715f724f017f7236fe715f", "6725c634c670ce631c672c634c6705ce631c",
+        "6274e4059736d83418430e536937468d517d",
+    ]
+    for i in 0..10u64 {
+        let c = bms(src)?
+        apply_random(mut c, [ALL_RANDOMS[i], ALL_RANDOMS[i]], 42)
+        assert c.notes.len() == want[i].len()
+        for k in 0..c.notes.len() { assert "0123456789abcdef".byte(c.notes[k].lane.to_u64()) == want[i].byte(k) }
+    }
+}
+
+test "every random option, on either side, keeps notes apart and LNs whole" {
+    let src = "#BPM 120\n#WAV01 a.wav\n#00111:0101010101010101\n#00112:0001010100010101\n#00116:0101000101010001\n#00118:0100010001000100\n#00121:0101010101010101\n#00129:0001000100010001\n#00126:0100010001000100\n#00151:0100000001000000\n#00153:0001000000010000\n#00161:0001000000010000\n"
+    for opt in ALL_RANDOMS {
+        for seed in 0..5u64 {
+            let c = bms(src)?
+            assert c.mode == .Beat14
+            apply_random(mut c, [opt, opt], seed)
+            assert playable(c)
+        }
+    }
+}
+
+test "ALL-SCR moves notes onto a free scratch, but not into a held scratch LN" {
+    let c = bms("#BPM 60\n#WAV01 a.wav\n#00111:01010101\n")?
+    apply_random(mut c, [.AllScratch, .Off], 3)
+    for n in c.notes { assert on_scratch(c, n) }
+    let held = bms("#BPM 60\n#WAV01 a.wav\n#00156:01000001\n#00111:00010000\n")?
+    apply_random(mut held, [.AllScratch, .Off], 3)
+    for n in held.notes { assert n.kind != .Normal || !on_scratch(held, n) }
+}
+
+test "battle copies a single chart to the second side, flip swaps the sides" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00111:01\n#00119:0001\n#00151:0101\n")?
+    let single = c.total_notes
+    assert battle(mut c) && c.mode == .Beat14 && c.total_notes == single * 2 && playable(c)
+    for n in c.notes { assert n.pair < 0 || c.notes[n.pair.to_u64()].lane == n.lane }
+    let before = c.notes[0].lane
+    flip(mut c)
+    assert c.notes[0].lane == before + 8
+}
+
+test "NO MINE and LEGACY NOTE drop notes and keep the count right" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00111:01\n#00151:0101\n#000D2:0101\n#00112:0001\n")?
+    assert c.has_mine
+    drop_mines(mut c)
+    assert !c.notes.any({ n => n.kind == .Mine }) && playable(c)
+    let notes = c.total_notes
+    legacy_notes(mut c)
+    assert c.total_notes == notes && !c.notes.any({ n => n.kind != .Normal })
+}
+
+test "zero-duration and backwards LNs keep both ends on one lane" {
+    for opt in [Random.SRandom, Random.HRandom] {
+        for seed in 0..8u64 {
+            for flipped in [false, true] {
+                let c = Chart { mode: .Beat7 }
+                let head = Note { time_us: 1000000, wav: 1, pair: 1, lane: 0, kind: if flipped { .LnEnd } else { .LnStart } }
+                c.notes.push(head)
+                c.notes.push(Note { time_us: if flipped { 2000000 } else { 1000000 }, pair: 0, kind: if flipped { .LnStart } else { .LnEnd }, ..head })
+                apply_random(mut c, [opt, .Off], seed)
+                assert c.notes[0].lane == c.notes[1].lane
+            }
+        }
+    }
+}
+
+test "backwards LN avoids same-time, active HCN, and ALL-SCR scratch collisions" {
+    for seed in 1..65u64 {
+        let same = bms("#BPM 120\n#WAV01 a.wav\n#00151:0001\n#00151:0100\n#00112:0100\n")?
+        apply_random(mut same, [.SRandom, .Off], seed)
+        assert playable(same)
+
+        let hcn = bms("#BPM 120\n#WAV01 a.wav\n#LNMODE 3\n#00052:0001\n#00152:00010000\n#00151:0001\n#00151:0100\n")?
+        apply_random(mut hcn, [.SRandom, .Off], seed)
+        assert playable(hcn)
+        for i in 0..hcn.notes.len() {
+            let n = hcn.notes[i]
+            if n.kind != .LnStart || n.pair < i.to_i32() { continue }
+            let end = hcn.notes[n.pair.to_u64()].time_us
+            for m in hcn.notes { assert m.time_us <= n.time_us || m.time_us >= end || m.lane != n.lane }
+        }
+
+        let scr = bms("#BPM 120\n#WAV01 a.wav\n#00156:0001\n#00156:0100\n#00111:0100\n")?
+        apply_random(mut scr, [.AllScratch, .Off], seed)
+        assert playable(scr)
+        for n in scr.notes { assert n.kind != .Normal || !on_scratch(scr, n) }
+    }
+}
+
+test "groove recovers by total/notes and floors at 2" {
+    let g = Gauge.new(.Normal, 200.0, 100)
+    g.update(0, 1.0)
+    assert (g.value - 22.0).abs() < 0.001
+    for _ in 0..20u64 { g.update(4, 1.0) }
+    assert g.value == 2.0 && !g.qualified()
+}
+
+test "hard dies under 2 and applies note count damage" {
+    let g = Gauge.new(.Hard, 300.0, 2000)
+    g.update(4, 1.0)
+    assert (g.value - 90.0).abs() < 0.001
+    let few = Gauge.new(.Hard, 300.0, 20)
+    few.update(4, 1.0)
+    assert few.value == 0.0
+    let low = Gauge.new(.Hard, 300.0, 2000)
+    low.value = 30.0
+    low.update(4, 1.0)
+    assert (low.value - 24.0).abs() < 0.001
+}
+
+test "published LR2 rank table" {
+    let cases: [(i32, i64, i64, i64); 4] = [(25, 8000, 24000, 40000), (50, 15000, 30000, 60000), (75, 18000, 40000, 100000), (100, 21000, 60000, 120000)]
+    for c in cases {
+        let w = scale_windows(NOTE_WINDOWS, c.0)
+        assert w[0] == [-c.1, c.1] && w[1][1] == c.2 && w[2][1] == c.3 && w[3][1] == 200000
+    }
+    // LN release windows scale through the same curve and never exceed BAD.
+    assert scale_windows(LN_END_WINDOWS, 25)[0][1] == 40000
+}
+
+test "speed eases between points and holds through a stop" {
+    let base = Timeline { time_us: 0, y: 0.0, section: 0.0, bpm: 120.0, stop_us: 1000, scroll: 1.0, speed: 1.0, bar: false }
+    let c = Chart { timelines: [base, Timeline { time_us: 3000, stop_us: 0, speed: 3.0, ..base }, Timeline { time_us: 4000, stop_us: 0, speed: 3.0, ..base }] }
+    assert c.speed_at(500) == 1.0 && c.speed_at(2000) == 2.0 && c.speed_at(9000) == 3.0
+}

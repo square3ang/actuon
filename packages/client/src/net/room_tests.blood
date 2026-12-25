@@ -1,0 +1,51 @@
+namespace actuon_client.room
+
+fn join_code_of(server: actuon_client.ir.Server, code: str) -> str {
+    let r = Room.join(server, code) ?? return ""
+    let kept = r.join_code.clone()
+    r.close()
+    kept
+}
+
+test "a room code that could change what is asked is refused" {
+    assert is_code("ABC234")
+    for bad in ["ABC23", "A/../B", "AB&C=1", ""] { assert !is_code(bad) }
+    let server = actuon_client.ir.Server { base: "http://x", token: "t" }
+    assert join_code_of(server, "a b c") == ""
+    assert join_code_of(server, "abc234") == "ABC234"
+}
+
+test "an answer is cut to size and the start clock is set once a round" {
+    let long = std.text.repeat("x", 300)
+    let players: Vec<str> = []
+    for i in 0..12 { players.push("{\"name\":\"$long\",\"ex\":$i,\"final_ex\":${if i == 1 { "9" } else { "null" }}}") }
+    let body = "{\"type\":\"room\",\"sha256\":\"${std.text.repeat("a", 64)}\",\"title\":\"$long\",\"round\":2,\"seed\":\"18446744073709551615\",\"starts_in_ms\":5000,\"host\":true,\"players\":[${std.text.join(players, ",")}]}"
+    let v = View {}
+    v.apply(body, 100)?
+    assert v.players.len() == MAX_PLAYERS
+    assert v.title.len() == MAX_TITLE
+    assert v.players[0].name.len() == MAX_NAME
+    assert v.players[1].final_ex == .Some(9)
+    assert v.seed == 18446744073709551615
+    assert v.start_ms == 5100
+    v.apply(body, 400)?
+    assert v.start_ms == 5100
+    let refused: Option<()> = try v.apply("not json", 0)
+    assert refused.is_none()
+    assert cut("가나", 4) == "가"
+}
+
+test "commands are written as the server reads them" {
+    assert std.json.encode(Command.Start) == "{\"type\":\"start\"}"
+    assert std.json.encode(Command.Join { code: "ABC234" }) == "{\"type\":\"join\",\"code\":\"ABC234\"}"
+}
+
+test "a room that cannot be reached fails instead of hanging" {
+    provide { std.sys.Host, actuon_client.web.Curl, actuon_client.fs.Libc, std.tasks.PoolTasks } {
+        let r = Room.join(actuon_client.ir.Server { base: "http://127.0.0.1:1", token: "t" }, "ABC234") ?? return
+        r.run()
+        let status = r.snapshot().status
+        r.close()
+        assert status == .Failed
+    }
+}

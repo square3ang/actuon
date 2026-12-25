@@ -1,0 +1,32 @@
+namespace actuon_client.crash
+
+test "only a report with a runtime crash is kept, under another name" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("crash")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        assert !take_previous(dir)
+        std.sys.write_text(report_path(dir), "warn: no skin\n")?
+        assert !take_previous(dir)
+        std.sys.write_text(report_path(dir), "warn: no skin\nblood trap: index out of bounds\n  at main\n")?
+        assert take_previous(dir)
+        assert !take_previous(dir)
+        assert std.sys.Fs.read_text(last_path(dir))?.contains("index out of bounds")
+        assert !actuon_client.fs.exists(report_path(dir))
+    }
+}
+
+test "what a redirected descriptor receives lands in the report" {
+    provide { std.sys.Host, Tty } {
+        let tmp = std.test.TempDir.with_prefix("crash-fd")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = report_path(tmp.path())
+        // A spare descriptor, so the test runner keeps its own stderr.
+        let spare = Tty.open(actuon_client.fs.c_bytes(tmp.join("spare")?), 0x241, 0x1a4)
+        assert spare > STDERR
+        assert redirect(path, spare)
+        assert Tty.close(spare) == 0
+        assert actuon_client.fs.exists(path)
+        assert !redirect(tmp.join("no/such/dir")?, STDERR)
+    }
+}

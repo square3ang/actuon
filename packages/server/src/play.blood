@@ -1,0 +1,321 @@
+namespace actuon_server
+
+/// A player's own limit, so one connection cannot make the server work flat out.
+const MIN_GAP_NS: u64 = 40_000_000
+/// Clients report every 100 ms; silence this long drops half-open or parked sockets.
+const IDLE_TIMEOUT_NS: u64 = 60_000_000_000
+/// Far above any command: a title is the longest field.
+const MAX_MESSAGE: u64 = 4096
+const MAX_TITLE: u64 = 256
+const MAX_FRAME_HEAD: u64 = 14
+const JOINED_TOKEN: u64 = 0xffff_ffff_ffff
+
+const OP_MORE: u8 = 0
+const OP_TEXT: u8 = 1
+const OP_CLOSE: u8 = 8
+const OP_PING: u8 = 9
+const OP_PONG: u8 = 10
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum Command {
+    Create { sha256: str, title: str },
+    Join { code: str },
+    Chart { sha256: str, title: str },
+    Start,
+    Report { round: u32, has_chart: bool, ex: u32, judged: u32, gauge: f32, done: bool },
+}
+
+@derive(std.Json)
+struct PlayError {
+    @std.Json(rename: "type")
+    kind: str,
+    status: u16,
+    error: str,
+}
+
+struct Session { user: i64, name: str, code: str = "" }
+
+/// A connection the HTTP side has upgraded, with whatever the client sent behind its request.
+struct Joined { fd: i32, session: Session, inbox: std.bytes.Bytes }
+
+@derive(Copy, std.Eq, std.Show)
+enum FrameStep {
+    More,
+    Whole { fin: bool, op: u8, from: u64, to: u64 },
+    Bad,
+}
+
+struct Play {
+    fd: i32,
+    session: Session,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// A message sent in pieces, and whether one is open.
+    pieces: std.bytes.Bytes = std.bytes.Bytes.new(),
+    in_pieces: bool = false,
+    last_message: u64,
+    open: bool = true,
+    watched: std.sys.Interest,
+}
+
+fn check_chart(sha256: str, title: str) fails { RoomError } {
+    let chars: u64 = 0
+    for _ in title.chars() { chars += 1 }
+    if !valid_sha(sha256) || chars > MAX_TITLE { fail RoomError.BadRequest }
+}
+
+fn room_random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { RoomError } {
+    std.sys.Random.bytes(n) ?? fail RoomError.TooMany
+}
+
+fn Session.answer(mut s: Session, mut rooms: Rooms, text: str, now: u64) -> str needs { std.sys.Random } {
+    try { std.json.encode(s.apply(mut rooms, text, now)?) } catch {
+        e => {
+            let (status, error) = e.status()
+            std.json.encode(PlayError { kind: "error", status, error })
+        },
+    }
+}
+
+fn Session.apply(mut s: Session, mut rooms: Rooms, text: str, now: u64) -> RoomView needs { std.sys.Random } fails { RoomError } {
+    let command = std.json.decode<Command>(text) ?? fail RoomError.BadRequest
+    match command {
+        .Create { sha256, title } => {
+            if !sha256.is_empty() || !title.is_empty() { check_chart(sha256, title)? }
+            let code = code_from(room_random(CODE_LEN)?)
+            rooms.create(code, s.user, s.name, sha256, title, now)?
+            s.code = code
+        },
+        .Join(code) => {
+            if !valid_code(code) { fail RoomError.NotFound }
+            rooms.join(code, s.user, s.name, now)?
+            s.code = code.clone()
+        },
+        .Chart { sha256, title } => {
+            check_chart(sha256, title)?
+            rooms.set_chart(s.code, s.user, sha256, title, now)?
+        },
+        .Start => {
+            let seed: u64 = 0
+            for b in room_random(8)? { seed = (seed << 8) | b.to_u64() }
+            rooms.start(s.code, s.user, seed, now)?
+        },
+        .Report { round, has_chart, ex, judged, gauge, done } => {
+            return rooms.report(s.code, s.user, Report { round, has_chart, ex, judged, gauge, done }, now)?
+        },
+    }
+    rooms.view_for(s.code, s.user, now)?
+}
+
+/// The frame at the start of `rx`, its payload still masked at `from..to`.
+fn next_frame(rx: [u8]) -> FrameStep {
+    if rx.len() < 2 { return .More }
+    let fin = rx[0] & 0x80 != 0
+    let op = rx[0] & 0x0f
+    let is_control = op >= 8
+    if rx[0] & 0x70 != 0 || (op > OP_TEXT + 1 && op < OP_CLOSE) || op > OP_PONG || (is_control && !fin) { return .Bad }
+    // A client must mask what it sends.
+    if rx[1] & 0x80 == 0 { return .Bad }
+    let len = (rx[1] & 0x7f).to_u64()
+    if is_control && len > 125 { return .Bad }
+    let at: u64 = 2
+    if len >= 126 {
+        // An 8-byte length is always past MAX_MESSAGE.
+        if len == 127 { return .Bad }
+        if rx.len() < 4 { return .More }
+        len = (rx[2].to_u64() << 8) | rx[3].to_u64()
+        at = 4
+    }
+    if len > MAX_MESSAGE { return .Bad }
+    let from = at + 4
+    if rx.len() < from + len { return .More }
+    .Whole { fin, op, from, to: from + len }
+}
+
+fn unmask(rx: [u8], from: u64, to: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for i in 0..to - from { out.push_byte(rx[from + i] ^ rx[from - 4 + i % 4]) }
+    out
+}
+
+fn push_frame(mut out: std.bytes.Bytes, op: u8, payload: [u8]) {
+    let len = payload.len()
+    out.push_byte(0x80 | op)
+    if len < 126 { out.push_byte(len.to_u8()) } else if len < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+    out.push_bytes(payload)
+}
+
+/// The text of a finished message, or `None` when there is nothing to answer.
+fn Play.take_message(mut p: Play, fin: bool, op: u8, move payload: std.bytes.Bytes) -> Option<str> {
+    if op == OP_PING {
+        push_frame(mut p.outbox, OP_PONG, payload)
+        return .None
+    }
+    if op == OP_PONG { return .None }
+    if op == OP_CLOSE {
+        push_frame(mut p.outbox, OP_CLOSE, payload)
+        p.open = false
+        return .None
+    }
+    if (op == OP_MORE) != p.in_pieces || op == OP_TEXT + 1 || p.pieces.len() + payload.len() > MAX_MESSAGE {
+        p.open = false
+        return .None
+    }
+    p.pieces.push_bytes(payload)
+    p.in_pieces = !fin
+    if !fin { return .None }
+    let text = try { p.pieces.to_str()? } catch {
+        std.Malformed { .. } => {
+            p.open = false
+            return .None
+        },
+    }
+    p.pieces.clear()
+    .Some(text)
+}
+
+fn Play.due_at(p: Play) -> u64 { p.last_message + MIN_GAP_NS }
+
+/// Answers the frames that are due. True when one is waiting for its turn.
+fn Play.work(mut p: Play, ctx: Ctx, now: u64) -> bool needs { std.sys.Random } {
+    // A client that does not read its answers gets no more of them.
+    while p.open && p.outbox.is_empty() {
+        match next_frame(p.inbox) {
+            .More => return false,
+            .Bad => { p.open = false },
+            .Whole { fin, op, from, to } => {
+                if now < p.due_at() { return true }
+                p.last_message = now
+                let payload = unmask(p.inbox, from, to)
+                p.inbox.consume(to)
+                if p.take_message(fin, op, move payload) is .Some(text) {
+                    let answer = ctx.rooms.with({ mut rooms => p.session.answer(mut rooms, text, now) })
+                    push_frame(mut p.outbox, OP_TEXT, std.bytes.of_str(answer))
+                }
+            },
+        }
+    }
+    false
+}
+
+fn would_wait(e: std.sys.IoError) -> bool {
+    e.kind == .WouldBlock || e.kind == std.sys.IoKind.Other(std.os.EINTR)
+}
+
+fn Play.receive(mut p: Play) needs { std.sys.Net } {
+    let fd = std.os.from_raw(p.fd)
+    try {
+        if std.sys.Net.recv_upto(fd, mut p.inbox, MAX_MESSAGE + MAX_FRAME_HEAD)? == 0 { p.open = false }
+    } catch { e => { if !would_wait(e) { p.open = false } } }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn Play.flush(mut p: Play) needs { std.sys.Net } {
+    if p.outbox.is_empty() { return }
+    let fd = std.os.from_raw(p.fd)
+    try {
+        let sent = std.sys.Net.send_from(fd, p.outbox, 0)?
+        p.outbox.consume(sent)
+    } catch { e => { if !would_wait(e) { p.open = false } } }
+    let _ = std.os.into_raw(move fd)
+}
+
+fn raw_close(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Hands an upgraded connection to `serve_plays`, which owns it and its place in `online` from here on.
+fn Ctx.join_play(ctx: Ctx, move joined: Joined) {
+    let _ = ctx.joins.send(move joined)
+    ctx.play_waker.with({ mut waker => if waker is .Some(w) { w.wake() } })
+}
+
+/// Every room connection on one task: they mostly wait, and there can be more of them than threads.
+fn serve_plays(ctx: Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let waker = poll.waker(std.sys.Token { raw: JOINED_TOKEN })?
+    ctx.play_waker.with({ mut slot =>
+        let old = std.mem.replace(mut slot, Option.Some(waker.share()))
+        if move old is .Some(w) { std.sys.Waker.release(move w) }
+    })
+    defer waker.release()
+    let plays = Map.new<i32, Play>()
+    let ready: Vec<std.sys.PollEvent> = []
+    let wait: Option<u64> = .None
+    while true {
+        try { let _ = std.sys.Poll.wait(mut poll, mut ready, wait)? } catch {
+            e => {
+                if !would_wait(e) { fail e }
+                ready.clear()
+            },
+        }
+        accept_plays(ctx, mut poll, mut plays)
+        for event in ready {
+            if event.token.raw == JOINED_TOKEN { continue }
+            let _ = plays.modify(event.token.raw.to_i32(), { mut p => if event.readable || event.hangup || event.error { p.receive() } })
+        }
+        wait = turn_plays(ctx, mut poll, mut plays)
+    }
+}
+
+fn accept_plays(ctx: Ctx, mut poll: std.sys.Poller, mut plays: Map<i32, Play>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    while ctx.joins.try_recv() is .Ok(joined) {
+        let Joined { fd, session, inbox } = joined
+        let user = session.user
+        let watched = std.sys.Interest.of(.Readable)
+        try {
+            std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, watched)?
+            plays.insert(fd, Play { fd, session, inbox, last_message: std.sys.Clock.now(), watched })
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("websocket: $e")
+                raw_close(fd)
+                ctx.close_play(user)
+            },
+        }
+    }
+}
+
+/// The poller refuses an empty interest, so a paused connection leaves it.
+fn watch(mut poll: std.sys.Poller, fd: i32, was: std.sys.Interest, want: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let token = std.sys.Token { raw: fd.to_u64() }
+    if want.is_empty() { std.sys.Poll.deregister(mut poll, fd)? } else if was.is_empty() {
+        std.sys.Poll.register(mut poll, fd, token, want)?
+    } else { std.sys.Poll.modify(mut poll, fd, token, want)? }
+}
+
+/// Moves every connection on and drops the finished ones. Returns how long until one is due.
+fn turn_plays(ctx: Ctx, mut poll: std.sys.Poller, mut plays: Map<i32, Play>) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    let next = std.u64.MAX
+    let gone: Vec<i32> = []
+    plays.for_each_mut({ fd, mut p =>
+        let waiting = p.work(ctx, now)
+        p.flush()
+        if now >= p.last_message + IDLE_TIMEOUT_NS { p.open = false }
+        // Reading on while a frame waits its turn would only fill the inbox.
+        let want = if !p.outbox.is_empty() { std.sys.Interest.of(.Writable) } else if waiting { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+        if p.open && want != p.watched {
+            watch(mut poll, fd, p.watched, want) ?? { p.open = false }
+            p.watched = want
+        }
+        if !p.open { gone.push(fd) }
+        next = std.num.min(next, if waiting { p.due_at() } else { p.last_message + IDLE_TIMEOUT_NS })
+    })
+    for fd in gone {
+        let .Some(p) = plays.remove(fd) else { continue }
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        raw_close(fd)
+        ctx.close_play(p.session.user)
+    }
+    if next == std.u64.MAX { .None } else if next > now { .Some(next - now) } else { .Some(0) }
+}

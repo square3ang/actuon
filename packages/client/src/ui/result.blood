@@ -1,0 +1,425 @@
+namespace actuon_client.ui
+
+const CLEAR_NAMES: [str; 11] = ["No play", "Failed", "Assist easy", "Light assist", "Easy clear", "Normal clear", "Hard clear", "EX hard clear", "Full combo", "Perfect", "MAX"]
+/// Covers the widest window a hit can land in.
+const TIMING_BINS: u64 = 61
+const TIMING_BIN_US: i32 = 5_000
+const OFFSET_MIN_HITS: u32 = 32
+
+struct TimingStats {
+    /// From the earliest to the latest.
+    bins: [u32; 61] = [0u32; 61]
+    hits: u32 = 0
+    mean_fast_us: i32 = 0
+    deviation_us: u32 = 0
+}
+
+/// Hits a key press made: a POOR or a miss has no timing worth reading.
+fn TimingStats.of(hits: [actuon_client.session.TimedHit]) -> TimingStats {
+    let t = TimingStats {}
+    let sum: f64 = 0.0
+    let square: f64 = 0.0
+    for h in hits {
+        if !actuon_client.session.is_timed_hit(h.judge) { continue }
+        t.hits += 1
+        let us = h.fast_us.to_f64()
+        sum += us
+        square += us * us
+        let bin = (us / TIMING_BIN_US.to_f64() + 0.5).floor().to_i64()
+        t.bins[std.num.clamp(30 - bin, 0, 60).to_u64()] += 1
+    }
+    if t.hits == 0 { return t }
+    let n = t.hits.to_f64()
+    let mean = sum / n
+    t.mean_fast_us = mean.to_i32()
+    t.deviation_us = std.f64.sqrt(std.f64.max(square / n - mean * mean, 0.0)).to_u32()
+    t
+}
+
+fn TimingStats.suggested_offset_ms(t: TimingStats, current_ms: i32) -> Option<i32> {
+    if t.hits < OFFSET_MIN_HITS { .None } else { .Some(current_ms - t.mean_fast_us / 1000) }
+}
+
+struct ResultState {
+    sha256: str = ""
+    timing: TimingStats = TimingStats {}
+    /// A skin has no place for the graph, so a key brings it over the skin.
+    timing_shown: bool = false
+    title: str = ""
+    /// Stages played, of how many.
+    course: Option<(u64, u64)> = .None
+    snap: actuon_client.session.Snapshot = actuon_client.session.Snapshot {}
+    clear: actuon_core.Clear = .Failed
+    notes: u32 = 0
+    prev_ex: u32 = 0
+    prev_clear: u8 = 0
+    save_failed: bool = false
+    /// The skin loads again over the real result once, since its load picks and plays the voice.
+    skin_fresh: bool = false
+    recorded: bool = false
+    shown_at: u64 = 0
+    leave_at: u64 = 0
+    /// The score went to the IR; `board` stays empty until it answers.
+    ir_used: bool = false
+    paused: bool = false
+    assisted: bool = false
+    board: Option<actuon_client.ir.Board> = .None
+}
+
+/// A versus round always sends, so the room sees every player's result.
+fn ir_sends(send_failed: bool, clear: actuon_core.Clear, versus: bool) -> bool { send_failed || !(clear is .Failed) || versus }
+
+/// A score and its replay land together, or the IR would be asked to verify a score with nothing behind it.
+fn App.save_local(mut a: App, s: actuon_client.session.Session, replay: Option<Vec<u8>>, natural: bool) needs { Ui } fails { actuon_client.db.DbError } {
+    a.db.begin()?
+    errdefer a.db.rollback()
+    let ln_mode = s.params.rec.ln_mode.index().to_u8()
+    let mode = actuon_client.db.score_mode(a.db, s.chart.sha256, a.load.start.params.rec.ln_mode.index().to_u8(), ln_mode)?
+    let look = a.db.prepare("SELECT ex, ${actuon_client.db.LAMP} FROM score c WHERE sha256=?1 AND mode=?2", [.Text(s.chart.sha256.clone()), .Int(mode.to_i64())])?
+    let found = try look.next()
+    if found is .Ok(true) {
+        a.res.prev_ex = look.int(0).to_u32()
+        a.res.prev_clear = look.int(1).to_u8()
+    }
+    look.finalize()
+    let _ = found?
+    let sc = s.snap.score
+    let clear = a.res.clear.index().to_u8()
+    let cleared: u32 = if a.res.clear is .NoPlay | .Failed { 0 } else { 1 }
+    let date = Window.wall_seconds()
+    let counts: [u32; 6] = [0u32; 6]
+    for i in 0..6u64 { counts[i] = sc.counts[i][0] + sc.counts[i][1] }
+    let miss = sc.bp(s.chart.total_notes)
+    // An assisted play keeps its lamp alone; min_bp's own "no play" value lets the MIN keep the best.
+    let score = if replay.is_some() {
+        actuon_client.db.ScoreIn { sha256: s.chart.sha256.clone(), mode, clear, ex: sc.ex_score(), counts, max_combo: sc.max_combo, miss, cleared, date }
+    } else {
+        actuon_client.db.ScoreIn { sha256: s.chart.sha256.clone(), mode, clear: 0, assist: clear, ex: 0, max_combo: 0, miss: 2147483647, cleared, date }
+    }
+    actuon_client.db.record_score(a.db, score)?
+    if replay is .Some(bytes) {
+        a.db.run("INSERT INTO replay(sha256,date,ex,clear,data,ln_mode,max_combo,miss,quit) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", [
+            .Text(s.chart.sha256.clone()), .Int(date), .Int(sc.ex_score().to_i64()), .Int(clear.to_i64()), .Blob(bytes.clone()),
+            .Int(ln_mode.to_i64()), .Int(sc.max_combo.to_i64()), .Int(miss.to_i64()), .Int(if natural { 0 } else { 1 }),
+        ])?
+        actuon_client.db.prune_replays(a.db, s.chart.sha256, ln_mode)?
+    }
+    a.db.commit()?
+    a.res.recorded = true
+}
+
+fn App.capture(mut a: App, s: actuon_client.session.Session, natural: bool) needs { Ui } {
+    let finished = natural && !s.snap.failed
+    let clear = s.clear(finished)
+    let assisted = s.params.assist.is_any()
+    if assisted && clear >= actuon_core.Clear.LightAssistEasy { clear = if s.params.assist.judging() { .AssistEasy } else { .LightAssistEasy } }
+    let timing = if s.params.autoplay { TimingStats {} } else { TimingStats.of(s.timed_hits) }
+    if a.cfg.judge_auto_adjust && natural && !s.params.autoplay && s.params.replay is .None && s.params.practice is .None {
+        if timing.suggested_offset_ms(a.cfg.judge_offset_ms) is .Some(ms) { a.cfg.judge_offset_ms = ms }
+    }
+    a.res = ResultState { sha256: s.chart.sha256.clone(), timing, title: s.chart.title.clone(), snap: s.snap.clone(), clear, notes: s.chart.total_notes, paused: s.was_paused, assisted, shown_at: Ticks.ms() }
+    a.skin_state.board = .None
+    a.drop_board()
+    a.sfx(if clear is .Failed { .Fail } else { .Clear })
+    if !a.load.start.record || s.was_paused { return }
+
+    let replay: Option<Vec<u8>> = if assisted { .None } else { .Some(s.replay_bytes()) }
+    if (try a.save_local(s, replay, natural)) is .Err(err) {
+        std.Log.error("score save failed: $err")
+        a.res.save_failed = true
+        return
+    }
+    // An assisted play has no replay, so it never reaches the IR.
+    let .Some(bytes) = replay else { return }
+    // A play left early would rank on the server as if it had reached the end. The server ranks LN plays only.
+    if !natural || !(s.params.rec.ln_mode is .Ln) || !a.signed_in() || !ir_sends(a.cfg.ir_send_failed, clear, a.versus.in_round) { return }
+    a.res.ir_used = true
+    let room = if a.versus.in_round { a.versus.view.code.clone() } else { "" }
+    a.wishes.push(.Upload(actuon_client.ir.Play { sha256: s.chart.sha256.clone(), chart_path: s.params.path.clone(), replay: bytes, room }))
+}
+
+fn App.place_text(a: App, b: actuon_client.ir.Board) -> str {
+    match b.place() {
+        .Unavailable => a.g.tr("IR: unavailable"),
+        .NoScores => a.g.tr("IR: no scores yet"),
+        .Players { total } => a.g.fill("IR: {d} players", ["$total"]),
+        .Ranked { rank, total } => a.g.fill("IR: #{d} of {d}", ["$rank", "$total"]),
+    }
+}
+
+fn App.ir_label(a: App) -> str {
+    let .Some(b) = a.res.board else { return a.g.tr("IR: uploading...") }
+    if b.ok { a.place_text(b) } else { a.g.tr("IR: upload failed") }
+}
+
+fn App.draw_skinned_result(mut a: App) needs { Ui } {
+    a.skin_state.snap = a.res.snap.clone()
+    a.skin_state.clear = a.res.clear
+    a.skin_state.show_clear = true
+    a.skin_state.best_ex = a.res.prev_ex
+    a.skin_state.best_clear = a.res.prev_clear
+    a.skin_state.board = a.res.board.clone()
+    a.skin_state.board_loading = a.res.ir_used && a.res.board is .None
+    if !a.res.skin_fresh {
+        a.res.skin_fresh = true
+        // What play left in the timers would fire here, its fade out above all.
+        for i in 0..a.skin_state.timers.len() { a.skin_state.timers[i] = -1 }
+        a.reload_result_skin()
+        // The skin's clock starts now, so a slow load does not eat its opening.
+        a.res.shown_at = Ticks.ms()
+    }
+    let .Some(sk) = std.mem.take(mut a.result_skin) else { return }
+    let now = Ticks.ms()
+    let shown = (now - a.res.shown_at).to_i64()
+    a.skin_state.timers[1] = if shown >= sk.skin.input_ms.to_i64() { sk.skin.input_ms.to_i64() } else { -1 }
+    if a.res.ir_used {
+        if a.skin_state.timers[172] < 0 { a.skin_state.timers[172] = shown }
+        if a.res.board is .Some(b) {
+            let done: u64 = if b.ok { 173 } else { 174 }
+            if a.skin_state.timers[done] < 0 { a.skin_state.timers[done] = shown }
+        }
+    }
+    let drawn = actuon_client.skin.draw_static(sk.skin, mut a.skin_state, shown, a.g.w, a.g.h, a.g.mouse())
+    a.paint(mut sk, drawn, shown)
+    // Skins have nowhere to put this, so it goes on top, in a corner they rarely fill.
+    if a.res.ir_used {
+        let u = a.g.unit()
+        let size = a.g.scaled(14.0)
+        let label = a.ir_label()
+        let w = a.g.measure(label, size) + 24.0 * u
+        a.g.panel(a.g.w - w - 12.0 * u, a.g.h - 44.0 * u, w, 32.0 * u, "")
+        a.g.text_right(label, a.g.w - 24.0 * u, a.g.h - 37.0 * u, size, SKY)
+    }
+    if a.res.leave_at != 0 && now - a.res.leave_at >= std.num.clamp(sk.skin.fadeout_ms, 0, 5000).to_u64() { a.scene = .Select }
+    a.result_skin = .Some(move sk)
+}
+
+/// The title, a way back and the bars around a full screen.
+fn App.draw_frame(mut a: App, title: str) needs { Ui } {
+    let u = a.g.unit()
+    let x = a.g.w * 0.04
+    let line = std.f32.max(1.0, u)
+    a.g.rect(0.0, 71.0 * u, a.g.w, line, RULE)
+    a.g.disc(x + 23.0 * u, 36.0 * u, 23.0 * u, if a.g.hit(x, 13.0 * u, 46.0 * u, 46.0 * u) { SLAB } else { PLATE })
+    a.g.arrow(x + 23.0 * u, 36.0 * u, 18.0 * u, 2.0 * u, DIM)
+    if a.g.click_in(x, 13.0 * u, 46.0 * u, 46.0 * u) { a.click_key = .Some(KEY_ESCAPE) }
+    a.g.text(title, x + 72.0 * u, 19.0 * u, a.g.scaled(24.0), WHITE)
+    a.g.rect(0.0, a.g.h - 88.0 * u, a.g.w, 88.0 * u, PLATE)
+    a.g.rect(0.0, a.g.h - 88.0 * u, a.g.w, line, RULE)
+}
+
+fn App.draw_record(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    let size = a.g.scaled(14.0)
+    let right = a.g.w * 0.96
+    if a.res.ir_used {
+        let label = a.ir_label()
+        a.g.text_right(label, right, 26.0 * u, size, SKY)
+        right -= a.g.measure(label, size) + 28.0 * u
+    }
+    if a.res.recorded {
+        let lamp = "${a.g.tr("Best lamp")}  ${CLEAR_NAMES[std.num.min(a.res.prev_clear, 10).to_u64()]}"
+        a.g.text_right(lamp, right, 26.0 * u, size, DIM)
+        right -= a.g.measure(lamp, size) + 28.0 * u
+        if !a.res.assisted { return a.g.text_right("${a.g.tr("Best")}  ${score_text(a.res.prev_ex)}", right, 26.0 * u, size, DIM) }
+    }
+    let status = if a.res.recorded { a.g.tr("ASSIST: LAMP ONLY") } else if a.res.paused { a.g.tr("NOT RECORDED: PAUSED") } else if a.res.save_failed { a.g.tr("NOT RECORDED: SAVE FAILED") } else { a.g.tr("NOT RECORDED") }
+    a.g.text_right(status, right, 26.0 * u, size, if a.res.recorded || a.res.paused || a.res.save_failed { AMBER } else { DIM })
+}
+
+/// The centre and the most height a grade below `top` may take, in 720p units.
+fn grade_box(top: f32) -> (f32, f32) {
+    let room = 484.0 - top
+    (top + room / 2.0, std.f32.min(154.0, room))
+}
+
+fn App.draw_headline(mut a: App, age: u64, ex: u32) needs { Ui } {
+    let u = a.g.unit()
+    let x = a.g.w * 0.04
+    let w = a.g.w * 0.413
+    let cx = x + w / 2.0
+    let (y, h, radius) = (122.0 * u, 460.0 * u, 30.0 * u)
+    let art = if a.chart_art[0].is_some() { a.chart_art[0] } else if a.chart_art[1].is_some() { a.chart_art[1] } else { a.chart_art[2] }
+    if art is .Some(tex) {
+        a.g.cover(tex, x, y, w, h, radius, Cover { enter_ms: .Some(age) })
+        let shade = rgb(0x03091c)
+        a.g.vgrad(x, y, w, h * 0.44, shade.alpha(153), shade.alpha(224))
+        a.g.rect(x, y + h * 0.44, w, h * 0.56, shade.alpha(224))
+        a.g.corners(x, y, w, h, radius, BG)
+    } else { a.g.round(x, y, w, h, radius, SHEET) }
+
+    let compact = a.versus.in_round
+    let title_w = std.f32.min(a.g.measure(a.res.title, a.g.scaled(24.0)), w - 40.0 * u)
+    a.g.text_clip(a.res.title, cx - title_w / 2.0, if compact { 133.0 * u } else { 157.0 * u }, title_w, a.g.scaled(24.0), WHITE)
+    let detail = if a.res.course is .Some(c) { "${a.g.tr("Course")}  ${c.0} / ${c.1}" } else {
+        let level = if a.skin_state.playlevel > 0 { " ${a.skin_state.playlevel}" } else { "" }
+        "${mode_name(a.skin_state.mode.index().to_u8())}  ·  ${difficulty_name(a.skin_state.difficulty)}$level"
+    }
+    a.g.text_centered(detail, cx, if compact { 167.0 * u } else { 189.0 * u }, a.g.scaled(16.0), WHITE)
+
+    let (grade_y, grade_h) = grade_box(if compact { result_list_bottom(a.versus.view.players.len()) } else { 214.0 })
+    a.g.rank(rank_of(ex, a.res.notes), cx, grade_y * u, std.f32.min(grade_h * u, w * 0.36) * (0.75 + 0.25 * space(age)), ACCENT)
+    let rate: f64 = if a.res.notes == 0 { 0.0 } else { ex.to_f64() * 50.0 / a.res.notes.to_f64() }
+    a.g.text_centered(CLEAR_NAMES[a.res.clear.index()], cx, if compact { 502.0 * u } else { 484.0 * u }, a.g.scaled(24.0), if a.res.clear is .Failed { DANGER } else { SKY })
+    a.g.text_centered("${std.text.fmt_f64_fixed(rate, 2)}%", cx, if compact { 542.0 * u } else { 524.0 * u }, a.g.scaled(16.0), WHITE)
+}
+
+fn App.draw_judges(mut a: App, age: u64, ex: u32) needs { Ui } {
+    let u = a.g.unit()
+    let sc = a.res.snap.score
+    let x = a.g.w * 0.498
+    let right = a.g.w * 0.954
+    let w = right - x
+    let (s12, s14, s17, s20, s24) = (a.g.scaled(12.0), a.g.scaled(14.0), a.g.scaled(17.0), a.g.scaled(20.0), a.g.scaled(24.0))
+    let score_right = right
+    if a.res.recorded && !a.res.assisted {
+        let delta = ex.to_i64() - a.res.prev_ex.to_i64()
+        let diff = if delta < 0 { "$delta" } else { "+$delta" }
+        a.g.text_right(diff, right, 159.0 * u, s20, if delta < 0 { DANGER } else { ACCENT })
+        score_right -= a.g.measure(diff, s20) + 16.0 * u
+    }
+    a.g.text(a.g.tr("EX score"), x, 149.0 * u, s17, WHITE)
+    let score = score_text(ex)
+    let large = a.g.measure(score, a.g.scaled(48.0)) < score_right - x - 92.0 * u
+    a.g.text_right(score, score_right, if large { 130.0 * u } else { 139.0 * u }, a.g.scaled(if large { 48.0f32 } else { 32.0f32 }), WHITE)
+    for y in [206.0f32, 449.0] { a.g.rect(x - 8.0 * u, y * u, w + 16.0 * u, std.f32.max(1.0, u), RULE) }
+
+    let (early, late) = (0u32, 0u32)
+    for i in 0..5u64 {
+        let rise = 12.0 * (1.0 - fast(age.saturating_sub(i * 20)))
+        let y = (238.0 + 45.0 * i.to_f32() + rise) * u
+        let col = if i == 0 { SKY } else { WHITE }
+        let v = sc.counts[i]
+        a.g.text(JUDGE_NAMES[i], x, y - 11.0 * u, s17, col)
+        if !a.skin_state.autoplay && actuon_client.session.is_timed_hit(i.to_u8()) && v[0] + v[1] > 0 {
+            early += v[0]
+            late += v[1]
+            a.g.text_right("FAST ${v[0]}", x + 0.47 * w, y - 9.0 * u, s12, DIM)
+            a.g.text_right("SLOW ${v[1]}", x + 0.7 * w, y - 9.0 * u, s12, DIM)
+        }
+        a.g.text_right(score_text(v[0] + v[1]), right, y - 17.0 * u, s24, col)
+    }
+    a.g.text(a.g.tr("Max combo"), x, 469.0 * u, s17, WHITE)
+    a.g.text_right(score_text(sc.max_combo), right, 463.0 * u, s24, WHITE)
+    a.g.text("BP", x, 514.0 * u, s17, WHITE)
+    a.g.text_right(score_text(sc.miss_count()), right, 508.0 * u, s24, WHITE)
+    a.g.text("${a.g.tr("Empty poor")}  ${sc.count(.Ms)}", x + w * 0.3, 515.0 * u, s14, DIM)
+
+    let gauge_w = w * 0.4
+    a.g.text("${a.g.tr("Gauge")}  ${dec(a.res.snap.gauge, 1)}%", x + w * 0.3, 463.0 * u, s12, DIM)
+    a.g.rect(x + w * 0.3, 485.0 * u, gauge_w, 4.0 * u, RULE)
+    a.g.rect(x + w * 0.3, 485.0 * u, gauge_w * std.f32.clamp(a.res.snap.gauge / 100.0, 0.0, 1.0), 4.0 * u, if a.res.clear is .Failed { DANGER } else { ACCENT })
+    if early > 0 || late > 0 {
+        a.g.text(a.g.tr("Hit timing"), x, 554.0 * u, s17, WHITE)
+        a.g.text_right("SLOW $late", right, 555.0 * u, s14, DANGER)
+        let early_right = right - a.g.measure("SLOW $late", s14) - 24.0 * u
+        a.g.text_right("FAST $early", early_right, 555.0 * u, s14, SKY)
+    }
+}
+
+fn App.draw_timing(mut a: App, x: f32, y: f32, w: f32, h: f32) needs { Ui } {
+    let u = a.g.unit()
+    if a.result_skin.is_some() { a.g.panel(x, y, w, h, "TIMING") }
+    let t = a.res.timing
+    if t.hits == 0 { return }
+    let side = 150.0 * u
+    let gx = x + 8.0 * u
+    let gw = w - 16.0 * u - side
+    let top = y + 20.0 * u
+    let gh = h - 26.0 * u
+    a.g.rect(gx, top + gh, gw, std.f32.max(1.0, u), RULE)
+    let most: u32 = 1
+    for b in t.bins { most = std.num.max(most, b) }
+    let bw = gw / TIMING_BINS.to_f32()
+    let middle = TIMING_BINS / 2
+    for i in 0..TIMING_BINS {
+        let bh = gh * t.bins[i].to_f32() / most.to_f32()
+        let col = if i < middle { SKY } else if i > middle { DANGER } else { WHITE }
+        a.g.rect(gx + i.to_f32() * bw, top + gh - bh, std.f32.max(bw - 1.0, 1.0), bh, col)
+    }
+    a.g.rect(gx + gw / 2.0 - 1.0, top, 1.0, gh, WHITE.alpha(120))
+    let tx = x + w - side
+    let size = a.g.scaled(12.0)
+    let mean_ms = t.mean_fast_us.to_f32() / 1000.0
+    a.g.text("${if mean_ms >= 0.0 { "FAST" } else { "SLOW" }} ${dec(mean_ms.abs(), 1)} ms", tx, y + 6.0 * u, size, DIM)
+    a.g.text("SD ${dec(t.deviation_us.to_f32() / 1000.0, 1)} ms", tx, y + 24.0 * u, size, DIM)
+    if t.suggested_offset_ms(a.cfg.judge_offset_ms) is .Some(ms) { a.g.text("OFFSET $ms ms", tx, y + 42.0 * u, size, SKY) }
+}
+
+fn App.can_retry(a: App) -> bool { a.result_skin is .None && a.res.course is .None && !a.versus.in_round }
+
+fn App.draw_result_actions(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    let pad = a.g.w * 0.04
+    let y = a.g.h - 71.0 * u
+    let h = 54.0 * u
+    let (s14, s16) = (a.g.scaled(14.0), a.g.scaled(16.0))
+    let guide = a.guide_key(a.cfg.p1[0], "Enter")
+    let label = if a.versus.in_round { a.g.tr("Room") } else { a.g.tr("Song select") }
+    let key_w = a.g.measure(guide, s14) + 14.0 * u
+    let label_w = a.g.measure(label, s16)
+    let w = std.f32.max(232.0 * u, label_w + key_w + 76.0 * u)
+    let x = a.g.w - pad - w
+    let lx = x + (w - label_w - key_w - 20.0 * u) / 2.0
+    a.g.round(x, y, w, h, h / 2.0, if a.g.hit(x, y, w, h) { HOVER } else { ACCENT })
+    a.g.text(label, lx, y + 16.0 * u, s16, INK)
+    let kx = lx + label_w + 20.0 * u
+    a.g.outline(kx, y + 16.0 * u, key_w, 22.0 * u, 5.0 * u, u, INK.alpha(100))
+    a.g.text_centered(guide, kx + key_w / 2.0, y + 17.0 * u, s14, INK)
+
+    let retry = a.g.tr("Play again")
+    let rw = a.g.measure(retry, s16) + 80.0 * u
+    if a.res.timing.hits > 0 { a.draw_timing(pad + rw + 24.0 * u, y - 6.0 * u, x - pad - rw - 48.0 * u, 66.0 * u) }
+    if !a.can_retry() { return }
+    a.g.round(pad, y, rw, h, h / 2.0, if a.g.hit(pad, y, rw, h) { RULE } else { SLAB })
+    a.g.text(retry, pad + 56.0 * u, y + 16.0 * u, s16, WHITE)
+    let (cx, cy) = (pad + 35.0 * u, y + h / 2.0)
+    a.g.ring(cx, cy, 9.0 * u, 2.0 * u, -2.85, 2.48, WHITE)
+    a.g.stroke(cx - 8.0 * u, cy - 10.0 * u, cx - 8.0 * u, cy - 2.0 * u, 2.0 * u, WHITE)
+    a.g.stroke(cx - 8.0 * u, cy - 2.0 * u, cx, cy - 2.0 * u, 2.0 * u, WHITE)
+    if a.g.click_in(pad, y, rw, h) { a.key_result(KEY_R) }
+}
+
+fn App.draw_result(mut a: App) needs { Ui } {
+    if std.mem.take(mut a.res.board) is .Some(b) {
+        if b.page_wanted() is .Some(offset) { a.wishes.push(.BoardPage { sha256: a.res.sha256.clone(), offset, result: true }) }
+        a.res.board = .Some(move b)
+    }
+    if a.result_skin.is_some() {
+        a.draw_skinned_result()
+        if a.res.timing_shown { a.draw_timing(a.g.w * 0.2, a.g.h * 0.72, a.g.w * 0.6, a.g.h * 0.16) }
+        return
+    }
+    let ex = a.res.snap.score.ex_score()
+    let age = Ticks.ms() - a.scene_shown_at
+    a.draw_frame(a.g.tr("Play result"))
+    a.draw_record()
+    let body = a.g.slide(0.0, a.g.body_inset())
+    a.draw_headline(age, ex)
+    a.draw_judges(age, ex)
+    a.g.end_slide(body)
+    a.draw_result_actions()
+}
+
+fn App.key_result(mut a: App, sc: u32) needs { Ui } {
+    if sc == KEY_R && a.can_retry() {
+        a.sfx(.Confirm)
+        return a.start_play(a.load.start.clone())
+    }
+    if sc == KEY_RETURN || sc == KEY_ESCAPE || sc == KEY_SPACE {
+        if a.res.leave_at != 0 { return }
+        a.sfx(.Back)
+        if a.result_skin is .None {
+            a.scene = .Select
+            return
+        }
+        a.res.leave_at = Ticks.ms()
+        a.skin_state.timers[2] = a.res.leave_at.to_i64() - a.res.shown_at.to_i64()
+    }
+    if sc == KEY_T { a.res.timing_shown = !a.res.timing_shown }
+    // The mouse wheel arrives as these too.
+    if (sc == KEY_UP || sc == KEY_DOWN) && std.mem.take(mut a.res.board) is .Some(b) {
+        b.scroll(if sc == KEY_UP { -1 } else { 1 })
+        a.res.board = .Some(move b)
+    }
+}

@@ -1,0 +1,103 @@
+namespace actuon_client.skin_json
+
+fn built(text: str, dir: str = ".") -> Option<actuon_client.skin.Skin> needs { std.sys.Fs, std.sys.Stdio } {
+    let root = (try parse(text)).ok()?
+    (try build(actuon_client.skin.Load { path: std.path.join(dir, "s.json"), cache: "" }, root, root)).ok()
+}
+
+test "comments and trailing commas are dropped, but not inside text" {
+    assert sanitize("{\"a\":[1,2,],// x,\n \"b\":\"//,]\",}") == "{\"a\":[1,2],\n \"b\":\"//,]\"}"
+    assert text(parse("/* a */{\"k\":\"v\\\"/*\",}")?, "k") == "v\"/*"
+    assert (try parse("{\"a\":1 /* open")).ok().is_none()
+}
+
+test "includes that climb, are absolute or fan out are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skininc")?
+        defer tmp.close()?
+        let dir = tmp.path().clone()
+        actuon_client.skin_files.put_text(dir, "twice.json", "[{\"include\":\"twice.json\"},{\"include\":\"twice.json\"}]")?
+        actuon_client.skin_files.put_text(dir, "part.json", "[{\"id\":\"-111\",\"dst\":[{\"w\":5}]}]")?
+        for path in ["../x.json", "/etc/hostname", "missing.json", "twice.json"] { assert built("{\"a\":{\"include\":\"$path\"}}", dir).is_none() }
+        let .Some(skin) = built("{\"destination\":[{\"include\":\"part.json\"}]}", dir) else { assert false; return }
+        assert skin.objects.len() == 1 && skin.objects[0].keys[0].w == 5.0
+    }
+}
+
+test "includes stop at the skin's byte budget" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skinbig")?
+        defer tmp.close()?
+        actuon_client.skin_files.put_text(tmp.path(), "big.json", "\"${"x".repeat(1_048_574)}\"")?
+        let one = "{\"include\":\"big.json\"}"
+        assert built("{\"a\":[$one]}", tmp.path()).is_some()
+        assert built("{\"a\":[$one${",$one".repeat(8)}]}", tmp.path()).is_none()
+    }
+}
+
+test "assets outside the skin folder are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skinasset")?
+        defer tmp.close()?
+        actuon_client.skin_files.put(tmp.path(), "skin/in.png", b"")?
+        actuon_client.skin_files.put(tmp.path(), "out.png", b"")?
+        let dir = std.path.join(tmp.path(), "skin")
+        let l = Loader { skin: actuon_client.skin.Skin {}, options: Set.new(), cache: "", walk: actuon_client.skin_files.Walk.new(dir), rules: [] }
+        assert l.asset("in.png").is_some()
+        assert l.asset("$dir/in.png").is_some()
+        for path in ["../out.png", "..\\out.png", "$dir/../out.png", "/etc/hostname"] { assert l.asset(path).is_none() }
+    }
+}
+
+test "hostile numbers in a JSON skin are bounded" {
+    provide { std.sys.Host } {
+        let .Some(skin) = built(r#"{"value":[{"id":"n","divx":2147483647,"divy":2147483647,"digit":2147483647}],
+            "gauge":{"id":"g","parts":2147483647},
+            "destination":[
+                {"if":-2147483648,"value":{"id":"never"}},
+                {"id":"n","op":[-2147483648],"dst":[{"x":2147483647,"y":-2147483648,"w":1e300,"h":-1e300,"time":2147483647},{"time":-2147483648}]},
+                {"id":"g","dst":[{"x":1}]}
+            ]}"#) else { assert false; return }
+        let n = skin.objects.len()
+        assert skin.objects[n - 2].src.divx == actuon_client.skin.MAX_DIV
+        assert skin.objects[n - 2].digits == 32
+        assert skin.objects[n - 2].keys[0].w == 10_000_000.0
+        assert skin.objects[n - 1].parts == actuon_client.skin.MAX_PARTS
+        let deep = "{\"destination\":[{\"if\":${"[".repeat(100_000)}1${"]".repeat(100_000)},\"value\":{\"id\":\"n\"}}]}"
+        assert (try parse(deep)).ok().is_none()
+        let .Some(tiny) = built("{\"w\":0,\"h\":-5}") else { assert false; return }
+        assert tiny.w >= 1.0 && tiny.h >= 1.0
+    }
+}
+
+test "conditions pick parts by the player's options and the song's" {
+    provide { std.sys.Host } {
+        let root = parse(r#"{"property":[{"name":"P","def":"b","item":[{"name":"a","op":901},{"name":"b","op":902}]}],
+            "destination":[
+                {"if":[901],"value":{"id":"-111","dst":[{"x":1}]}},
+                {"if":[902,[-901]],"values":[{"id":"-111","dst":[{"x":2}]}]},
+                {"if":[33],"value":{"id":"-111","dst":[{"x":3}]}}
+            ]}"#)?
+        let l = actuon_client.skin.Load { path: "s.json", cache: "" }
+        let _ = l.options.insert(33)
+        let skin = build(l, root, root)?
+        assert skin.objects.len() == 2 && skin.objects[0].keys[0].x == 2.0 && skin.objects[1].keys[0].x == 3.0
+        l.conf.property.insert("P", "a")
+        assert build(l, root, root)?.objects[0].keys[0].x == 1.0
+    }
+}
+
+test "a destination's fields are read, its keys bottom-up" {
+    provide { std.sys.Host } {
+        let .Some(skin) = built(r#"{"h":100,"value":[{"id":"n","divx":10}],
+            "destination":[
+                {"id":"n","offset":3,"dst":[{"x":1,"y":10,"w":4,"h":20},{"time":50,"x":7}],"mouseRect":{"x":2,"y":3,"w":40,"h":5}},
+                {"id":"n","dst":[{"x":1}]}
+            ]}"#) else { assert false; return }
+        let o = skin.objects[0]
+        assert o.kind is .Number && o.lifted
+        assert o.keys[0].y == 70.0 && o.keys[1].x == 7.0 && o.keys[1].y == 70.0
+        assert o.mouse_rect == .Some(actuon_client.skin.Rect { x: 2.0, y: 3.0, w: 40.0, h: 5.0 })
+        assert skin.objects[1].mouse_rect.is_none()
+    }
+}

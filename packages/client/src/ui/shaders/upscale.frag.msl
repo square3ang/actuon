@@ -1,0 +1,18 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_17 [[color(0)]];
+};
+
+fragment main0_out main0(texture2d<float> _8 [[texture(0)]], texture2d<float> _10 [[texture(1)]], sampler _11 [[sampler(2)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float3 _46 = _10.sample(_11, (gl_FragCoord.xy / float2(uint2(_8.get_width(0u), _8.get_height(0u))))).xyz;
+    out.m_17 = float4(fast::clamp(_46 + float3(_8.read(uint2(int2(fast::clamp(gl_FragCoord.xy, float2(-2147483648.0), float2(2147483520.0)))), 0).x - dot(_46, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875))), float3(0.0), float3(1.0)), 1.0);
+    return out;
+}
+

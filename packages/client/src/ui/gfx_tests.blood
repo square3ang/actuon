@@ -1,0 +1,193 @@
+namespace actuon_client.ui
+
+fn near(a: f32, b: f32, by: f32 = 0.001) -> bool { (a - b).abs() <= by }
+
+test "only spatial springs overshoot, then settle" {
+    assert fast(0) == 0.0
+    assert space(0) == 0.0
+    assert near(fast(144), 1.094)
+    assert near(space(276), 1.015)
+    assert near(slow_space(370), 1.015)
+    assert fast(320) == 1.0
+    assert space(460) == 1.0
+    assert slow_space(640) == 1.0
+    assert fade(0) == 0.0
+    for ms in 0..190u64 { assert fade(ms) < fade(ms + 1) }
+    for ms in 0..125u64 { assert fast_fade(ms) < fast_fade(ms + 1) }
+}
+
+fn in_bounds(g: Gfx) -> bool {
+    for i in g.batch.idx { if i.to_u64() >= g.batch.verts.len() { return false } }
+    true
+}
+
+test "a batch keeps one draw while only shapes and one texture alternate" {
+    let b = Batch {}
+    let v = [vert(0.0, 0.0, WHITE); 4]
+    let sharp = State { nearest: true }
+    b.quad(0, State {}, v)
+    b.quad(7, sharp, v)
+    b.quad(0, State {}, v)
+    b.quad(7, sharp, v)
+    assert b.cmds.len() == 1
+    assert b.cmds[0].tex == 7
+    assert b.cmds[0].nearest == 1
+    assert b.cmds[0].count == 24
+    b.quad(8, State {}, v)
+    b.quad(0, State { add: true }, v)
+    assert b.cmds.len() == 3
+}
+
+test "nested slides move drawing, hits and clip together without moving adjacent controls" {
+    let g = Gfx { mx: 28.0, my: 10.0 }
+    g.rect(0.0, 0.0, 1.0, 1.0, WHITE)
+    let scene = g.slide(8.0, 0.0)
+    let pane = g.slide(0.0, -5.0)
+    assert g.hit(20.0, 15.0, 1.0, 1.0)
+    g.clip(20.0, 15.0, 1.0, 1.0)
+    g.rect(20.0, 15.0, 1.0, 1.0, WHITE)
+    g.unclip()
+    g.end_slide(pane)
+    assert g.hit(20.0, 10.0, 1.0, 1.0)
+    g.end_slide(scene)
+    assert g.hit(28.0, 10.0, 1.0, 1.0)
+    assert g.batch.cmds[1].clip_x == 28
+    assert g.batch.cmds[1].clip_y == 10
+    assert g.batch.verts[0].x == 0.0
+    assert g.batch.verts[4].x == 28.0
+    assert g.batch.verts[4].y == 10.0
+}
+
+fn stroke_fades(width: f32, alpha: u8, radius: f32) -> bool {
+    let g = Gfx {}
+    g.stroke(0.0, 0.0, 6.0, 8.0, width, WHITE.alpha(200))
+    let fringe = false
+    let core = false
+    for v in g.batch.verts {
+        let t = std.f32.clamp((6.0 * v.x + 8.0 * v.y) / 100.0, 0.0, 1.0)
+        let distance = std.f32.hypot(v.x - 6.0 * t, v.y - 8.0 * t)
+        if v.a == 0 {
+            fringe = true
+            if !near(distance, radius + 1.0) { return false }
+        } else {
+            core = true
+            if v.a != alpha || !near(distance, radius) { return false }
+        }
+    }
+    fringe && core
+}
+
+test "icon strokes fade for one pixel around both caps and keep subpixel weight" {
+    assert stroke_fades(2.0, 200, 0.5)
+    assert stroke_fades(0.5, 100, 0.0)
+    let g = Gfx {}
+    g.ring(10.0, 10.0, 8.0, 2.0, 0.0, std.f32.PI, WHITE)
+    g.ring(10.0, 10.0, 8.0, 2.0, 0.0, std.f32.TAU, WHITE)
+    g.heart(10.0, 10.0, 8.0, WHITE)
+    g.swords(10.0, 10.0, 1.0, WHITE)
+    assert g.batch.cmds.len() == 1
+    assert in_bounds(g)
+}
+
+test "a rounded row crops the texture without stretching and batches both fades and border" {
+    let g = Gfx {}
+    g.cover(Texture { id: 7, w: 100.0, h: 100.0 }, 10.0, 20.0, 200.0, 40.0, 8.0, Cover { crop_y: 0.25, alpha: 180 })
+    for v in g.batch.verts {
+        assert near(v.u, (v.x - 10.0) / 200.0, 0.0001)
+        assert near(v.v, 0.2 + (v.y - 20.0) / 200.0, 0.0001)
+        assert v.a == 180
+        assert v.x > 10.0 || v.y > 20.0
+    }
+    g.row_shade(10.0, 20.0, 200.0, 40.0, 8.0, 1.0)
+    g.outline(10.0, 20.0, 200.0, 40.0, 8.0, 3.0, ACCENT)
+    assert g.batch.cmds.len() == 1
+    assert g.batch.cmds[0].tex == 7
+    assert in_bounds(g)
+}
+
+test "a cover's entrance keeps the rounded mask fixed and the crop inside the image" {
+    for age in [0u64, 276, 460] {
+        let g = Gfx {}
+        g.cover(Texture { id: 7, w: 200.0, h: 100.0 }, 0.0, 0.0, 200.0, 100.0, 10.0, Cover { enter_ms: .Some(age) })
+        assert g.batch.verts[0].x == 200.0
+        assert if age == 0 { g.batch.verts[0].u < 1.0 } else { g.batch.verts[0].u == 1.0 }
+        for p in g.batch.verts { assert p.u >= 0.0 && p.u <= 1.0 && p.v >= 0.0 && p.v <= 1.0 }
+    }
+}
+
+test "a sprite flips by swapping texture coordinates and turns about its pivot" {
+    let t = Texture { id: 7, w: 10.0, h: 10.0 }
+    let dst = actuon_client.skin.Rect { x: 100.0, y: 100.0, w: 10.0, h: 10.0 }
+    let flipped = sprite_verts(t, t.whole(), dst, actuon_client.skin.Look { flip_x: true })
+    assert flipped[0].u == 1.0
+    assert flipped[1].u == 0.0
+    let turned_ = sprite_verts(t, t.whole(), dst, actuon_client.skin.Look { angle: 90.0 })
+    assert near(turned_[1].x, 100.0)
+    assert near(turned_[1].y, 110.0)
+}
+
+test "only an axis past the limit is squeezed" {
+    let image = Pixels { px: [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4], w: 4, h: 1 }
+    assert squeeze(image, 2, 1) == [1u8, 1, 1, 1, 3, 3, 3, 3]
+}
+
+test "a chart image claiming to be huge is refused before decoding" {
+    provide { Surfaces } {
+        // A TGA header: 8 bit grey, width and height at bytes 12 to 15.
+        let tga = Vec.zeroed_u8(18)
+        tga[2] = 3
+        tga[16] = 8
+        tga[12] = 0xff
+        tga[13] = 0x3f
+        tga[14] = 0xff
+        tga[15] = 0x3f
+        assert decode(tga, MAX_CHART_IMAGE_PX).is_none()
+        assert decode(b"not an image", MAX_CHART_IMAGE_PX).is_none()
+        tga[12] = 1
+        tga[13] = 0
+        tga[14] = 1
+        tga[15] = 0
+        tga.push(0)
+        assert decode(tga, MAX_CHART_IMAGE_PX).is_some()
+    }
+}
+
+test "built-in fonts cover Latin, Hangul, Japanese and Chinese, and measuring matches rendering" {
+    provide { Fonts, Surfaces } {
+        assert Fonts.init()
+        let g = Gfx {}
+        g.open_fonts()
+        let main = g.fonts[font_index(16)]
+        let cjk = g.cjk_fonts[font_index(16)]
+        for cp in [0x41u32, 0xD55C] { assert pick(main, cjk, cp) == main }
+        for cp in [0x3042u32, 0x30A2, 0x8BED, 0x8A9E] { assert pick(main, cjk, cp) == cjk }
+        assert runs(main, cjk, "オン + Boost").len() == 2
+        for text in ["FREEDOM DiVE", "한글 테스트", "曲タイトル [ANOTHER]", "オン + Boost 123"] {
+            for size in [14u32, 24, 48] {
+                let font = g.font_for(size)
+                let surface = g.render_runs(font, size, text)
+                let w: i32 = 0
+                let h: i32 = 0
+                Surfaces.size(surface, mut w, mut h)
+                Surfaces.destroy(surface)
+                assert g.measure_runs(font, size, text) == .Some((w.to_f32(), h.to_f32()))
+            }
+        }
+        for f in g.fonts { Fonts.close(f) }
+        for f in g.cjk_fonts { Fonts.close(f) }
+        Fonts.quit()
+    }
+}
+
+test "a screenshot is written as PNG, and BMP when the name asks" {
+    provide { std.sys.Host, Fonts, Surfaces } {
+        let dir = std.test.TempDir.with_prefix("actuon-shot")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for want in [("a.png", 0x89u8), ("a.bmp", 0x42u8)] {
+            let path = "${dir.path()}/${want.0}"
+            assert write_shot(Fonts.canvas(2, 1), path)
+            assert std.sys.Fs.read(path)?[0] == want.1
+        }
+        assert !write_shot(Fonts.canvas(1, 1), "${dir.path()}/no/such/a.png")
+    }
+}

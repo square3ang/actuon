@@ -1,0 +1,79 @@
+namespace actuon_client.skin_sound
+
+test "stepping through sets stops at both ends" {
+    let list = ["a", "b"]
+    assert next_set("", list, 1) == "a"
+    assert next_set("b", list, 1) == "b"
+    assert next_set("a", list, -1) == ""
+    assert next_set("gone", list, -1) == ""
+}
+
+test "one-shot slots skip the music's slots" {
+    let s = State { slot: actuon_client.mixer.UI_SLOTS - 1 }
+    assert next_slot(mut s) == actuon_client.mixer.UI_SLOTS - 1
+    assert next_slot(mut s) == actuon_client.mixer.FIRST_ONESHOT_SLOT
+}
+
+test "a script naming a new sound every frame stops adding them" {
+    let s = State {}
+    for i in 0..MAX_ENTRIES + 10 { let _ = note_request(mut s, "missing/$i.ogg", .Cache, 1.0) }
+    assert s.entries.len() == MAX_ENTRIES
+    assert entry(mut s, "missing/0.ogg") == .Some(0u64)
+}
+
+test "a looped sound keeps its slot and one-shot sounds skip it until it stops" {
+    let s = State {}
+    let _ = note_request(mut s, "loop.ogg", .Loop, 1.0)
+    assert due(mut s).is_empty()
+    s.entries[0].load = .Ready(3)
+    let started = due(mut s)
+    assert started.len() == 1 && started[0].sound == 3 && started[0].repeat
+    let held = started[0].slot
+    let _ = note_request(mut s, "loop.ogg", .Loop, 0.5)
+    assert due(mut s)[0].slot == held
+    for _ in 0..22 { assert next_slot(mut s) != held }
+    assert note_request(mut s, "loop.ogg", .Stop, 0.0) == .Some(held)
+    let reused = false
+    for _ in 0..actuon_client.mixer.UI_SLOTS { if next_slot(mut s) == held { reused = true } }
+    assert reused
+}
+
+test "workers load a burst of sounds, each one once" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.Log.Null, std.tasks.PoolTasks } {
+        let e = actuon_client.engine.Engine.new(48000, "", actuon_client.engine.Device { silent: true })
+        let p = Player.new()
+        for i in 0..40 { p.request(e, "missing/$i.ogg", .Play, 1.0) }
+        p.request(e, "tests/audio/short_tone.flac", .Cache, 1.0)
+        let sound = scope {
+            let a = fork { p.run(e) }
+            let b = fork { p.run(e) }
+            let sound: Option<u64> = .None
+            for _ in 0..1000 {
+                sound = p.sound("tests/audio/short_tone.flac")
+                if sound.is_some() { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            p.stop()
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            sound
+        }
+        p.tick(e)
+        Player.close(move p)
+        actuon_client.engine.Engine.close(move e)
+        assert sound == .Some(0u64)
+    }
+}
+
+test "sets are the folders that hold a known sound, however deep" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sets")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(tmp.join("a/b")?)?
+        std.sys.Fs.write(tmp.join("a/b/select.ogg")?, [])?
+        std.sys.Fs.write(tmp.join("a/other.ogg")?, [])?
+        let out: Vec<str> = []
+        collect_sets(tmp.join("a")?, ["select", "decide"], 3, mut out)
+        assert out == [tmp.join("a/b")?]
+    }
+}

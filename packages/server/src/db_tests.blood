@@ -1,0 +1,33 @@
+namespace actuon_server
+
+test "databases that stored charts open" {
+    provide { Sqlite } {
+        for old in [
+            "CREATE TABLE chart(sha256 TEXT PRIMARY KEY, format INTEGER NOT NULL, owner INTEGER NOT NULL); INSERT INTO chart VALUES('a',1,7);",
+            "CREATE TABLE chart(sha256 TEXT PRIMARY KEY, owner INTEGER NOT NULL, size INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT ''); INSERT INTO chart VALUES('a',7,5,'t','r');",
+        ] {
+            let db = Db.open(":memory:")?
+            defer db.close()
+            db.exec(old)?
+            initialize(db)?
+            initialize(db)?
+            db.run("INSERT INTO chart(sha256,title,artist) VALUES('b','t','r')", [])?
+            assert db.count("SELECT COUNT(*) FROM chart", [])? == 2
+        }
+    }
+}
+
+test "values go through a statement and back" {
+    provide { Sqlite } {
+        let db = Db.open(":memory:")?
+        defer db.close()
+        let st = db.prepare("SELECT ?1, ?2, NULL", [.Int(-5), .Text("한글 '; DROP")])?
+        defer st.finalize()
+        assert st.next()?
+        assert st.int(0) == -5
+        assert st.text(1) == "한글 '; DROP"
+        assert st.text(2) == ""
+        assert !st.next()?
+        assert (try db.exec("nonsense")) is .Err(_)
+    }
+}

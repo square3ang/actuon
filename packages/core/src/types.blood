@@ -1,0 +1,218 @@
+namespace actuon_core
+
+pub const MAX_LANES: u64 = 18
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Mode {
+    Beat5
+    Beat7
+    Beat10
+    Beat14
+    Popn9
+    /// Qwilight's modes, set by a #4K or #6K header. beatoraja has neither.
+    Beat4
+    Beat6
+}
+
+pub fn Mode.keys(m: Mode) -> u8 {
+    match m {
+        .Beat5 | .Beat6 => 6,
+        .Beat7 => 8,
+        .Beat10 => 12,
+        .Beat14 => 16,
+        .Popn9 => 9,
+        .Beat4 => 4,
+    }
+}
+
+pub fn Mode.players(m: Mode) -> u8 {
+    if m is .Beat10 | .Beat14 { 2 } else { 1 }
+}
+
+/// The side whose scratch `lane` is.
+pub fn Mode.scratch_of(m: Mode, lane: u8) -> Option<u8> {
+    match m {
+        .Beat5 if lane == 5 => .Some(0),
+        .Beat7 if lane == 7 => .Some(0),
+        .Beat10 if lane == 5 => .Some(0),
+        .Beat10 if lane == 11 => .Some(1),
+        .Beat14 if lane == 7 => .Some(0),
+        .Beat14 if lane == 15 => .Some(1),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum NoteKind { Normal, LnStart, LnEnd, Mine }
+
+@derive(Copy, Eq, Show)
+pub enum LnType { Ln, Cn, Hcn }
+
+@derive(Copy, Eq, Show)
+pub struct Note {
+    pub time_us: i64
+    /// Scroll position: measures, weighted by #SCROLL.
+    pub y: f64 = 0.0
+    pub wav: i32
+    /// Index of the paired LN end/start in `Chart.notes`, or -1.
+    pub pair: i32 = -1
+    pub lane: u8
+    pub kind: NoteKind
+    pub ln_type: LnType = .Ln
+    /// The chart leaves this LN's type open, so the player's LN mode decides it.
+    pub ln_open: bool = false
+    pub damage: f32 = 0.0
+    pub wav_start_us: i64 = 0
+    pub wav_dur_us: i64 = 0
+    /// An LN head whose end a later note overwrote: jbms-parser keeps that end off the lane but still judges the hold to it.
+    pub dropped_end_us: Option<i64> = .None
+}
+
+/// Counted once per note in graphs and density, as beatoraja shows them: an LN by its head.
+pub fn Note.graphed(n: Note) -> bool { n.kind is .Normal | .LnStart }
+
+@derive(Copy, Eq, Show)
+pub struct Hidden { pub time_us: i64, pub wav: i32, pub lane: u8 }
+
+@derive(Copy, Eq, Show)
+pub struct BgSound { pub time_us: i64, pub wav: i32, pub wav_start_us: i64 = 0, pub wav_dur_us: i64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum BgaLayer { Base, Layer, Poor }
+
+@derive(Copy, Eq, Show)
+pub struct BgaEvent { pub time_us: i64, pub id: i32, pub layer: BgaLayer }
+
+/// One point on the tempo map; between points y and time advance linearly (after `stop_us`).
+@derive(Copy, Eq, Show)
+pub struct Timeline {
+    pub time_us: i64
+    pub y: f64
+    pub section: f64
+    pub bpm: f64
+    pub stop_us: i64
+    pub scroll: f64
+    pub speed: f64
+    pub bar: bool
+}
+
+pub struct Chart {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub artist: str = ""
+    pub subartist: str = ""
+    pub genre: str = ""
+    pub stagefile: str = ""
+    pub backbmp: str = ""
+    pub banner: str = ""
+    pub preview: str = ""
+    pub playlevel: str = ""
+    pub difficulty: i32 = 0
+    /// Percent scale after BMSPlayerRule.validate (LR2 rule: RANK 0..3 = 25,50,75,100).
+    pub judgerank: i32 = 75
+    pub total: f64 = 0.0
+    pub total_defined: bool = false
+    pub bpm: f64 = 0.0
+    pub min_bpm: f64 = 0.0
+    pub max_bpm: f64 = 0.0
+    pub mode: Mode = .Beat5
+    pub is_pms: bool = false
+    pub wavs: Vec<str> = []
+    pub bmps: Vec<str> = []
+    pub notes: Vec<Note> = []
+    pub hidden: Vec<Hidden> = []
+    pub bg: Vec<BgSound> = []
+    pub bga: Vec<BgaEvent> = []
+    pub timelines: Vec<Timeline> = []
+    pub random: Vec<i32> = []
+    pub total_notes: u32 = 0
+    pub last_time_us: i64 = 0
+    pub last_note_us: i64 = 0
+    pub has_ln: bool = false
+    pub has_mine: bool = false
+    pub has_random: bool = false
+    pub has_stop: bool = false
+    /// Lowercase hex; empty for BMSON, which is known by its SHA-256 alone.
+    pub md5: str = ""
+    pub sha256: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParseError { NoBpm, BadRandom, TooBig, TooLong, BadJson }
+
+/// There must be at least one timeline.
+fn timeline_at(tl: [Timeline], t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = tl.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if tl[mid].time_us <= t { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Chart.y_at(c: Chart, t: i64) -> f64 {
+    if c.timelines.is_empty() { return 0.0 }
+    let a = c.timelines[timeline_at(c.timelines, t)]
+    if t < a.time_us { return a.y }
+    let moving = t - a.time_us - a.stop_us
+    if moving <= 0 { return a.y }
+    a.y + moving.to_f64() * a.bpm / 240000000.0 * a.scroll
+}
+
+/// #SPEED lane scale, for rendering only.
+pub fn Chart.speed_at(c: Chart, t: i64) -> f64 {
+    if c.timelines.is_empty() { return 1.0 }
+    let lo = timeline_at(c.timelines, t)
+    let a = c.timelines[lo]
+    let start = a.time_us + a.stop_us
+    if lo + 1 >= c.timelines.len() || t <= start { return a.speed }
+    let b = c.timelines[lo + 1]
+    if b.time_us <= start { return a.speed }
+    a.speed + (b.speed - a.speed) * ((t - start).to_f64() / (b.time_us - start).to_f64())
+}
+
+pub fn Chart.bpm_at(c: Chart, t: i64) -> f64 {
+    if c.timelines.is_empty() || c.timelines[0].time_us > t { return c.bpm }
+    c.timelines[timeline_at(c.timelines, t)].bpm
+}
+
+/// Same rule as BMSPlayerRule.calculateDefaultTotal.
+pub fn default_total(notes: u32) -> f64 {
+    let n = notes.to_f64()
+    160.0 + (n + std.f64.min(std.f64.max(n - 400.0, 0.0), 200.0)) * 0.16
+}
+
+/// The song's last event; bar lines alone do not count, as in BMSModel.getLastMilliTime.
+fn finish_chart(mut c: Chart) {
+    c.hidden.sort_by_key { h => h.time_us }
+    c.bg.sort_by_key { b => b.time_us }
+    c.bga.sort_by_key { b => b.time_us }
+    let last: i64 = 0
+    if !c.notes.is_empty() {
+        c.last_note_us = c.notes[c.notes.len() - 1].time_us
+        last = c.last_note_us
+    }
+    if !c.hidden.is_empty() { last = std.num.max(last, c.hidden[c.hidden.len() - 1].time_us) }
+    if !c.bg.is_empty() { last = std.num.max(last, c.bg[c.bg.len() - 1].time_us) }
+    if !c.bga.is_empty() { last = std.num.max(last, c.bga[c.bga.len() - 1].time_us) }
+    c.last_time_us = last
+}
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Judge { Pg, Gr, Gd, Bd, Pr, Ms }
+
+@derive(Copy, Eq, Ord, Show, std.arena.Ordinal)
+pub enum Clear {
+    NoPlay
+    Failed
+    AssistEasy
+    LightAssistEasy
+    Easy
+    Normal
+    Hard
+    ExHard
+    FullCombo
+    Perfect
+    Max
+}

@@ -1,0 +1,332 @@
+namespace actuon_core
+
+const ONE_NOTE: str = "#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n#00111:01\n"
+
+fn down(t: i64) -> Event { Event { time_us: t, lane: 0, down: true } }
+fn up(t: i64) -> Event { Event { time_us: t, lane: 0, down: false } }
+
+test "gauge auto shift falls through dead gauges and picks the best clearing one" {
+    let s = Sim.new(bms(ONE_NOTE)?, SimConfig { gauge: .ExHard, gas: .SelectToUnder })
+    s.check_failed()
+    assert s.gauge_type == .ExHard
+    s.gauges[GaugeType.ExHard.index()].value = 0.0
+    s.check_failed()
+    assert s.gauge_type == .Hard
+    s.gauges[GaugeType.Hard.index()].value = 0.0
+    s.check_failed()
+    // Nothing clears yet: the best one alive.
+    assert s.gauge_type == .Normal
+    s.gauges[GaugeType.AssistEasy.index()].value = 70.0
+    s.check_failed()
+    assert s.gauge_type == .AssistEasy
+    s.gauges[GaugeType.Normal.index()].value = 85.0
+    s.check_failed()
+    assert s.gauge_type == .Normal && !s.failed
+}
+
+test "the GAS floor, survival to groove and continue" {
+    let c = bms(ONE_NOTE)?
+    let floored = Sim.new(c, SimConfig { gauge: .Hard, gas: .SelectToUnder, gas_floor: .Normal })
+    floored.gauges[GaugeType.Hard.index()].value = 0.0
+    floored.gauges[GaugeType.AssistEasy.index()].value = 70.0
+    floored.check_failed()
+    assert floored.gauge_type == .Normal
+
+    let groove = Sim.new(c, SimConfig { gauge: .ExHard, gas: .SurvivalToGroove })
+    groove.check_failed()
+    assert groove.gauge_type == .ExHard
+    groove.gauges[GaugeType.ExHard.index()].value = 0.0
+    groove.check_failed()
+    assert groove.gauge_type == .Normal && !groove.failed
+
+    let on = Sim.new(c, SimConfig { gauge: .Hard, gas: .ContinuePlay })
+    on.gauges[GaugeType.Hard.index()].value = 0.0
+    on.check_failed()
+    assert !on.failed && on.clear(true) == .Failed
+}
+
+test "the judge algorithm picks which of two close notes a press takes" {
+    // Pressed 70 ms after the first note, 30 ms before the second.
+    let c = bms("#BPM 150\n#WAV01 a.wav\n#00111:01010000000000000000000000000000\n")?
+    assert c.notes[1].time_us - c.notes[0].time_us == 100000
+    for case in [(Algorithm.Duration, 1u64), (Algorithm.Lowest, 0u64)] {
+        let s = Sim.new(c, SimConfig { algorithm: case.0 })
+        s.input(down(c.notes[0].time_us + 70000))
+        assert s.state[case.1] != 0
+    }
+}
+
+test "expand judge widens PGREAT to the GREAT window" {
+    let c = bms("#BPM 120\n#RANK 3\n#WAV01 a.wav\n#00111:01\n")?
+    let s = Sim.new(c, SimConfig { expand_judge: true })
+    s.input(down(c.notes[0].time_us + 50000))
+    assert s.score.count(.Pg) == 1
+}
+
+test "auto scratch plays the scratch and ignores its keys" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00116:01\n")?
+    let lane = c.notes[0].lane
+    let s = Sim.new(c, SimConfig { auto_scratch: true })
+    s.input(Event { time_us: 100000, lane, down: true })
+    assert !s.lanes[lane].down[0]
+    s.advance(c.last_note_us + 1000000)
+    assert s.score.count(.Pg) == 1 && s.score.count(.Ms) == 0
+}
+
+test "judge windows at rank edges" {
+    let c = bms("#BPM 120\n#RANK 3\n#TOTAL 200\n#WAV01 a.wav\n#00111:01\n")?
+    let cases: [(i64, Judge); 9] = [
+        (0, .Pg), (-21000, .Pg), (21000, .Pg), (-21001, .Gr), (60000, .Gr), (60001, .Gd), (120000, .Gd), (-120001, .Bd), (200000, .Bd),
+    ]
+    for case in cases {
+        let s = Sim.new(c, SimConfig {})
+        s.input(down(c.notes[0].time_us + case.0))
+        assert s.score.count(case.1) == 1
+    }
+}
+
+test "missed note becomes POOR after BAD window, frame cadence does not matter" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00111:01\n")?
+    let a = Sim.new(c, SimConfig {})
+    a.advance(2199000)
+    assert a.score.count(.Pr) == 0
+    a.advance(2300000)
+    assert a.score.count(.Pr) == 1
+    let b = Sim.new(c, SimConfig {})
+    let t: i64 = 0
+    while t < 2300000 {
+        b.advance(t)
+        t += 333
+    }
+    b.advance(2300000)
+    assert b.score == a.score && b.gauge() == a.gauge()
+}
+
+test "empty POOR only within 1s before a note and keeps combo" {
+    let s = Sim.new(bms("#BPM 120\n#WAV01 a.wav\n#00111:01\n")?, SimConfig {})
+    s.input(down(500000))
+    s.input(up(500100))
+    assert s.score.count(.Ms) == 0
+    s.input(down(1500000))
+    s.input(up(1500100))
+    assert s.score.count(.Ms) == 1 && s.score.passed == 0
+    s.input(down(2000000))
+    assert s.score.count(.Pg) == 1 && s.score.combo == 1
+}
+
+test "a key in the lead-in before the song judges nothing" {
+    let c = bms("#BPM 240\n#WAV01 a.wav\n#00011:0100\n")?
+    let note = c.notes[0].time_us
+    let s = Sim.new(c, SimConfig {})
+    // Within a second of the note, so once the song plays this press would be an empty POOR.
+    assert note < 600000
+    s.input(down(-400000))
+    s.input(up(-300000))
+    assert s.score.count(.Ms) == 0
+    s.input(down(note))
+    assert s.score.count(.Pg) == 1
+}
+
+test "LR2 LN: one note, judged at release; early release is BAD" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00151:0101\n")?
+    assert c.total_notes == 1 && c.notes[0].dropped_end_us.is_none()
+    let head = c.notes[0].time_us
+    let held = Sim.new(c, SimConfig {})
+    held.input(down(head))
+    held.advance(head + 1000)
+    // Renderers rely on this: the head has no state yet, so only `processing` says it was hit.
+    assert held.score.passed == 0 && held.state[0] == 0 && held.lanes[0].processing == c.notes[0].pair
+    held.advance(c.notes[1].time_us + 2000)
+    assert held.score.count(.Pg) == 1
+    let early = Sim.new(c, SimConfig {})
+    early.input(down(head))
+    early.input(up(head + 100000))
+    assert early.score.count(.Bd) == 1 && early.score.combo == 0
+}
+
+test "a long note head whose end a later note overwrote is held to that end, as in endlessdream" {
+    let ln = bms("#BPM 120\n#WAV01 a.wav\n#00151:0101\n#00111:0001\n")?
+    let end = ln.notes[1].time_us
+    let head = ln.notes[0].time_us
+    assert ln.notes[0].dropped_end_us == .Some(end)
+    let held = Sim.new(ln, SimConfig {})
+    held.input(down(head))
+    held.advance(end + 1000000)
+    // The held key cannot hit the plain note at the end.
+    assert held.score.count(.Pg) == 1 && held.score.count(.Pr) == 1
+    let early = Sim.new(ln, SimConfig {})
+    early.input(down(head))
+    early.input(up(head + 100000))
+    assert early.score.count(.Bd) == 1
+
+    let cn = bms("#BPM 120\n#LNMODE 2\n#WAV01 a.wav\n#00151:0101\n#00111:0001\n")?
+    assert cn.total_notes == 2
+    let s = Sim.new(cn, SimConfig {})
+    for e in [down(head), up(end - 1000), down(end), up(end + 1000)] { s.input(e) }
+    s.advance(end + 1000000)
+    // The release judges the dropped end too: one more judgement than total notes.
+    assert s.score.count(.Pg) == 3
+    let idle = Sim.new(cn, SimConfig {})
+    idle.advance(end + 1000000)
+    assert idle.score.count(.Pr) == 3
+}
+
+test "a long note end whose head a later note overwrote is inert under LN and a POOR under CN" {
+    for case in [("", 0u32), ("#LNMODE 2\n", 1u32)] {
+        let c = bms("#BPM 120\n${case.0}#WAV01 a.wav\n#00151:0101\n#00111:01\n")?
+        let s = Sim.new(c, SimConfig {})
+        s.input(down(c.notes[0].time_us))
+        s.input(up(c.notes[0].time_us + 1000))
+        s.advance(c.last_note_us + 2000000)
+        assert s.score.count(.Pg) == 1 && s.score.count(.Pr) == case.1
+    }
+}
+
+test "multi-bad judges skipped notes in BAD range" {
+    let c = bms("#BPM 240\n#WAV01 a.wav\n#00111:0101010101010101\n")?
+    let s = Sim.new(c, SimConfig {})
+    s.input(down(c.notes[2].time_us))
+    assert s.score.count(.Bd) == 1 && s.state[1] == 4
+}
+
+test "autoplay reaches max, and a chart without notes never clears" {
+    let c = bms("#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n#00111:01010101\n#00112:00010001\n")?
+    let s = Sim.new(c, SimConfig { autoplay: true })
+    s.advance(c.last_note_us + 1000000)
+    assert s.clear(true) == .Max
+    let empty = Sim.new(bms("#BPM 120\n#WAV01 a.wav\n#00101:01\n")?, SimConfig { gauge: .Hard })
+    empty.advance(4000000)
+    assert empty.clear(true) == .NoPlay
+}
+
+test "a held key takes a mine's damage, a free lane does not" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00111:0001\n#001D1:01\n")?
+    assert c.notes[0].kind == .Mine
+    let t = c.notes[0].time_us
+    let free = Sim.new(c, SimConfig {})
+    free.input(down(t - 300000))
+    free.input(up(t - 200000))
+    free.advance(t + 1000)
+    let held = Sim.new(c, SimConfig {})
+    held.input(down(t - 300000))
+    held.advance(t + 1000)
+    assert held.gauge().value < free.gauge().value
+}
+
+test "a charge note judges its end at release, and an early release is not a PGREAT" {
+    let c = bms("#BPM 120\n#LNMODE 2\n#WAV01 a.wav\n#00151:0101\n")?
+    assert c.total_notes == 2
+    let head = c.notes[0].time_us
+    let tail = c.notes[1].time_us
+    let clean = Sim.new(c, SimConfig {})
+    clean.input(down(head))
+    clean.input(up(tail))
+    clean.advance(tail + 2000000)
+    assert clean.score.count(.Pg) == 2
+    let early = Sim.new(c, SimConfig {})
+    early.input(down(head))
+    early.input(up(head + 100000))
+    early.advance(tail + 2000000)
+    assert early.score.count(.Pg) == 1 && early.score.passed == 2
+}
+
+test "a held hell charge note fills the gauge, a dropped one drains it" {
+    let c = bms("#BPM 60\n#LNMODE 3\n#WAV01 a.wav\n#00151:01\n#00351:01\n")?
+    let head = c.notes[0].time_us
+    let tail = c.notes[1].time_us
+    let held = Sim.new(c, SimConfig {})
+    held.input(down(head))
+    held.advance(tail - 100000)
+    let dropped = Sim.new(c, SimConfig {})
+    for e in [down(head), up(head + 1000), down(head + 2000), up(head + 3000)] { dropped.input(e) }
+    dropped.advance(tail - 100000)
+    assert held.gauge().value > 22.0 && dropped.gauge().value < held.gauge().value
+}
+
+test "the other scratch direction ends a charge note on the scratch" {
+    let c = bms("#BPM 120\n#LNMODE 2\n#WAV01 a.wav\n#00156:0101\n")?
+    let lane = c.notes[0].lane
+    let s = Sim.new(c, SimConfig {})
+    s.input(Event { time_us: c.notes[0].time_us, lane, key: 0, down: true })
+    s.input(Event { time_us: c.notes[1].time_us, lane, key: 1, down: true })
+    assert s.score.count(.Pg) == 2 && s.lanes[lane].processing == -1
+}
+
+test "lamps: a GREAT is PERFECT, a GOOD is FULL COMBO, an untouched quit is NO PLAY" {
+    let c = bms("#BPM 120\n#RANK 3\n#TOTAL 300\n#WAV01 a.wav\n#00111:01\n")?
+    for case in [(40000i64, Clear.Perfect), (100000i64, Clear.FullCombo)] {
+        let s = Sim.new(c, SimConfig {})
+        s.input(down(c.notes[0].time_us + case.0))
+        s.advance(c.last_note_us + 1000000)
+        assert s.clear(true) == case.1
+    }
+    assert Sim.new(c, SimConfig {}).clear(false) == .NoPlay
+}
+
+test "a backwards same-bar HCN does not leave passing active forever" {
+    let c = bms("#BPM 120\n#LNMODE 3\n#WAV01 a.wav\n#00151:0001\n#00151:0100\n")?
+    let s = Sim.new(c, SimConfig {})
+    let head = c.notes[1].time_us
+    s.input(down(head))
+    let after_head = s.gauge()
+    s.advance(head + 5000000)
+    assert s.lanes[0].passing == -1 && s.gauge() == after_head
+}
+
+fn last_sound(mut s: Sim) -> i32 {
+    let got: i32 = -1
+    for o in s.drain() { if o.kind == .Sound { got = o.note } }
+    got
+}
+
+fn tap(mut s: Sim, t: i64) -> i32 {
+    s.input(down(t))
+    s.input(up(t + 100))
+    last_sound(mut s)
+}
+
+test "empty-press keysound picks the latest eligible note before press time" {
+    let c = bms("#BPM 120\n#LNMODE 2\n#WAV01 a.wav\n#WAV02 b.wav\n#WAV03 c.wav\n#00111:01\n#00351:02\n#00551:02\n#00711:03\n")?
+    let s = Sim.new(c, SimConfig {})
+    // Before the first note it falls back to that one.
+    assert tap(mut s, 500000) == 0
+    let _ = tap(mut s, c.notes[0].time_us)
+    assert tap(mut s, 4000000) == 0
+    s.input(down(c.notes[1].time_us))
+    s.input(up(c.notes[1].time_us + 100000))
+    let _ = last_sound(mut s)
+    assert tap(mut s, 8000000) == 0
+    assert tap(mut s, 12000000) == 0
+    let _ = tap(mut s, c.notes[3].time_us)
+    assert tap(mut s, 16000000) == 3
+}
+
+test "event-skipping advance matches 1ms stepping across normal, LN, CN, HCN, mines and GAS" {
+    for case in [("", Gas.None, false), ("#LNMODE 2\n", Gas.SelectToUnder, false), ("#LNMODE 3\n", Gas.BestClear, false), ("#LNMODE 3\n", Gas.None, true)] {
+        let c = bms("#BPM 120\n#TOTAL 300\n#WAV01 a.wav\n${case.0}#00111:01000100\n#00112:00010001\n#001D1:00010000\n#00251:01000000\n#00451:01000000\n#00511:0101\n")?
+        let cfg = SimConfig { gauge: .ExHard, gas: case.1, autoplay: case.2 }
+        let fast = Sim.new(c, cfg)
+        let slow = Sim.new(c, cfg)
+        let evs: Vec<Event> = []
+        if !case.2 {
+            evs = [down(c.notes[0].time_us + 5000), up(c.notes[0].time_us + 25000), down(4000000), up(5000000), down(6000000), up(8000000)]
+        }
+        let end = c.last_time_us + 2000000
+        for e in evs { fast.input(e) }
+        fast.advance(end)
+        let next: u64 = 0
+        let t: i64 = 1000
+        while t <= end {
+            while next < evs.len() && evs[next].time_us < t {
+                slow.input(evs[next])
+                next += 1
+            }
+            slow.advance(t)
+            t += 1000
+        }
+        slow.advance(end)
+        assert slow.score == fast.score && slow.failed == fast.failed && slow.gauge_type == fast.gauge_type
+        for i in 0..GAUGE_COUNT { assert slow.gauges[i] == fast.gauges[i] }
+        assert slow.state == fast.state
+    }
+}

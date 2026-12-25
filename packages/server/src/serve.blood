@@ -1,0 +1,229 @@
+namespace actuon_server
+
+/// Connections served at once; more wait in the accept queue. Each is a thread, and `Tasks.carrier_limit` can be as low as 254.
+const HTTP_WORKERS: u64 = 128
+/// A 32 MiB upload at 2 Mbit/s still makes it.
+const BODY_TIMEOUT_NS: u64 = 150_000_000_000
+const HEAD_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long one read or write may stand still.
+const SOCKET_TIMEOUT_SECS: i64 = 15
+const LINGER_NS: u64 = 2_000_000_000
+const READ_CHUNK: u64 = 65_536
+
+const SOL_SOCKET: i32 = 1
+const SO_RCVTIMEO: i32 = 20
+const SO_SNDTIMEO: i32 = 21
+
+@repr(C) @derive(Copy)
+struct TimeVal { sec: i64, usec: i64 }
+
+shareable extern service SocketOptions {
+    fn setsockopt(fd: i32, level: i32, name: i32, value: TimeVal, len: u32) -> i32 = "setsockopt";
+}
+
+/// What the connection does after a request.
+@derive(Copy, std.Eq)
+enum After { KeepAlive, Close, HandedOver }
+
+struct Reply { code: u16, body: str }
+
+fn error_reply(e: ApiError) -> Reply {
+    Reply { code: e.code, body: std.json.encode(ErrorResp { error: e.msg.clone() }) }
+}
+
+fn log_db_error(code: i32) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("db error: sqlite code $code")
+}
+
+fn header_text(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span = http.header(rx, head, name) ?? return .None
+    let off = span.off.to_u64()
+    let text = http.text(rx, off, off + span.len.to_u64()) ?? return .None
+    .Some(text)
+}
+
+fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, until: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "request") }
+    std.sys.Net.recv_upto(fd, mut into, max)?
+}
+
+/// Reads up to the end of the next request head, which is 0 when the connection is over.
+fn read_head(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> http.HeadStep needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + HEAD_TIMEOUT_NS
+    let scanned: u64 = 0
+    loop {
+        let step = http.next_head(rx, mut scanned)
+        if !(step is .More) { return step }
+        let got = read_some(fd, mut rx, READ_CHUNK, until) ?? 0
+        if got == 0 { return .More }
+    }
+}
+
+fn read_sized(fd: std.os.Fd, mut rx: std.bytes.Bytes, len: u64, limit: u64, until: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { ApiError, std.sys.IoError } {
+    if len > limit { fail api_error(413, "body too large") }
+    let body = std.bytes.Bytes.new()
+    let here = std.num.min(len, rx.len())
+    body.push_bytes(rx.view_range(0, here))
+    rx.consume(here)
+    while body.len() < len {
+        if read_some(fd, mut body, std.num.min(len - body.len(), 1_048_576), until)? == 0 { fail api_error(400, "body could not be read") }
+    }
+    body
+}
+
+fn read_chunked(fd: std.os.Fd, mut rx: std.bytes.Bytes, limit: u64, until: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { ApiError, std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    loop {
+        let used = try { decoder.feed_bounded(rx, mut body, limit)? } catch {
+            http.BodyTooLarge { .. } => fail api_error(413, "body too large"),
+            http.BadReply { .. } => fail api_error(400, "body could not be read"),
+        }
+        rx.consume(used)
+        if decoder.is_done() { return body }
+        if read_some(fd, mut rx, READ_CHUNK, until)? == 0 { fail api_error(400, "body could not be read") }
+    }
+}
+
+fn read_body(fd: std.os.Fd, mut rx: std.bytes.Bytes, head: http.RequestHead, limit: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { ApiError } {
+    let until = std.sys.Clock.now() + BODY_TIMEOUT_NS
+    try {
+        if head.expect_continue && head.content_length <= limit { std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")? }
+        if head.chunked { read_chunked(fd, mut rx, limit, until)? } else { read_sized(fd, mut rx, head.content_length, limit, until)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut || kind == .WouldBlock { fail api_error(408, "body too slow") }
+            fail api_error(400, "body could not be read")
+        },
+        ApiError { code, msg } => fail ApiError { code, msg },
+    }
+}
+
+fn send_reply(fd: std.os.Fd, reply: Reply, close: bool, is_head: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    http.write_bytes_response(mut tx, reply.code, "application/json", reply.body, http.date_header(std.sys.Clock.wall()), close)
+    let len = if is_head { tx.len() - reply.body.len() } else { tx.len() }
+    try { std.sys.Net.send(fd, tx.view_range(0, len))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes what the client is still sending: closing on unread bytes would reset the connection before it reads the answer.
+fn linger(fd: std.os.Fd) needs { SocketOptions, std.sys.Net, std.sys.Clock } {
+    std.sys.Net.shutdown_write(fd) ?? return
+    let until = std.sys.Clock.now() + LINGER_NS
+    let _ = set_timeouts(fd, 1)
+    let waste = std.bytes.Bytes.new()
+    while (read_some(fd, mut waste, READ_CHUNK, until) ?? 0) > 0 { waste.clear() }
+}
+
+fn set_timeouts(fd: std.os.Fd, secs: i64) -> bool needs { SocketOptions } {
+    let raw = fd.borrow().raw_fd()
+    let value = TimeVal { sec: secs, usec: 0 }
+    SocketOptions.setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, value, 16) == 0 && SocketOptions.setsockopt(raw, SOL_SOCKET, SO_SNDTIMEO, value, 16) == 0
+}
+
+fn answer(fd: std.os.Fd, mut rx: std.bytes.Bytes, head: http.RequestHead, mut req: Req, ctx: Ctx, mut body_read: bool) -> str needs { Sqlite, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ApiError, DbError } {
+    let limit = body_limit(req.method, req.path)
+    // Score uploads share a tight 32 MiB pool; all other buffered bodies share a bounded 1 MiB pool.
+    if limit > MAX_JSON {
+        // Checked first, so a fake token takes no upload place.
+        req.user = .Some(ctx.authenticate(req.authorization)?)
+        take_place(ctx.uploads)?
+    } else {
+        take_place(ctx.bodies)?
+    }
+    defer if limit > MAX_JSON { ctx.uploads.release(1) } else { ctx.bodies.release(1) }
+    req.body = read_body(fd, mut rx, head, limit)?
+    body_read = true
+    dispatch(req, ctx)?
+}
+
+fn play_session(req: Req, ctx: Ctx) -> Session needs { Sqlite } fails { ApiError, DbError } {
+    let db = ctx.lend_db()?
+    defer ctx.return_db(db)
+    let user = auth(req, db)?
+    let name = db.find_text("SELECT name FROM user WHERE id=?1", [.Int(user)])? ?? fail internal_error()
+    Session { user, name }
+}
+
+/// True once the connection belongs to `serve_plays`.
+fn upgrade_play(fd: std.os.Fd, mut rx: std.bytes.Bytes, key: Option<str>, req: Req, ctx: Ctx) -> bool needs { Sqlite, std.sys.Net, std.sys.Clock } fails { ApiError, DbError } {
+    let session = play_session(req, ctx)?
+    let .Some(key) = key else { fail api_error(400, "websocket required") }
+    ctx.open_play(session.user)?
+    let tx = std.bytes.Bytes.new()
+    let _ = http.write_websocket_upgrade(mut tx, key, "", http.date_header(std.sys.Clock.wall()))
+    let user = session.user
+    try {
+        std.sys.Net.send(fd, tx)?
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { .. } => {
+            ctx.close_play(user)
+            return false
+        },
+    }
+    ctx.join_play(Joined { fd: fd.borrow().raw_fd(), session, inbox: std.mem.take(mut rx) })
+    true
+}
+
+fn serve_request(fd: std.os.Fd, mut rx: std.bytes.Bytes, peer: Option<std.sys.IpAddr>, ctx: Ctx) -> After needs { Sqlite, SocketOptions, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let (head, end) = match read_head(fd, mut rx) {
+        .More => return .Close,
+        .Refused { status, .. } => {
+            let _ = send_reply(fd, error_reply(api_error(status, "bad request")), true, false)
+            linger(fd)
+            return .Close
+        },
+        .Whole { head, end } => (head, end),
+    }
+    let req = Req {
+        method: head.method,
+        path: http.path(rx, head),
+        query: http.query_text(rx, head),
+        authorization: header_text(rx, head, "Authorization"),
+        real_ip: header_text(rx, head, "X-Real-IP"),
+        peer,
+    }
+    let is_play = req.method == .Get && req.path == "/play"
+    let is_websocket = (header_text(rx, head, "Upgrade") ?? "").eq_ignore_ascii_case("websocket")
+    let key = if is_websocket { header_text(rx, head, "Sec-WebSocket-Key") } else { Option<str>.None }
+    rx.consume(end)
+    let body_read = false
+    let reply = try {
+        if is_play { return if upgrade_play(fd, mut rx, key, req, ctx)? { .HandedOver } else { .Close } }
+        Reply { code: 200, body: answer(fd, mut rx, head, mut req, ctx, mut body_read)? }
+    } catch {
+        ApiError { code, msg } => error_reply(ApiError { code, msg }),
+        DbError { code } => {
+            log_db_error(code)
+            error_reply(internal_error())
+        },
+    }
+    let close = !head.keep_alive || !body_read
+    let sent = send_reply(fd, reply, close, req.method == .Head)
+    if sent && !body_read { linger(fd) }
+    if sent && !close { .KeepAlive } else { .Close }
+}
+
+fn serve_connection(move fd: std.os.Fd, ctx: Ctx) needs { Sqlite, SocketOptions, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let _ = set_timeouts(fd, SOCKET_TIMEOUT_SECS)
+    let peer = try { Option.Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd)?))) } catch { std.os.Errno { .. } => Option<std.sys.IpAddr>.None }
+    let rx = std.bytes.Bytes.new()
+    let after = After.KeepAlive
+    while after == .KeepAlive { after = serve_request(fd, mut rx, peer, ctx) }
+    if after == .HandedOver { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
+}
+
+fn accept_connections(listener: std.os.Fd, ctx: Ctx) needs { Sqlite, SocketOptions, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    while true {
+        let fd = try { std.sys.Net.accept(listener)? } catch {
+            e => {
+                // Out of file descriptors, most likely: retrying at once would spin.
+                std.sys.Stdio.eprintln("accept: $e")
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+                continue
+            },
+        }
+        serve_connection(move fd, ctx)
+    }
+}

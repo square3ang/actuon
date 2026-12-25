@@ -1,0 +1,578 @@
+// What a skin may ask of the game: numbers, floats, options, texts and timers by LR2's ids.
+namespace actuon_client.skin
+
+const GRAPH_BINS: i64 = 512
+const TIMERS: u64 = 2048
+const NO_TIME: i64 = -9223372036854775808
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum BarKind { Song, Folder, Table, Grade, Missing, Command, Search }
+
+pub struct SelectInfo {
+    pub kind: BarKind = .Song
+    pub clear: u8 = 0
+    pub ex: u32 = 0
+    pub miss: Option<i64> = .None
+    pub played: u32 = 0
+    pub has_ln: bool = false
+    pub directory: str = ""
+    pub search: str = ""
+    /// Which option panel is open: 0 none, 1 play, 2 assist, 3 detail.
+    pub panel: i32 = 0
+    pub cfg: actuon_client.config.Config = actuon_client.config.Config {}
+    pub mode_index: i64 = 0
+    pub sort_index: i64 = 0
+    pub replays: i32 = 0
+    pub replay_slot: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+struct BpmChange { time_us: i64, bpm: f64 }
+
+pub struct State {
+    pub select: Option<SelectInfo> = .None
+    /// Start time per timer id in scene ms, -1 when off.
+    pub timers: Vec<i64> = Vec.filled(TIMERS, -1i64)
+    pub snap: actuon_client.session.Snapshot = actuon_client.session.Snapshot {}
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub artist: str = ""
+    pub subartist: str = ""
+    pub genre: str = ""
+    pub table_name: str = ""
+    pub table_level: str = ""
+    pub playlevel: i64 = 0
+    pub mode: actuon_core.Mode = .Beat7
+    pub total_notes: u32 = 0
+    pub length_us: i64 = 0
+    pub bpm: f64 = 0.0
+    pub min_bpm: f64 = 0.0
+    pub max_bpm: f64 = 0.0
+    pub judgerank: i32 = 75
+    pub autoplay: bool = false
+    pub replay: bool = false
+    pub green_ms: u32 = 600
+    pub cover: f32 = 0.0
+    pub lift: f32 = 0.0
+    pub hidden: f32 = 0.0
+    pub clear: actuon_core.Clear = .NoPlay
+    pub show_clear: bool = false
+    pub best_clear: u8 = 0
+    pub best_ex: u32 = 0
+    pub target_ex: u32 = 0
+    pub target_label: str = "MAX"
+    /// The opponent's EX is already where they stand now, so it is not scaled to the song's progress.
+    pub target_live: bool = false
+    pub versus: Vec<actuon_client.room.Player> = []
+    pub start_us: i64 = 0
+    pub difficulty: i32 = 0
+    pub has_bga: bool = false
+    pub judge_offset_ms: i32 = 0
+    pub loaded: bool = true
+    pub load_frac: f32 = 1.0
+    /// The scene clock carries on from the loading screen's time.
+    pub load_ms: i64 = 0
+    /// Sizes of the chart's own images, once the UI has them.
+    pub stagefile: Option<(f32, f32)> = .None
+    pub backbmp: Option<(f32, f32)> = .None
+    pub banner: Option<(f32, f32)> = .None
+    pub board: Option<actuon_client.ir.Board> = .None
+    pub board_loading: bool = false
+    last_seen_judge_at: i64 = NO_TIME
+    flash_seen: Vec<i64> = Vec.filled(actuon_core.MAX_LANES, -10_000_000i64)
+    bomb_seen: Vec<i64> = Vec.filled(actuon_core.MAX_LANES, -10_000_000i64)
+    notes: Vec<actuon_core.Note> = []
+    graph_end_us: i64 = 0
+    /// Keys, key LNs, scratches, scratch LNs.
+    note_counts: [i64; 4] = [0; 4]
+    graph_totals: Vec<u32> = []
+    graph_judged: Vec<[u32; 6]> = []
+    hits_seen: u32 = 0
+    bpm_changes: Vec<BpmChange> = []
+}
+
+/// #DIFFICULTY, else the word in the title, else by note count, as beatoraja guesses it.
+fn shown_difficulty(ch: actuon_core.Chart) -> i32 {
+    if ch.difficulty != 0 { return ch.difficulty }
+    let words = ["BEGINNER", "NORMAL", "HYPER", "ANOTHER", "INSANE"]
+    for i in 0..5u64 {
+        if actuon_client.skin_files.find_ci(ch.title, words[i]).is_some() || actuon_client.skin_files.find_ci(ch.subtitle, words[i]).is_some() { return i.to_i32() + 1 }
+    }
+    let n = ch.total_notes
+    if n < 250 { 1 } else if n < 600 { 2 } else if n < 1000 { 3 } else if n < 2000 { 4 } else { 5 }
+}
+
+/// Before a chart's loading screen and again once it is loaded.
+pub fn State.set_chart(mut st: State, ch: actuon_core.Chart, p: actuon_client.session.Params, cfg: actuon_client.config.Config) {
+    st.title = ch.title.clone()
+    st.subtitle = ch.subtitle.clone()
+    st.artist = ch.artist.clone()
+    st.subartist = ch.subartist.clone()
+    st.genre = ch.genre.clone()
+    st.playlevel = std.num.parse_i64(ch.playlevel) ?? 0
+    st.mode = ch.mode
+    st.total_notes = ch.total_notes
+    st.length_us = ch.last_time_us
+    st.min_bpm = ch.min_bpm
+    st.max_bpm = ch.max_bpm
+    st.judgerank = ch.judgerank
+    st.difficulty = shown_difficulty(ch)
+    st.has_bga = !ch.bga.is_empty()
+    st.autoplay = p.autoplay
+    st.replay = p.replay.is_some()
+    st.set_lane(cfg)
+    st.judge_offset_ms = cfg.judge_offset_ms
+    st.notes = ch.notes.clone()
+    st.bpm_changes = []
+    for tl in ch.timelines {
+        if !st.bpm_changes.is_empty() && st.bpm_changes[st.bpm_changes.len() - 1].bpm == tl.bpm { continue }
+        st.bpm_changes.push(BpmChange { time_us: tl.time_us, bpm: tl.bpm })
+    }
+    st.set_graph(if ch.last_note_us > 0 { ch.last_note_us } else { ch.last_time_us })
+}
+
+fn State.set_graph(mut st: State, end_us: i64) {
+    st.graph_end_us = end_us
+    let bins = (if end_us <= 0 { 1 } else { std.num.min(end_us / 1_000_000 + 1, GRAPH_BINS) }).to_u64()
+    st.graph_totals = Vec.filled(bins, 0u32)
+    st.graph_judged = []
+    for _ in 0..bins { st.graph_judged.push([0u32; 6]) }
+    st.note_counts = [0; 4]
+    for n in st.notes {
+        if !n.graphed() { continue }
+        let at = (if st.mode.scratch_of(n.lane).is_some() { 2u64 } else { 0 }) + (if n.kind is .LnStart { 1u64 } else { 0 })
+        st.note_counts[at] += 1
+        st.graph_totals[bin_of(n.time_us, end_us, bins)] += 1
+    }
+}
+
+fn bin_of(time_us: i64, end_us: i64, bins: u64) -> u64 {
+    std.num.clamp(time_us.saturating_mul(bins.to_i64()) / std.num.max(end_us, 1), 0, bins.to_i64() - 1).to_u64()
+}
+
+fn State.set_lane(mut st: State, cfg: actuon_client.config.Config) {
+    st.green_ms = cfg.green_ms
+    st.cover = cfg.cover_shown()
+    st.lift = cfg.lift_shown()
+    st.hidden = cfg.hidden_shown()
+}
+
+/// Moves on from the loading screen to the play.
+pub fn State.start(mut st: State, s: actuon_client.session.Session, cfg: actuon_client.config.Config) {
+    st.set_chart(s.chart, s.params, cfg)
+    st.loaded = true
+    st.load_frac = 1.0
+    st.start_us = s.params.start_us - 2_000_000 - st.load_ms * 1000
+    st.timers[40] = st.load_ms
+}
+
+fn State.fold_hits(mut st: State) {
+    let ring = actuon_client.session.HIT_RING.to_u32()
+    if st.snap.hit_seq < st.hits_seen { st.hits_seen = 0 }
+    if st.snap.hit_seq - st.hits_seen > ring { st.hits_seen = st.snap.hit_seq - ring }
+    while st.hits_seen < st.snap.hit_seq {
+        let hit = st.snap.hits[(st.hits_seen % ring).to_u64()]
+        st.hits_seen += 1
+        if hit.note < 0 || hit.note.to_u64() >= st.notes.len() || hit.judge >= 6 { continue }
+        let note = st.notes[hit.note.to_u64()]
+        if note.graphed() { st.graph_judged[bin_of(note.time_us, st.graph_end_us, st.graph_totals.len())][hit.judge.to_u64()] += 1 }
+    }
+}
+
+pub fn State.scene_ms(st: State, us: i64) -> i64 { (us - st.start_us) / 1000 }
+
+/// All timer times are scene ms.
+pub fn State.update(mut st: State, move snap: actuon_client.session.Snapshot) {
+    st.snap = snap
+    let time_us = st.snap.time_us
+    let now = st.scene_ms(time_us)
+    st.timers[1] = 0
+    if st.timers[40] < 0 { st.timers[40] = 0 }
+    st.fold_hits()
+    if time_us >= 0 && st.timers[41] < 0 { st.timers[41] = st.scene_ms(0) }
+    if st.snap.judge_at_us != st.last_seen_judge_at && st.snap.last_judge != 255 {
+        st.last_seen_judge_at = st.snap.judge_at_us
+        st.timers[46] = now
+        if st.snap.score.combo > 0 { st.timers[446] = now }
+    }
+    if st.snap.failed && st.timers[3] < 0 { st.timers[3] = now }
+    if st.snap.finished && st.timers[2] < 0 { st.timers[2] = now }
+    if time_us >= st.length_us {
+        if st.timers[143] < 0 { st.timers[143] = now }
+        if st.timers[48] < 0 && st.snap.score.max_combo >= st.total_notes && st.total_notes > 0 { st.timers[48] = now }
+    }
+    for lane in 0..st.mode.keys() { st.update_lane(lane, now) }
+    let bpm = if st.bpm > 0.0 { st.bpm } else { st.max_bpm }
+    if bpm > 0.0 {
+        let beat = std.f64.max((60_000.0 / bpm).floor(), 1.0).to_i64()
+        st.timers[140] = std.num.max(now - wrap(now, beat) * 1000 / beat, 0)
+    }
+}
+
+fn State.update_lane(mut st: State, lane: u8, now: i64) {
+    let l = lane.to_u64()
+    let code = lane_timer(st.mode, lane).to_u64()
+    let (on, off) = (100 + code, 120 + code)
+    if st.snap.flash_at_us[l] != st.flash_seen[l] {
+        st.flash_seen[l] = st.snap.flash_at_us[l]
+        st.timers[on] = now
+    }
+    // Key-on runs while pressed. Autoplay has no releases, so its presses last 80 ms.
+    if st.snap.held[l] || (st.autoplay && st.snap.time_us - st.snap.flash_at_us[l] < 80_000) {
+        st.timers[off] = -1
+    } else if st.timers[on] >= 0 {
+        // Key-off answers a release, so nothing plays before the first press.
+        st.timers[on] = -1
+        st.timers[off] = now
+    }
+    if st.snap.bomb_at_us[l] != st.bomb_seen[l] {
+        st.bomb_seen[l] = st.snap.bomb_at_us[l]
+        st.timers[50 + code] = now
+    }
+    if st.snap.holding[l] < 0 { st.timers[70 + code] = -1 } else if st.timers[70 + code] < 0 { st.timers[70 + code] = now }
+}
+
+pub fn State.timer(st: State, id: i32) -> i64 {
+    if id == 0 { return 0 }
+    if id < 0 || id.to_u64() >= st.timers.len() { -1 } else { st.timers[id.to_u64()] }
+}
+
+/// The versus player `id` names, counting from `base`.
+fn State.seat(st: State, id: i32, base: i32) -> Option<u64> {
+    if id >= base && id < base + VERSUS_SEATS && (id - base).to_u64() < st.versus.len() { .Some((id - base).to_u64()) } else { .None }
+}
+
+/// The clear line of each gauge, 0 for those that only need to survive.
+fn border_of(kind: actuon_core.GaugeType) -> f32 {
+    match kind {
+        .AssistEasy => 60.0,
+        .Easy | .Normal => 80.0,
+        _ => 0.0,
+    }
+}
+
+fn rank_index(rate: f32) -> i32 {
+    let step: f32 = 8.0 / 9.0
+    for i in 0..7i32 {
+        if rate >= step { return i }
+        step -= 1.0 / 9.0
+    }
+    7
+}
+
+fn ratio(part: u32, whole: u32) -> f32 { if whole == 0 { 0.0 } else { part.to_f32() / whole.to_f32() } }
+
+fn State.judged_notes(st: State) -> u32 {
+    let n: u32 = 0
+    for c in st.snap.score.counts { n += c[0] + c[1] }
+    n
+}
+
+fn State.judged_share(st: State) -> f32 { std.f32.min(ratio(st.judged_notes(), st.total_notes), 1.0) }
+
+fn State.best_rate(st: State) -> f32 { ratio(st.best_ex, st.total_notes * 2) }
+
+fn State.score_rate(st: State) -> f32 { if st.select.is_some() { st.best_rate() } else { ratio(st.snap.score.ex_score(), st.total_notes * 2) } }
+
+fn SelectInfo.option(se: SelectInfo, id: i32) -> Option<bool> {
+    if id >= 20 && id <= 23 { return .Some(se.panel == id - 20) }
+    if id >= 1205 && id <= 1208 { return .Some(se.replay_slot == id - 1205) }
+    let c = se.clear
+    match id {
+        1 => .Some(se.kind is .Folder | .Table | .Command),
+        2 => .Some(se.kind is .Song | .Missing),
+        3 => .Some(se.kind is .Grade),
+        5 => .Some(se.kind is .Song | .Grade),
+        196 => .Some(se.replays < 1),
+        197 => .Some(se.replays >= 1),
+        1196 => .Some(se.replays < 2),
+        1197 => .Some(se.replays >= 2),
+        1199 => .Some(se.replays < 3),
+        1200 => .Some(se.replays >= 3),
+        1202 => .Some(se.replays < 4),
+        1203 => .Some(se.replays >= 4),
+        100 => .Some(c == 0),
+        101 => .Some(c == 1),
+        1100 => .Some(c == 2),
+        1101 => .Some(c == 3),
+        102 => .Some(c == 4),
+        103 => .Some(c == 5),
+        104 => .Some(c == 6),
+        1102 => .Some(c == 7),
+        105 => .Some(c == 8),
+        1103 => .Some(c == 9),
+        1104 => .Some(c == 10),
+        173 => .Some(se.has_ln),
+        _ => .None,
+    }
+}
+
+pub fn State.opt(st: State, id: i32) -> bool {
+    if id >= VERSUS_PRESENT && id < VERSUS_PRESENT + VERSUS_SEATS { return st.seat(id, VERSUS_PRESENT).is_some() }
+    if st.select is .Some(se) {
+        if se.option(id) is .Some(on) { return on }
+        if id >= 200 && id <= 207 { return se.clear > 0 && rank_index(st.best_rate()) == id - 200 }
+    }
+    let sn = st.snap
+    let sc = sn.score
+    if id >= KEY_HELD && id < KEY_HELD + 20 { return st.timers[(100 + id - KEY_HELD).to_u64()] >= 0 }
+    if id >= 150 && id <= 155 { return st.difficulty == id - 150 }
+    if id >= 200 && id <= 207 { return rank_index(st.score_rate()) == id - 200 }
+    if id >= 340 && id <= 347 { return rank_index(st.score_rate()) == id - 340 }
+    if id >= 230 && id <= 239 { return (sn.gauge / 10.0).to_i32_sat() == id - 230 }
+    if id >= 241 && id <= 246 { return sn.last_judge.to_i32() == id - 241 }
+    if id >= 2241 && id <= 2246 { return sc.counts[(id - 2241).to_u64()][0] + sc.counts[(id - 2241).to_u64()][1] > 0 }
+    let has_board = st.board.is_some()
+    let (board_ok, board_total) = if st.board is .Some(b) { (b.ok, b.total) } else { (false, 0i64) }
+    match id {
+        5 => true,
+        50 => !has_board,
+        51 => has_board,
+        602 => board_ok,
+        603 => board_ok && board_total == 0,
+        601 | 606 | 607 => has_board && !board_ok,
+        604 => has_board && !board_ok && !st.board_loading,
+        COMBO_ON => sc.combo > 0,
+        32 => !st.autoplay,
+        33 => st.autoplay,
+        42 => sn.gauge_type.index() < 3,
+        43 => sn.gauge_type.index() >= 3,
+        80 => !st.loaded,
+        81 => st.loaded,
+        82 => !st.replay,
+        84 => st.replay,
+        90 => st.show_clear && st.clear >= .Easy,
+        91 => st.show_clear && st.clear < .Easy,
+        160 => st.mode is .Beat7,
+        161 => st.mode is .Beat5,
+        162 => st.mode is .Beat14,
+        163 => st.mode is .Beat10,
+        164 => st.mode is .Popn9,
+        170 => !st.has_bga,
+        171 => st.has_bga,
+        176 => st.min_bpm == st.max_bpm,
+        177 => st.min_bpm != st.max_bpm,
+        190 => st.stagefile.is_none(),
+        191 => st.stagefile.is_some(),
+        192 => st.banner.is_none(),
+        193 => st.banner.is_some(),
+        194 => st.backbmp.is_none(),
+        195 => st.backbmp.is_some(),
+        240 => sn.gauge >= 100.0,
+        271 => st.cover > 0.0,
+        272 => st.lift > 0.0,
+        273 => st.hidden > 0.0,
+        1240 => sn.gauge >= border_of(sn.gauge_type),
+        1242 => sn.last_fast_us > 0 && sn.last_judge > 0,
+        1243 => sn.last_fast_us < 0 && sn.last_judge > 0,
+        _ => false,
+    }
+}
+
+fn flag(on: bool) -> i64 { if on { 1 } else { 0 } }
+
+/// Values follow beatoraja's order for each button.
+fn SelectInfo.button(se: SelectInfo, button: i32) -> Option<i64> {
+    let c = se.cfg
+    if button >= 301 && button <= 307 { return .Some(flag(c.assist.flags()[(button - 301).to_u64()])) }
+    match button {
+        11 => .Some(se.mode_index),
+        12 => .Some(se.sort_index),
+        40 => .Some(c.gauge_type.to_i64()),
+        42 => .Some(c.random.to_i64()),
+        43 => .Some(c.random2.to_i64()),
+        54 => .Some(c.double_option.to_i64()),
+        // beatoraja lists off first and adds min BPM last.
+        55 => .Some(if c.hs_fix == 3 { 0 } else if c.hs_fix == 4 { 4 } else { c.hs_fix.to_i64() + 1 }),
+        72 => .Some(if !c.bga { 2 } else { flag(c.bga_auto) }),
+        75 => .Some(flag(c.judge_auto_adjust)),
+        78 => .Some(c.gauge_auto_shift.to_i64()),
+        308 => .Some(c.ln_mode.to_i64()),
+        330 => .Some(flag(c.lane_cover_on)),
+        331 => .Some(flag(c.lift_on)),
+        332 => .Some(flag(c.hidden_on)),
+        340 => .Some(c.judge_algorithm.to_i64()),
+        341 => .Some(c.gas_floor.to_i64()),
+        342 => .Some(flag(c.hs_auto_adjust)),
+        400 => .Some(flag(c.constant)),
+        _ => .None,
+    }
+}
+
+fn minutes(us: i64) -> i64 { std.num.max(us, 0) / 60_000_000 }
+
+fn seconds(us: i64) -> i64 { std.num.max(us, 0) / 1_000_000 % 60 }
+
+/// `.None` shows nothing.
+pub fn State.num(st: State, id: i32) -> Option<i64> {
+    if st.seat(id, VERSUS_EX) is .Some(i) { return .Some((st.versus[i].final_ex ?? st.versus[i].ex).to_i64()) }
+    if st.seat(id, VERSUS_JUDGED) is .Some(i) { return .Some(st.versus[i].judged.to_i64()) }
+    if st.select is .Some(se) {
+        if id >= BUTTON_INDEX && se.button(id - BUTTON_INDEX) is .Some(v) { return .Some(v) }
+        match id {
+            71 => return .Some(se.ex.to_i64()),
+            76 => return se.miss,
+            77 => return .Some(se.played.to_i64()),
+            1163 => return .Some(minutes(st.length_us)),
+            1164 => return .Some(seconds(st.length_us)),
+            75 | 78 | 79 | 110 | 111 | 112 | 113 | 114 => return .None,
+            _ => {},
+        }
+    }
+    let sc = st.snap.score
+    let count = [0i64; 6]
+    let (fast, slow) = (0i64, 0i64)
+    for i in 0..6u64 {
+        count[i] = (sc.counts[i][0] + sc.counts[i][1]).to_i64()
+        if i < 5 {
+            fast += sc.counts[i][0].to_i64()
+            slow += sc.counts[i][1].to_i64()
+        }
+    }
+    if id >= 80 && id <= 84 { return .Some(count[(id - 80).to_u64()]) }
+    if id >= 110 && id <= 114 { return .Some(count[(id - 110).to_u64()]) }
+    if id >= 350 && id <= 353 { return .Some(st.note_counts[(id - 350).to_u64()]) }
+    if id >= 410 && id <= 421 { return .Some(sc.counts[((id - 410) / 2).to_u64()][((id - 410) % 2).to_u64()].to_i64()) }
+    let ex = sc.ex_score().to_i64()
+    let n = st.total_notes.to_i64()
+    let rate = (st.score_rate() * 10000.0).to_i32_sat().to_i64()
+    let now = st.snap.time_us
+    match id {
+        71 | 101 | 171 => .Some(ex),
+        72 => .Some(n * 2),
+        74 | 106 => .Some(n),
+        75 | 105 | 174 => .Some(sc.max_combo.to_i64()),
+        76 | 177 | 425 => .Some(sc.miss_count().to_i64()),
+        104 => .Some(sc.combo.to_i64()),
+        GAUGE_TYPE => .Some(st.snap.gauge_type.index().to_i64()),
+        ACC_WHOLE => .Some(st.accuracy() / 100),
+        ACC_FRAC => .Some(st.accuracy() % 100),
+        165 => .Some((st.load_frac * 100.0).to_i32_sat().to_i64()),
+        12 => .Some(st.judge_offset_ms.to_i64()),
+        121 | 151 => .Some(st.target_ex.to_i64()),
+        153 => .Some(if st.target_live { ex - st.target_ex.to_i64() } else { actuon_client.scroll.pace_diff(sc.ex_score(), st.target_ex, sc.passed, st.total_notes) }),
+        423 => .Some(fast),
+        424 => .Some(slow),
+        426 => .Some(count[4] + count[5]),
+        427 => .Some(count[3] + count[4] + count[5]),
+        90 => .Some(st.max_bpm.to_i64()),
+        91 => .Some(st.min_bpm.to_i64()),
+        160 => .Some(st.bpm.to_i64()),
+        96 => .Some(st.playlevel),
+        100 => .Some(if n > 0 { (ex * 200000 + n) / (n * 2) } else { 0 }),
+        102 | 155 => .Some(rate / 100),
+        103 | 156 => .Some(rate % 100),
+        107 => .Some(st.snap.gauge.to_i32_sat().to_i64()),
+        407 => .Some((st.snap.gauge * 10.0).to_i32_sat().to_i64() % 10),
+        150 | 170 => .Some(st.best_ex.to_i64()),
+        108 | 128 | 172 => .Some(ex - st.best_ex.to_i64()),
+        152 => .Some(ex - (st.best_ex.to_f32() * st.judged_share()).to_i32_sat().to_i64()),
+        161 => .Some(minutes(now)),
+        162 => .Some(seconds(now)),
+        163 => .Some(minutes(st.length_us - now)),
+        164 => .Some(seconds(st.length_us - now)),
+        312 => .Some(st.green_ms.to_i64()),
+        313 => .Some(st.green_ms.to_i64() * 3 / 5),
+        14 => .Some((st.cover * 1000.0).to_i32_sat().to_i64()),
+        314 => .Some((st.lift * 1000.0).to_i32_sat().to_i64()),
+        315 => .Some((st.hidden * 1000.0).to_i32_sat().to_i64()),
+        370 => .Some(st.clear.index().to_i64()),
+        371 => .Some(st.best_clear.to_i64()),
+        400 => .Some(st.judgerank.to_i64()),
+        _ => if st.board is .Some(b) { b.number(id) } else { .None },
+    }
+}
+
+/// In hundredths of a percent; osu! starts at 100%.
+fn State.accuracy(st: State) -> i64 {
+    let seen = st.judged_notes().to_i64()
+    if seen > 0 { st.snap.score.ex_score().to_i64() * 10000 / (seen * 2) } else { 10000 }
+}
+
+pub fn State.float(st: State, id: i32) -> f32 {
+    let sn = st.snap
+    let sc = sn.score
+    if id >= 140 && id <= 144 { return ratio(sc.counts[(id - 140).to_u64()][0] + sc.counts[(id - 140).to_u64()][1], st.total_notes) }
+    match id {
+        GAUGE_VALUE => sn.gauge / 100.0,
+        GAUGE_BORDER => if sn.gauge_type.index() >= 3 { 0.0 } else { border_of(sn.gauge_type) / 100.0 },
+        4 => st.cover,
+        8 => if st.board is .Some(b) { b.position() } else { 0.0 },
+        6 | 101 => if st.length_us > 0 { std.num.max(sn.time_us, 0).to_f32() / st.length_us.to_f32() } else { 0.0 },
+        102 => st.load_frac,
+        110 | 147 => st.score_rate(),
+        111 => ratio(sc.ex_score(), st.judged_notes() * 2),
+        112 => st.best_rate() * st.judged_share(),
+        113 => st.best_rate(),
+        114 => st.judged_share(),
+        115 => std.f32.min(ratio(st.target_ex, st.total_notes * 2), 1.0),
+        145 => ratio(sc.max_combo, st.total_notes),
+        _ => 0.0,
+    }
+}
+
+fn State.takes_float(st: State, id: i32) -> bool { id == 8 && st.board.is_some() }
+
+/// A slider a skin lets the player move. True when it took the value, so the mouse press is used up.
+pub fn State.set_float(mut st: State, id: i32, value: f32) -> bool {
+    if !st.takes_float(id) { return false }
+    let .Some(b) = std.mem.take(mut st.board) else { return false }
+    b.set_position(value)
+    st.board = .Some(b)
+    true
+}
+
+pub fn State.text(st: State, id: i32) -> str {
+    if st.seat(id, VERSUS_NAME) is .Some(i) { return st.versus[i].name.clone() }
+    if st.select is .Some(se) {
+        if id == 30 { return se.search.clone() }
+        if id == 1000 { return se.directory.clone() }
+    }
+    if id >= 120 && id <= 129 { return if st.board is .Some(b) { b.name(id) } else { "" } }
+    match id {
+        1 => st.target_label.clone(),
+        10 | 12 => st.title.clone(),
+        11 => st.subtitle.clone(),
+        13 => st.genre.clone(),
+        14 | 16 => st.artist.clone(),
+        15 => st.subartist.clone(),
+        1001 => st.table_name.clone(),
+        1002 => st.table_level.clone(),
+        1003 => "${st.table_name} ${st.table_level}",
+        1020 => if st.board.is_some() { "Actuon IR" } else { "" },
+        _ => "",
+    }
+}
+
+/// Every id `num`, `float`, `opt` and `text` know lies in these.
+const FACT_SPANS: [(i32, i32); 7] = [(0, 450), (1000, 1250), (2241, 2247), (10380, 10400), (90107, 90140), (90200, 90240), (91011, 91401)]
+
+/// What a skin's scripts may read this frame.
+pub fn State.facts(st: State) -> actuon_client.lua.Facts {
+    let f = actuon_client.lua.Facts {}
+    for span in FACT_SPANS {
+        for id in span.0..span.1 {
+            let n = st.num(id) ?? 0
+            if n != 0 {
+                f.num_ids.push(id)
+                f.nums.push(n)
+            }
+            let v = st.float(id)
+            if v != 0.0 {
+                f.float_ids.push(id)
+                f.floats.push(v.to_f64())
+            }
+            if st.opt(id) { f.option_ids.push(id) }
+            let t = st.text(id)
+            if !t.is_empty() {
+                f.text_ids.push(id)
+                f.text.push_str(t)
+                f.text_ends.push(f.text.len())
+            }
+        }
+    }
+    f
+}
+
+/// For a skin's script as it loads: it may pick colors and parts from the song.
+pub fn State.song(st: State, quiet: bool) -> actuon_client.lua.Song { actuon_client.lua.Song { facts: st.facts(), timers: st.timers.clone(), quiet } }

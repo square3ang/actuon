@@ -1,0 +1,25 @@
+namespace actuon_client.menu_sound
+
+shareable extern service Embedded {
+    fn sound(which: u32, mut len: u64) -> u64 = "actuon_menu_sound";
+}
+
+pub bundle Access = { Embedded, actuon_client.fs.Libc, actuon_client.decode.Decoders }
+
+/// In the order of menu_sounds.c.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Sfx { Move, Adjust, Confirm, Back, Start, Clear, Fail }
+
+const MUSIC: u32 = 7
+
+pub fn load_sfx(which: Sfx, rate: u32) -> Vec<f32> needs { Access } fails { actuon_client.decode.DecodeError } {
+    load(which.index().to_u32(), rate)?
+}
+
+pub fn load_bgm(rate: u32) -> Vec<f32> needs { Access } fails { actuon_client.decode.DecodeError } { load(MUSIC, rate)? }
+
+fn load(which: u32, rate: u32) -> Vec<f32> needs { Access } fails { actuon_client.decode.DecodeError } {
+    let len: u64 = 0
+    let addr = Embedded.sound(which, mut len)
+    actuon_client.decode.decode(actuon_client.fs.copy_bytes(addr, len), "", rate, Atomic.new(false))?.data
+}

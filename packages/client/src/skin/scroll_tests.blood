@@ -1,0 +1,38 @@
+namespace actuon_client.scroll
+
+priv fn note(time_us: i64, kind: actuon_core.NoteKind = .Normal, pair: i32 = -1) -> actuon_core.Note { actuon_core.Note { time_us, wav: -1, lane: 0, kind, pair } }
+
+priv fn tempo(time_us: i64, bpm: f64) -> actuon_core.Timeline {
+    actuon_core.Timeline { time_us, y: 0.0, section: 0.0, bpm, stop_us: 0, scroll: 1.0, speed: 1.0, bar: false }
+}
+
+test "the main tempo is the one held longest" {
+    let chart = actuon_core.Chart { bpm: 100.0, max_bpm: 200.0, last_time_us: 10_000_000, timelines: [tempo(0, 100.0), tempo(2_000_000, 200.0), tempo(9_000_000, 100.0)] }
+    assert reference_bpm(chart, 2) == 200.0
+    assert reference_bpm(chart, 0) == 100.0
+    assert reference_bpm(chart, 3) == 150.0
+}
+
+test "past notes are skipped, a held long note is kept aside, and seeking back starts over" {
+    let chart = actuon_core.Chart { notes: [note(0, .LnStart, 3), note(1_000_000), note(5_000_000), note(20_000_000, .LnEnd, 0)] }
+    let v = NoteView.new(chart)
+    assert v.advance(chart, 1_000_000) == 0
+    assert v.advance(chart, 6_000_000) == 2
+    assert v.long_lns.clone() == .Some([0u64])
+    assert v.advance(chart, 0) == 0
+}
+
+test "lanes run scratch first, on the outer edges in double play" {
+    assert lane_order(.Beat7, false) == [7, 0, 1, 2, 3, 4, 5, 6]
+    assert lane_order(.Beat5, true) == [0, 1, 2, 3, 4, 5]
+    assert lane_order(.Beat10, true) == [5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11]
+    assert lane_order(.Popn9, true) == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+}
+
+test "the constant option hides what is early, and pace counts notes passed" {
+    let s = Scroll { t: 0, now_y: 0.0, per_y: 2.0, appear_us: .Some(500) }
+    assert s.hidden(501) && !s.hidden(500)
+    assert s.share(0, 0.25) == 0.5
+    assert Scroll { per_us: .Some(0.001), ..s }.share(100, 9.0) == 0.1
+    assert pace_diff(0, 200, 10, 100) == -20
+}

@@ -1,0 +1,30 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_36 [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+int2 _10(int2 _12, int2 _13)
+{
+    bool2 _19 = _13 == int2(0);
+    bool2 _24 = _12 == int2(int(0x80000000));
+    bool2 _25 = _13 == int2(-1);
+    bool2 _26 = bool2(_24.x && _25.x, _24.y && _25.y);
+    return _12 / select(_13, int2(1), bool2(_19.x || _26.x, _19.y || _26.y));
+}
+
+fragment main0_out main0(texture2d<float> _6 [[texture(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 _53 = int2(fast::clamp(gl_FragCoord.xy, float2(-2147483648.0), float2(2147483520.0)));
+    out.m_36 = float4(fast::clamp(_6.read(uint2(_10(_53, int2(2))), 0)[((_53.x & 1) * 2) + (_53.y & 1)], 0.0, 1.0), 0.0, 0.0, 1.0);
+    return out;
+}
+

@@ -1,0 +1,240 @@
+// Keys and buttons on their way to the judge. `run_events` and `run_sampler` each block a forked task of their own.
+namespace actuon_client.input
+
+shareable extern service Native {
+    fn start() -> i32 = "actuon_native_keys_start";
+    fn next(mut code: u32, mut down: i32, mut age_ns: u64, timeout_ms: i32) -> i32 = "actuon_native_keys_next";
+    fn sample(@ptr mut bits: [u64]) = "actuon_native_keys_sample";
+    fn key_down(key: u32) -> i32 = "actuon_native_key_down";
+    fn delay_precise(ns: u64) = "SDL_DelayPrecise";
+}
+
+pub bundle Access = { Native, Evdev, actuon_client.engine.Thread, std.sys.Clock, std.sys.Fs, std.Log }
+
+/// `mono_ns` is a std.sys.Clock reading.
+@derive(Copy, Eq, Show)
+pub struct Raw { pub mono_ns: u64, pub code: u16, pub down: bool }
+
+/// Codes are SDL scancodes as they are, then joystick buttons, then two for each joystick axis.
+pub const JOY_BASE: u16 = 512
+pub const JOY_AXIS_BASE: u16 = 640
+
+const QUEUE: u64 = 4096
+const MAX_POLL_HZ: u32 = 8000
+const TIME_CRITICAL: i32 = 3
+/// How long a stopped task may take to notice.
+const STOP_MS: i32 = 250
+
+pub struct Input {
+    queue: std.sync.Channel<Raw>
+    /// 0 leaves the OS event paths in charge.
+    poll_hz: Atomic<u32>
+    direct: Atomic<bool>
+    /// Direct paths see input system-wide, so they only deliver while our window has focus.
+    focused: Atomic<bool>
+    quit: Atomic<bool>
+    /// When the main loop last began reading SDL events: every SDL input stamped before it is queued.
+    sdl_read_ns: Atomic<u64>
+    devs: std.sync.Mutex<Vec<Dev>>
+    /// macOS: what HID events say is held, by set 1 code.
+    hid_low: Atomic<u64>
+    hid_high: Atomic<u64>
+    /// Set for good once the macOS sampler reads a key up that HID has held down for a while; HID then takes all keys back.
+    sampler_blind: Atomic<bool>
+}
+
+pub fn Input.new() -> Input {
+    Input {
+        queue: std.sync.Channel.new(QUEUE),
+        poll_hz: Atomic.new(0u32),
+        direct: Atomic.new(false),
+        focused: Atomic.new(false),
+        quit: Atomic.new(false),
+        sdl_read_ns: Atomic.new(0u64),
+        devs: std.sync.Mutex.new([]),
+        hid_low: Atomic.new(0u64),
+        hid_high: Atomic.new(0u64),
+        sampler_blind: Atomic.new(false),
+    }
+}
+
+pub fn Input.stop(i: Input) { i.quit.store(true, .Release) }
+
+/// Once both tasks have ended.
+pub fn Input.close(move i: Input) {
+    let Input { queue, devs, .. } = move i
+    std.sync.Channel.release(move queue)
+    let _ = std.sync.Mutex.into_inner(move devs)
+}
+
+/// Drops the key when the judge is 4096 behind.
+pub fn Input.push(i: Input, ev: Raw) { let _ = i.queue.try_send(ev) }
+
+/// Adds what has been pressed to `out`, waiting up to `wait_ns` for the first.
+pub fn Input.take(i: Input, mut out: Vec<Raw>, wait_ns: u64) {
+    if i.queue.drain(mut out) > 0 || wait_ns == 0 { return }
+    if i.queue.recv_timeout(wait_ns) is .Ok(ev) {
+        out.push(ev)
+        let _ = i.queue.drain(mut out)
+    }
+}
+
+pub fn Input.clear(i: Input) {
+    let gone: Vec<Raw> = []
+    let _ = i.queue.drain(mut gone)
+}
+
+pub fn Input.set_poll_rate(i: Input, hz: u32) { i.poll_hz.store(std.num.min(hz, MAX_POLL_HZ), .Release) }
+
+pub fn Input.set_focused(i: Input, on: bool) { i.focused.store(on, .Release) }
+
+/// True while keys come from here, so SDL's own must be ignored.
+pub fn Input.is_direct(i: Input) -> bool { i.direct.load(.Acquire) }
+
+pub fn Input.note_sdl_read(i: Input, mono_ns: u64) { i.sdl_read_ns.store(mono_ns, .Release) }
+
+pub fn Input.sdl_read(i: Input) -> u64 { i.sdl_read_ns.load(.Acquire) }
+
+// Keyboards are `[u64; 2]`, a bit by Linux-style key code: the layout EVIOCGKEY returns.
+
+fn has(bits: [u64; 2], code: u64) -> bool { bits[code / 64] >> code % 64 & 1 != 0 }
+
+fn set_bit(mut bits: [u64; 2], code: u64, on: bool) {
+    let bit = 1u64 << code % 64
+    bits[code / 64] = if on { bits[code / 64] | bit } else { bits[code / 64] & ~bit }
+}
+
+/// PS/2 set 1 make codes, equal to Linux KEY_* below 84, to SDL scancodes.
+const SET1_TO_SDL: [u16; 128] = [
+    // esc 1-0 - = bs tab, then qwertyuiop[] enter lctrl
+    0, 41, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 42, 43,
+    20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 40, 224,
+    // asdfghjkl;'` lshift \, then zxcvbnm,./ rshift kp* lalt space caps
+    4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52, 53, 225, 49,
+    29, 27, 6, 25, 5, 17, 16, 54, 55, 56, 229, 85, 226, 44, 57,
+    // f1-f10, two locks, keypad
+    58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 0, 0,
+    95, 96, 97, 86, 92, 93, 94, 87, 89, 90, 91, 98, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // kp enter, rctrl, kp /, -, ralt, -, home up pgup left right end down pgdn insert delete
+    88, 228, 84, 0, 230, 0, 74, 82, 75, 80, 79, 77, 81, 78, 73, 76,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// The same codes to macOS virtual key codes, kVK_* in Carbon's Events.h. kVK_ANSI_A is 0, so SET1_TO_SDL says which are used.
+const SET1_TO_MAC: [u16; 128] = [
+    0, 0x35, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d, 0x1b, 0x18, 0x33, 0x30,
+    0x0c, 0x0d, 0x0e, 0x0f, 0x11, 0x10, 0x20, 0x22, 0x1f, 0x23, 0x21, 0x1e, 0x24, 0x3b,
+    0x00, 0x01, 0x02, 0x03, 0x05, 0x04, 0x26, 0x28, 0x25, 0x29, 0x27, 0x32, 0x38, 0x2a,
+    0x06, 0x07, 0x08, 0x09, 0x0b, 0x2d, 0x2e, 0x2b, 0x2f, 0x2c, 0x3c, 0x43, 0x3a, 0x31, 0x39,
+    0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0, 0,
+    0x59, 0x5b, 0x5c, 0x4e, 0x56, 0x57, 0x58, 0x45, 0x53, 0x54, 0x55, 0x52, 0x41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // Insert is Help.
+    0x4c, 0x3e, 0x4b, 0, 0x3d, 0, 0x73, 0x7e, 0x74, 0x7b, 0x7c, 0x77, 0x7d, 0x79, 0x72, 0x75,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// False leaves SDL keys in charge, read once per frame; on Linux that means no read access to /dev/input. Fork both tasks only when true.
+pub fn Input.start_direct(i: Input) -> bool needs { Access } {
+    if std.os.target() is .Linux { return any_keyboard() }
+    if Native.start() == 0 { return false }
+    i.direct.store(true, .Release)
+    true
+}
+
+/// Blocks until `stop`.
+pub fn Input.run_events(i: Input) needs { Access } {
+    if std.os.target() is .Linux { return i.run_evdev() }
+    while !i.quit.load(.Acquire) { let _ = i.fetch_native(std.os.target()) }
+}
+
+fn Input.fetch_native(i: Input, os: std.os.Os) -> bool needs { Native, std.sys.Clock } {
+    let code: u32 = 0
+    let down: i32 = 0
+    let age: u64 = 0
+    if Native.next(mut code, mut down, mut age, STOP_MS) == 0 { return false }
+    let at = std.sys.Clock.now().saturating_sub(age)
+    if os is .MacOs { i.on_hid(code, down != 0, at) } else { i.on_set1(code, down != 0, at) }
+    true
+}
+
+fn Input.on_set1(i: Input, code: u32, down: bool, at: u64) {
+    if code >= 128 || !i.focused.load(.Acquire) || i.poll_hz.load(.Acquire) != 0 { return }
+    let sc = SET1_TO_SDL[code.to_u64()]
+    if sc != 0 { i.push(Raw { mono_ns: at, code: sc, down }) }
+}
+
+fn hold(word: Atomic<u64>, bit: u64, down: bool) { let _ = if down { word.fetch_or(bit, .AcqRel) } else { word.fetch_and(~bit, .AcqRel) } }
+
+/// HID usage IDs are SDL scancodes.
+fn Input.on_hid(i: Input, usage: u32, down: bool, at: u64) {
+    if usage == 0 || usage >= JOY_BASE.to_u32() { return }
+    let sampled = std.slice.find_index(SET1_TO_SDL, { sc => sc.to_u32() == usage })
+    // Kept while unfocused too: HID sees releases in other apps, and a stale bit would fake a blind sampler.
+    if sampled is .Some(code) {
+        if code < 64 { hold(i.hid_low, 1u64 << code, down) } else { hold(i.hid_high, 1u64 << code - 64, down) }
+    }
+    if !i.focused.load(.Acquire) { return }
+    // The sampler owns the keys it reads while it runs; HID still brings the rest, such as F11.
+    if sampled.is_some() && i.poll_hz.load(.Acquire) != 0 && !i.sampler_blind.load(.Acquire) { return }
+    i.push(Raw { mono_ns: at, code: usage.to_u16(), down })
+}
+
+fn Input.misses_hid_key(i: Input, cur: [u64; 2]) -> bool {
+    i.hid_low.load(.Acquire) & ~cur[0] != 0 || i.hid_high.load(.Acquire) & ~cur[1] != 0
+}
+
+fn Input.push_edges(i: Input, prev: [u64; 2], cur: [u64; 2], at: u64) -> bool {
+    for w in 0..2 {
+        let changed = prev[w] ^ cur[w]
+        while changed != 0 {
+            let code = w * 64 + std.u64.trailing_zeros(changed)
+            if SET1_TO_SDL[code] != 0 { i.push(Raw { mono_ns: at, code: SET1_TO_SDL[code], down: has(cur, code) }) }
+            changed &= changed - 1
+        }
+    }
+    prev != cur
+}
+
+fn Input.sample(i: Input) -> [u64; 2] needs { Native, Evdev } {
+    let bits: [u64; 2] = [0u64, 0]
+    match std.os.target() {
+        .Linux => i.devs.with { mut devs => for d in devs { sample_dev(d.fd, mut bits) } },
+        .MacOs => {
+            for code in 0..128 { if SET1_TO_SDL[code] != 0 && Native.key_down(SET1_TO_MAC[code].to_u32()) != 0 { set_bit(mut bits, code, true) } }
+        },
+        _ => Native.sample(mut bits),
+    }
+    bits
+}
+
+/// Blocks until `stop`. Reads the whole keyboard at the poll rate while one is set.
+pub fn Input.run_sampler(i: Input) needs { Access } {
+    let mac = std.os.target() is .MacOs
+    let _ = actuon_client.engine.Thread.set_priority(TIME_CRITICAL)
+    let prev: Option<[u64; 2]> = .None
+    let next: u64 = 0
+    let misses: u32 = 0
+    while !i.quit.load(.Acquire) {
+        let hz = if i.is_direct() && !i.sampler_blind.load(.Acquire) { i.poll_hz.load(.Acquire) } else { 0 }
+        if hz == 0 {
+            prev = .None
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        let cur = i.sample()
+        let now = std.sys.Clock.now()
+        if mac {
+            // A HID press beats the next sample by under one period, so 100 ms of misses means the sampler cannot see keys.
+            misses = if i.misses_hid_key(cur) { misses + 1 } else { 0 }
+            if misses > hz / 10 {
+                std.Log.warn("key polling reads keys HID sees held as up: back to HID events")
+                i.sampler_blind.store(true, .Release)
+                continue
+            }
+        }
+        if prev is .Some(before) && i.focused.load(.Acquire) { let _ = i.push_edges(before, cur, now) }
+        prev = .Some(cur)
+        next = std.num.max(next + 1_000_000_000 / hz.to_u64(), now)
+        Native.delay_precise(next.saturating_sub(std.sys.Clock.now()))
+    }
+}

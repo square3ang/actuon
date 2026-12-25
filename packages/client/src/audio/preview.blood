@@ -1,0 +1,116 @@
+// The song under the cursor. `run` decodes it from a forked task while the UI says what it wants.
+namespace actuon_client.preview
+
+pub bundle Access = { actuon_client.clip.Access, std.sys.Clock }
+
+const MAX_FILE: u64 = 268_435_456
+const POLL_MS: i64 = 10
+
+struct Want { path: str, from_chart: bool }
+
+/// `sound` is the engine's id for it.
+@derive(Eq, Show)
+pub struct Ready { pub path: str, pub sound: u64, pub graph: Vec<u32> }
+
+struct State { want: Option<Want> = .None, ready: Option<Ready> = .None }
+
+pub struct Preview {
+    state: std.sync.Mutex<State>
+    /// The one being decoded is no longer wanted.
+    stale: Atomic<bool>
+    quit: Atomic<bool>
+}
+
+pub fn Preview.new() -> Preview { Preview { state: std.sync.Mutex.new(State {}), stale: Atomic.new(false), quit: Atomic.new(false) } }
+
+/// `run` ends at its next step.
+pub fn Preview.stop(p: Preview) {
+    p.quit.store(true, .Release)
+    p.stale.store(true, .Release)
+}
+
+/// Once `run` has ended.
+pub fn Preview.close(move p: Preview) {
+    let Preview { state, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// `from_chart` mixes the chart at `path` itself. Every frame may ask for the same thing again.
+pub fn Preview.want(p: Preview, path: Option<str>, from_chart: bool) {
+    p.state.with({ mut s => set_want(mut s, path, from_chart, p.stale) })
+}
+
+fn set_want(mut s: State, path: Option<str>, from_chart: bool, stale: Atomic<bool>) {
+    let same = match path {
+        .Some(want) => s.want is .Some(w) && w.path == want,
+        .None => s.want.is_none(),
+    }
+    if same { return }
+    s.want = if path is .Some(want) { .Some(Want { path: want.clone(), from_chart }) } else { .None }
+    stale.store(true, .Release)
+}
+
+/// What to play now, which the UI fades out itself once this changes. A song that cannot be read is ready but silent.
+pub fn Preview.ready(p: Preview) -> Option<Ready> {
+    p.state.with({ mut s => if s.ready is .Some(r) && s.want is .Some(w) && w.path == r.path { .Some(r.clone()) } else { .None } })
+}
+
+struct Next { drop: Option<u64> = .None, job: Option<Want> = .None }
+
+fn take_next(mut s: State, stale: Atomic<bool>) -> Next {
+    let next = Next {}
+    if s.ready is .Some(r) {
+        if s.want is .Some(w) && w.path == r.path { return next }
+        next.drop = .Some(r.sound)
+    }
+    s.ready = .None
+    next.job = s.want.clone()
+    stale.store(false, .Release)
+    next
+}
+
+/// Blocks until `stop`.
+pub fn Preview.run(p: Preview, e: actuon_client.engine.Engine) needs { Access } {
+    while !p.quit.load(.Acquire) {
+        let next = p.state.with({ mut s => take_next(mut s, p.stale) })
+        // The mixer frees it once its fade has ended.
+        if next.drop is .Some(id) { e.drop_sound(id) }
+        if next.job is .Some(job) { p.make(e, job) } else { std.sys.Clock.sleep(std.time.millis(POLL_MS)) }
+    }
+    if p.state.with({ mut s => std.mem.replace(mut s.ready, .None) }) is .Some(r) { e.drop_sound(r.sound) }
+}
+
+fn Preview.make(p: Preview, e: actuon_client.engine.Engine, job: Want) needs { Access } {
+    let made = (if job.from_chart { (try actuon_client.clip.render(job.path, e.rate, p.stale)).ok() } else { decode_file(job.path, e.rate, p.stale) }) ?? actuon_client.clip.Clip { data: [], density: [] }
+    if p.stale.load(.Acquire) { return }
+    let graph = made.density.clone()
+    let sound = e.add_sound(made.data) ?? return std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    p.state.with({ mut s => s.ready = .Some(Ready { path: job.path.clone(), sound, graph }) })
+}
+
+fn decode_file(path: str, rate: u32, stale: Atomic<bool>) -> Option<actuon_client.clip.Clip> needs { std.sys.Fs, actuon_client.decode.Decoders } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_FILE)).ok()?
+    let data = (try actuon_client.decode.decode(bytes, path, rate, stale)).ok()?.data
+    // A dedicated preview has no parsed chart, so its waveform stands in.
+    .Some(actuon_client.clip.Clip { density: waveform(data), data })
+}
+
+fn waveform(data: [f32]) -> Vec<u32> {
+    let bins = actuon_client.session.DENSITY_BINS
+    Vec.from_fn(bins) { i =>
+        let part = data[i * data.len() / bins..(i + 1) * data.len() / bins]
+        let top: f32 = 0.0
+        let at: u64 = 0
+        while at < part.len() {
+            if std.f32.is_finite(part[at]) { top = std.f32.max(top, part[at].abs()) }
+            at += part.len() / 128 + 1
+        }
+        (std.f32.min(top, 1.0) * 65535.0).to_u32()
+    }
+}
+
+pub fn is_preview_file(name: str, exts: [str]) -> bool {
+    let lower = std.text.lower(name)
+    if !lower.starts_with("preview") && !lower.starts_with("_preview") { return false }
+    exts.any({ x => lower.ends_with(".$x") })
+}

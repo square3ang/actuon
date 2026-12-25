@@ -1,0 +1,256 @@
+namespace actuon_client.room
+
+pub bundle Access = { actuon_client.web.Net, std.sys.Stdio }
+
+pub const CODE_LEN: u64 = 6
+pub const MAX_PLAYERS: u64 = 8
+const MAX_NAME: u64 = 64
+const MAX_TITLE: u64 = 256
+const MAX_START_MS: u64 = 60_000
+const REPORT_MS: u64 = 100
+const RECONNECT_TRIES: u32 = 5
+const RECONNECT_MS: i64 = 1000
+
+@derive(Eq, Show, std.Json)
+pub struct Player {
+    pub id: u32 = 0
+    pub name: str = ""
+    pub you: bool = false
+    pub host: bool = false
+    pub has_chart: bool = false
+    pub ex: u32 = 0
+    pub judged: u32 = 0
+    pub gauge: f32 = 0.0
+    pub done: bool = false
+    /// Set by the server's replay check. Nothing else decides a winner.
+    pub final_ex: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status { Connecting, Joined, Full, NotFound, Failed, Lost }
+
+pub struct View {
+    pub status: Status = .Connecting
+    pub code: str = ""
+    pub sha256: str = ""
+    pub title: str = ""
+    pub round: u32 = 0
+    pub seed: u64 = 0
+    /// Clock milliseconds when this round's song starts, 0 before a start.
+    pub start_ms: u64 = 0
+    pub start_round: u32 = 0
+    pub host: bool = false
+    pub order_failed: bool = false
+    pub players: Vec<Player> = []
+}
+
+@derive(Copy)
+pub struct Report {
+    pub round: u32 = 0
+    pub has_chart: bool = false
+    pub ex: u32 = 0
+    pub judged: u32 = 0
+    pub gauge: f32 = 0.0
+    pub done: bool = false
+}
+
+@derive(std.Json)
+struct Wire {
+    code: str = ""
+    sha256: str = ""
+    title: str = ""
+    round: u32 = 0
+    seed: str = "0"
+    starts_in_ms: Option<u64> = .None
+    host: bool = false
+    players: Vec<Player> = []
+}
+
+@derive(std.Json)
+struct Reply {
+    @std.Json(rename: "type")
+    kind: str = ""
+    status: u16 = 0
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum Command {
+    Create { sha256: str, title: str },
+    Join { code: str },
+    Chart { sha256: str, title: str },
+    Start,
+    Report { round: u32, has_chart: bool, ex: u32, judged: u32, gauge: f32, done: bool },
+}
+
+fn cut(text: str, max: u64) -> str {
+    let end = std.num.min(text.len(), max)
+    while !text.is_char_boundary(end) { end -= 1 }
+    text[..end].clone()
+}
+
+/// The first answer sets the clock: a later, slower one would move it under a loading player.
+fn View.set_start(mut v: View, round: u32, ms: u64, now_ms: u64) {
+    if v.start_round == round { return }
+    v.start_round = round
+    v.start_ms = now_ms + std.num.min(ms, MAX_START_MS)
+}
+
+/// The server may be anyone's, so what it sends is cut to size. `now_ms` is when the answer arrived.
+fn View.apply(mut v: View, body: str, now_ms: u64) fails { actuon_client.web.Error } {
+    let w = try { std.json.decode<Wire>(body)? } catch { _ => fail bad_answer() }
+    if is_code(w.code) { v.code = w.code.clone() }
+    if w.sha256.len() == 64 { v.sha256 = w.sha256.clone() }
+    v.title = cut(w.title, MAX_TITLE)
+    v.round = w.round
+    v.seed = std.num.parse_u64(w.seed) ?? 0
+    v.host = w.host
+    if w.starts_in_ms is .Some(ms) { v.set_start(w.round, ms, now_ms) }
+    v.players = []
+    for p in w.players {
+        if v.players.len() == MAX_PLAYERS { break }
+        let kept = p.clone()
+        kept.name = cut(p.name, MAX_NAME)
+        if !kept.gauge.is_finite() { kept.gauge = 0.0 }
+        v.players.push(kept)
+    }
+}
+
+fn bad_answer() -> actuon_client.web.Error { actuon_client.web.Error.Failed("the versus server's answer makes no sense") }
+
+/// Both the player and the server can send anything.
+pub fn is_code(code: str) -> bool {
+    code.len() == CODE_LEN && std.bytes.of_str(code).all({ b => std.text.is_ascii_alnum(b) })
+}
+
+struct Chart { sha256: str, title: str }
+
+struct Shared {
+    view: View = View {}
+    report: Report = Report {}
+    want_start: bool = false
+    want_chart: Option<Chart> = .None
+}
+
+/// `run` talks to the server from a forked task while the UI uses the rest.
+pub struct Room {
+    server: actuon_client.ir.Server
+    /// What a new room opens with; an empty hash lets the host pick a chart in it.
+    creating: Option<Chart>
+    join_code: str
+    shared: std.sync.Mutex<Shared>
+    quit: Atomic<bool>
+}
+
+pub fn Room.create(server: actuon_client.ir.Server, sha256: str, title: str) -> Room {
+    let chart = Chart { sha256: if sha256.len() == 64 { sha256.clone() } else { "" }, title: title.clone() }
+    Room { server: server.clone(), creating: .Some(chart), join_code: "", shared: std.sync.Mutex.new(Shared {}), quit: Atomic.new(false) }
+}
+
+/// `.None` for something that cannot be a room code.
+pub fn Room.join(server: actuon_client.ir.Server, code: str) -> Option<Room> {
+    if !is_code(code) { return .None }
+    .Some(Room { server: server.clone(), creating: .None, join_code: std.text.upper(code), shared: std.sync.Mutex.new(Shared {}), quit: Atomic.new(false) })
+}
+
+/// Once `run` has ended.
+pub fn Room.close(move r: Room) {
+    let Room { shared, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move shared)
+}
+
+/// The task ends at its next step; do not wait for it on the UI task, as a request can hang.
+pub fn Room.leave(r: Room) { r.quit.store(true, .Release) }
+
+pub fn Room.snapshot(r: Room) -> View { r.shared.with({ mut s => s.view.clone() }) }
+
+pub fn Room.set_report(r: Room, report: Report) { r.shared.with({ mut s => s.report = report }) }
+
+pub fn Room.start(r: Room) { r.shared.with({ mut s => s.want_start = true }) }
+
+pub fn Room.set_chart(r: Room, sha256: str, title: str) {
+    if sha256.len() != 64 { return }
+    r.shared.with({ mut s => s.want_chart = .Some(Chart { sha256: sha256.clone(), title: title.clone() }) })
+}
+
+fn Room.set_status(r: Room, status: Status) { r.shared.with({ mut s => s.view.status = status }) }
+
+fn Room.left(r: Room) -> bool { r.quit.load(.Acquire) || std.tasks.scope_cancelled() }
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Answers the HTTP-like status, 200 when the room took it.
+fn Room.ask(r: Room, mut ws: actuon_client.web.Socket, cmd: Command) -> u16 needs { Access } fails { actuon_client.web.Error } {
+    actuon_client.web.ws_send(mut ws, std.json.encode(cmd))?
+    let body = actuon_client.web.ws_receive(mut ws)?
+    let reply = try { std.json.decode<Reply>(body)? } catch { _ => fail bad_answer() }
+    if reply.kind != "room" { return if reply.status != 0 { reply.status } else { 500 } }
+    let view = r.snapshot()
+    view.apply(body, now_ms())?
+    view.status = .Joined
+    r.shared.with({ mut s => s.view = view.clone() })
+    200
+}
+
+/// Refused, it is not sent again: by then the host may want something else.
+fn Room.order(r: Room, mut ws: actuon_client.web.Socket, cmd: Command) needs { Access } fails { actuon_client.web.Error } {
+    if r.ask(mut ws, cmd)? != 200 { r.shared.with({ mut s => s.view.order_failed = true }) }
+}
+
+struct Wants { start: bool, chart: Option<Chart>, report: Report }
+
+fn take_wants(mut s: Shared) -> Wants {
+    let wants = Wants { start: s.want_start, chart: s.want_chart.clone(), report: s.report }
+    if wants.start || wants.chart.is_some() { s.view.order_failed = false }
+    s.want_start = false
+    s.want_chart = .None
+    wants
+}
+
+@derive(Copy)
+struct Progress { entered: bool = false, misses: u32 = 0 }
+
+/// The status to end on, or `.None` once the player left.
+fn Room.session(r: Room, mut ws: actuon_client.web.Socket, mut at: Progress) -> Option<Status> needs { Access } fails { actuon_client.web.Error } {
+    let enter: Command = .Join { code: if at.entered { r.snapshot().code } else { r.join_code.clone() } }
+    if !at.entered && r.creating is .Some(c) { enter = .Create { sha256: c.sha256.clone(), title: c.title.clone() } }
+    let status = r.ask(mut ws, enter)?
+    if status != 200 { return .Some(if at.entered { .Lost } else if status == 404 { .NotFound } else if status == 409 { .Full } else { .Failed }) }
+    at.entered = true
+    at.misses = 0
+    while !r.left() {
+        let sent_at = now_ms()
+        let wants = r.shared.with({ mut s => take_wants(mut s) })
+        if wants.chart is .Some(c) { r.order(mut ws, .Chart { sha256: c.sha256.clone(), title: c.title.clone() })? }
+        if wants.start { r.order(mut ws, .Start)? }
+        let p = wants.report
+        let took = r.ask(mut ws, .Report { round: p.round, has_chart: p.has_chart, ex: p.ex, judged: p.judged, gauge: p.gauge, done: p.done })?
+        if took != 200 { return .Some(.Lost) }
+        let spent = now_ms().saturating_sub(sent_at)
+        if spent < REPORT_MS { std.sys.Clock.sleep(std.time.millis((REPORT_MS - spent).to_i64())) }
+    }
+    .None
+}
+
+fn Room.connect(r: Room, mut at: Progress) -> Option<Status> needs { Access } fails { actuon_client.web.Error } {
+    let ws = actuon_client.web.ws_open("${r.server.base}/play", r.server.token)?
+    defer actuon_client.web.ws_close(move ws)
+    r.session(mut ws, mut at)?
+}
+
+/// A dropped connection is tried again, and joins the same room: closing it left the room on the server.
+pub fn Room.run(r: Room) needs { Access } {
+    let at = Progress {}
+    while !r.left() {
+        match try r.connect(mut at) {
+            .Ok(ended) => {
+                if ended is .Some(status) { r.set_status(status) }
+                return
+            },
+            .Err(err) => std.sys.Stdio.eprintln("versus room: $err"),
+        }
+        at.misses += 1
+        if !at.entered || at.misses >= RECONNECT_TRIES { return r.set_status(if at.entered { .Lost } else { .Failed }) }
+        std.sys.Clock.sleep(std.time.millis(RECONNECT_MS))
+    }
+}

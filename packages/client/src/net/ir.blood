@@ -1,0 +1,512 @@
+// Everything here blocks on the network: call it from a forked task, never during play timing.
+namespace actuon_client.ir
+
+pub bundle Access = { actuon_client.web.Net, actuon_client.db.Access, std.sys.Fs, std.sys.Stdio }
+
+pub struct Server { pub base: str, pub token: str }
+
+/// Skins show ten rows: ids 120 to 129 and 380 to 389.
+const ROWS_SHOWN: u64 = 10
+/// The most the server sends at once.
+const PAGE_LEN: u64 = 1000
+/// What a skin number shows for a row that is not there.
+const NO_NUMBER: i64 = -2147483648
+/// Fits the server's 1 MiB JSON limit, at about 150 bytes a score.
+const CLAIM_BATCH: u64 = 4096
+const MAX_CHART_BYTES: u64 = 16_777_216
+const PUSH_TRIES: u32 = 3
+/// A whole room finishes at once and the server checks few replays at a time, and a round has no later sync.
+const ROOM_TRIES: u32 = 31
+const RETRY_MS: i64 = 1000
+
+fn request(s: Server, method: http.Method, path: str) -> http.ClientRequest fails { actuon_client.web.Error } {
+    let req = http.ClientRequest.new(method, "${s.base}$path")
+    if s.token.is_empty() { return req }
+    try { req.with_bearer(s.token)? } catch { _ => fail actuon_client.web.Error.Failed("the sign-in is damaged") }
+}
+
+fn get(s: Server, path: str) -> Vec<u8> needs { actuon_client.web.Curl } fails { actuon_client.web.Error } {
+    let r = actuon_client.web.send(request(s, .Get, path)?)?
+    if r.status != 200 { fail actuon_client.web.Error.Status(r.status) }
+    r.body
+}
+
+fn bad_answer() -> actuon_client.web.Error { actuon_client.web.Error.Failed("the IR server's answer makes no sense") }
+
+@derive(Copy, Eq, Show)
+pub enum Place { Unavailable, NoScores, Players { total: i64 }, Ranked { rank: i64, total: i64 } }
+
+@derive(Eq, Show)
+pub struct Row { pub name: str, pub ex: i64, pub clear: i64 }
+
+@derive(std.Json)
+struct WireScore { name: str, ex: i64, clear: i64, verified: bool = true, you: bool = false }
+
+@derive(std.Json)
+struct Standing {
+    scores: Vec<WireScore>
+    /// An older server sends no offset and always its top rows, which this default then places right.
+    offset: i64 = 0
+    rank: i64 = 0
+    total: i64 = 0
+    clears: Vec<i64> = []
+}
+
+/// The server may be anyone's: out-of-range places would overflow the board's sums and percents.
+fn parse_standing(body: [u8]) -> Standing fails { actuon_client.web.Error } {
+    let got = try { std.json.decode_bytes<Standing>(body)? } catch { _ => fail bad_answer() }
+    let total = got.total
+    if total < 0 || total > 4294967295 || got.offset < 0 || got.offset > total || got.rank < 0 || got.rank > total { fail bad_answer() }
+    if got.clears.any({ n => n < 0 || n > total }) { fail bad_answer() }
+    got
+}
+
+/// One stretch of the ranking: place `first` + 1 onwards.
+pub struct Page { first: u64 = 0, rows: Vec<Row> = [] }
+
+fn Page.of(s: Standing) -> Page {
+    let rows: Vec<Row> = []
+    for score in s.scores {
+        // Short: skins leave little room before the score column.
+        let name = if score.you { "YOU" } else if score.verified { score.name.clone() } else { "${score.name} (unv.)" }
+        rows.push(Row { name, ex: score.ex, clear: score.clear })
+    }
+    Page { first: s.offset.to_u64(), rows }
+}
+
+fn fetch_standing(s: Server, sha256: str, offset: u64) -> Standing needs { actuon_client.web.Curl } fails { actuon_client.web.Error } {
+    parse_standing(get(s, "/scores/$sha256?limit=$PAGE_LEN&offset=$offset")?)?
+}
+
+/// What the result screen and skins show of the ranking. The UI owns it; `page_wanted` says when to fetch more.
+pub struct Board {
+    /// False when the ranking or the upload it came with failed.
+    pub ok: bool = false
+    pub rank: i64 = 0
+    pub prev_rank: i64 = 0
+    pub total: i64 = 0
+    clears: [i64; 11] = [0i64; 11]
+    page: Page = Page {}
+    /// A place, counted from 0 over the whole ranking.
+    offset: u64 = 0
+    /// A page asked once is not asked again, so a server that ignores the offset is not asked every frame.
+    asked: Option<u64> = .None
+}
+
+fn Board.of(s: Standing) -> Board {
+    let b = Board { ok: true, rank: s.rank, total: s.total, page: Page.of(s) }
+    for i in 0..std.num.min(s.clears.len(), 11) { b.clears[i] = s.clears[i] }
+    // Opens on the player's own place, like beatoraja's MusicResult; a place past this page is fetched next.
+    if s.rank > 10 { b.offset = std.num.min(s.rank - 5, s.total - 1).to_u64() }
+    b
+}
+
+/// As beatoraja's AbstractResult: a wheel step is one row, and the slider's last place does nothing.
+pub fn Board.scroll(mut b: Board, rows: i32) {
+    if b.total == 0 { return }
+    b.offset = std.num.clamp(b.offset.to_i64() + rows.to_i64(), 0, b.total - 1).to_u64()
+}
+
+pub fn Board.position(b: Board) -> f32 { b.offset.to_f32() / std.num.max(b.total, 1).to_f32() }
+
+pub fn Board.set_position(mut b: Board, value: f32) {
+    if value >= 0.0 && value < 1.0 { b.offset = (b.total.to_f32() * value).to_u32_sat().to_u64() }
+}
+
+/// The `offset` to give `fetch_page` for the rows shown now, once each. Centred on them, so scrolling either way stays inside it for a while.
+pub fn Board.page_wanted(mut b: Board) -> Option<u64> {
+    let end = std.num.min(b.offset + ROWS_SHOWN, b.total.to_u64())
+    if !b.ok || (b.offset >= b.page.first && end <= b.page.first + b.page.rows.len()) { return .None }
+    let start = b.offset.saturating_sub(PAGE_LEN / 2)
+    if b.asked == .Some(start) { return .None }
+    b.asked = .Some(start)
+    .Some(start)
+}
+
+pub fn Board.take_page(mut b: Board, move page: Page) { b.page = page }
+
+pub fn Board.place(b: Board) -> Place {
+    if !b.ok { .Unavailable } else if b.total == 0 { .NoScores } else if b.rank == 0 { .Players(b.total) } else { .Ranked { rank: b.rank, total: b.total } }
+}
+
+fn Board.percent(b: Board, n: i64) -> i64 { if b.total > 0 { n * 100 / b.total } else { 0 } }
+
+fn Board.at_least(b: Board, clear: u64) -> i64 {
+    let n: i64 = 0
+    for i in clear..11 { n += b.clears[i] }
+    n
+}
+
+/// Which clear each pair of count and percent ids is about, from id 202.
+const CLEAR_IDS: [u64; 9] = [0, 2, 3, 7, 1, 4, 5, 6, 8]
+
+/// beatoraja's IR number ids. 10390 up is the clear of a row, which skins use to colour it.
+pub fn Board.number(b: Board, id: i32) -> Option<i64> {
+    if id >= 202 && id <= 219 {
+        let n = b.clears[CLEAR_IDS[((id - 202) / 2).to_u64()]]
+        return .Some(if id % 2 == 0 { n } else { b.percent(n) })
+    }
+    if id >= 380 && id <= 389 { return .Some(if b.row_at(id - 380) is .Some(r) { r.ex } else { NO_NUMBER }) }
+    if id >= 390 && id <= 399 {
+        return .Some(if b.row_at(id - 390).is_some() { (id - 389).to_i64() + b.offset.to_i64() } else { NO_NUMBER })
+    }
+    if id >= 10390 && id <= 10399 { return .Some(if b.row_at(id - 10390) is .Some(r) { r.clear } else { 0 }) }
+    match id {
+        179 => .Some(b.rank),
+        180 | 200 => .Some(b.total),
+        181 | 227 => .Some(b.percent(b.at_least(4))),
+        182 => .Some(b.prev_rank),
+        222 => .Some(b.clears[9]),
+        223 => .Some(b.percent(b.clears[9])),
+        224 => .Some(b.clears[10]),
+        225 => .Some(b.percent(b.clears[10])),
+        226 => .Some(b.at_least(4)),
+        228 => .Some(b.at_least(8)),
+        229 => .Some(b.percent(b.at_least(8))),
+        _ => .None,
+    }
+}
+
+/// Text ids 120 to 129. Skins find the player's own row by the name YOU.
+pub fn Board.name(b: Board, id: i32) -> str { if b.row_at(id - 120) is .Some(r) { r.name } else { "" } }
+
+fn Board.row_at(b: Board, i: i32) -> Option<Row> {
+    if i < 0 { return .None }
+    let at = b.offset + i.to_u64()
+    if at < b.page.first { return .None }
+    b.page.rows.get_cloned(at - b.page.first)
+}
+
+/// A ranking that cannot be fetched is a board that is not `ok`.
+pub fn fetch_board(s: Server, sha256: str) -> Board needs { actuon_client.web.Net, std.sys.Stdio } {
+    board_of(s, sha256)
+}
+
+fn board_of(s: Server, sha256: str) -> Board needs { actuon_client.web.Curl, std.sys.Stdio } {
+    match try fetch_standing(s, sha256, 0) {
+        .Ok(got) => Board.of(got),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("IR ranking: $err")
+            Board {}
+        },
+    }
+}
+
+pub fn fetch_page(s: Server, sha256: str, offset: u64) -> Page needs { actuon_client.web.Net } fails { actuon_client.web.Error } {
+    Page.of(fetch_standing(s, sha256, offset)?)
+}
+
+pub struct Play {
+    pub sha256: str
+    pub chart_path: str
+    pub replay: Vec<u8>
+    /// Empty outside a versus room.
+    pub room: str = ""
+}
+
+/// `status` 0 means no answer, or no chart file to send.
+@derive(Copy, Eq, Show)
+struct Submitted { status: u16 = 0, prev_rank: i64 = 0 }
+
+/// Sends chart and replay together, as the server keeps no chart.
+fn submit(s: Server, p: Play, chart: [u8]) -> Submitted needs { actuon_client.web.Curl } fails { actuon_client.web.Error } {
+    let body = std.slice.to_vec(chart)
+    body.push_bytes(p.replay)
+    let format = actuon_core.Format.of(p.chart_path)
+    let number: u8 = if format == .Bms { 1 } else if format == .Pms { 2 } else { 3 }
+    let room = if p.room.is_empty() { "" } else { "&room=${p.room}" }
+    let req = request(s, .Post, "/scores/${p.sha256}?format=$number&chart=${chart.len()}$room")?
+    let r = actuon_client.web.send(req.with_bytes_body(body))?
+    Submitted { status: r.status, prev_rank: if r.status == 200 { prev_rank_in(r.body) } else { 0 } }
+}
+
+fn prev_rank_in(body: [u8]) -> i64 {
+    let text = std.text.from_utf8_lossy(body)
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return 0 }
+    let node = doc.root().get("prev_rank") ?? return 0
+    node.as_i64() ?? 0
+}
+
+/// A kept connection the server has closed fails once, and a busy server says 503: both pass on another try.
+fn submit_patiently(s: Server, p: Play) -> Submitted needs { actuon_client.web.Curl, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // Without the file nothing says how the chart should be parsed.
+    let chart = std.sys.Fs.read_regular_bounded(p.chart_path, MAX_CHART_BYTES) ?? return Submitted {}
+    let last = Submitted {}
+    let failed: u32 = 0
+    let busy: u32 = 0
+    loop {
+        match try submit(s, p, chart) {
+            .Ok(got) => {
+                last = got
+                if got.status != 503 { return got }
+                busy += 1
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("IR upload: $err")
+                last = Submitted {}
+                failed += 1
+            },
+        }
+        if failed == PUSH_TRIES || busy == busy_tries(p.room) || std.tasks.scope_cancelled() { return last }
+        if last.status == 503 { std.sys.Clock.sleep(std.time.millis(RETRY_MS)) }
+    }
+}
+
+fn busy_tries(room: str) -> u32 { if room.is_empty() { PUSH_TRIES } else { ROOM_TRIES } }
+
+/// Uploads one play and answers the ranking after it. The board is `ok` only when the server took the play.
+pub fn upload(s: Server, p: Play) -> Board needs { actuon_client.web.Net, std.sys.Fs, std.sys.Stdio } {
+    let sent = submit_patiently(s, p)
+    // Rankings are a bonus: without them the upload still counts.
+    let b = board_of(s, p.sha256)
+    b.prev_rank = sent.prev_rank
+    b.ok = sent.status == 200
+    b
+}
+
+/// The lines of a ranking of scores or players, such as a rival list.
+pub fn query(s: Server, path: str, body: Option<str> = .None) -> Vec<str> needs { actuon_client.web.Net } fails { actuon_client.web.Error } {
+    let req = if body is .Some(json) { request(s, .Post, path)?.with_json_body(json) } else { request(s, .Get, path)? }
+    let r = actuon_client.web.send(req)?
+    if r.status != 200 { fail actuon_client.web.Error.Status(r.status) }
+    rows_in(std.text.from_utf8_lossy(r.body))?
+}
+
+fn rows_in(text: str) -> Vec<str> fails { actuon_client.web.Error } {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail bad_answer() }
+    let root = doc.root()
+    let list = if root.get("scores") is .Some(scores) { scores } else { root.get("players") ?? fail bad_answer() }
+    if !list.is_array() { fail bad_answer() }
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(row) { out.push(format_row(row, out.len() + 1)) }
+    out
+}
+
+fn format_row(row: std.json.DocNode, rank: u64) -> str {
+    if !row.is_object() { return "" }
+    let name = if row.get("name") is .Some(n) { n.as_str() ?? "?" } else { "?" }
+    let head = "$rank. $name   EX ${int_of(row, "ex")}"
+    if row.get("clears").is_some() { return "$head   clears ${int_of(row, "clears")}   played ${int_of(row, "played")}" }
+    let verified = if row.get("verified") is .Some(v) { v.as_bool() ?? true } else { true }
+    "$head   BP ${int_of(row, "miss")}${if verified { "" } else { "   (unverified)" }}"
+}
+
+fn int_of(row: std.json.DocNode, key: str) -> i64 { if row.get(key) is .Some(v) { v.as_i64() ?? -1 } else { -1 } }
+
+@derive(Eq, Show, std.Json)
+struct MyScore { sha256: str, ex: u32, clear: u32, miss: u32, max_combo: u32, date: i64, verified: bool = true }
+
+@derive(std.Json)
+struct MyScores { scores: Vec<MyScore> }
+
+fn fetch_mine(s: Server) -> Vec<MyScore> needs { actuon_client.web.Curl } fails { actuon_client.web.Error } {
+    let body = get(s, "/me/scores")?
+    let got = try { std.json.decode_bytes<MyScores>(body)? } catch { _ => fail bad_answer() }
+    got.scores
+}
+
+/// Bests only rise; judge and play counts stay local (the server keeps none), so downloading twice changes nothing.
+fn merge_mine(db: actuon_client.db.Db, scores: Vec<MyScore>) -> u32 needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let merged: u32 = 0
+    db.begin()?
+    errdefer db.rollback()
+    for s in scores {
+        if !is_sha256(s.sha256) { continue }
+        actuon_client.db.record_score(db, actuon_client.db.ScoreIn {
+            sha256: s.sha256.clone(),
+            clear: std.num.min(s.clear, 10).to_u8(),
+            ex: s.ex,
+            max_combo: s.max_combo,
+            miss: s.miss,
+            played: 0,
+            date: s.date,
+        })?
+        merged += 1
+    }
+    db.commit()?
+    merged
+}
+
+/// What the server accepts as a chart hash. Imported databases hold others, such as course hashes.
+fn is_sha256(s: str) -> bool {
+    s.len() == 64 && std.bytes.of_str(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// The server keeps each field's best on its own, as beatoraja's IR does, so a score beating any one of them is worth sending.
+@derive(Copy, Eq)
+struct Best { ex: u32, clear: u32, max_combo: u32, miss: u32 }
+
+fn Best.of(s: MyScore) -> Best { Best { ex: s.ex, clear: s.clear, max_combo: s.max_combo, miss: s.miss } }
+
+fn Best.beats(n: Best, b: Best) -> bool { n.ex > b.ex || n.clear > b.clear || n.max_combo > b.max_combo || n.miss < b.miss }
+
+/// True when `n` beats what the map holds for the chart, which then holds the best of both.
+fn raise_best(mut best: Map<str, Best>, sha256: str, n: Best) -> bool {
+    let merged = n
+    if best.lookup(sha256) is .Some(b) {
+        if !n.beats(b) { return false }
+        merged = Best {
+            ex: std.num.max(b.ex, n.ex),
+            clear: std.num.max(b.clear, n.clear),
+            max_combo: std.num.max(b.max_combo, n.max_combo),
+            miss: std.num.min(b.miss, n.miss),
+        }
+    }
+    best.insert(sha256.clone(), merged)
+    true
+}
+
+@derive(Eq, Show)
+struct Pending { id: i64, sha256: str, path: str }
+
+fn u32_at(st: actuon_client.db.Stmt, at: i32) -> u32 needs { actuon_client.db.Access } { std.num.clamp(st.int(at), 0, 4294967295).to_u32() }
+
+/// Best first, so one upload covers its chart. Without `send_failed`, failed plays stay home as the result screen keeps them; quits always do.
+fn pending_replays(db: actuon_client.db.Db, mine: Vec<MyScore>, send_failed: bool) -> Vec<Pending> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let best: Map<str, Best> = Map.new()
+    for s in mine {
+        // A claim does not count: a replay that only matches it still turns it into a verified score.
+        if s.verified { let _ = raise_best(mut best, s.sha256, Best.of(s)) }
+    }
+    let st = db.prepare(r#"
+SELECT r.id,r.sha256,r.ex,r.clear,COALESCE((SELECT path FROM song s WHERE s.sha256=r.sha256 LIMIT 1),''),r.max_combo,r.miss
+FROM replay r WHERE r.ln_mode=0 AND r.quit=0 AND (?1 OR r.clear!=1) ORDER BY r.sha256, r.ex DESC, r.clear DESC
+"#, [.Int(if send_failed { 1 } else { 0 })])?
+    defer st.finalize()
+    let out: Vec<Pending> = []
+    while st.next()? {
+        let sha256 = st.text(1)
+        let n = Best { ex: u32_at(st, 2), clear: u32_at(st, 3), max_combo: u32_at(st, 5), miss: u32_at(st, 6) }
+        if raise_best(mut best, sha256, n) { out.push(Pending { id: st.int(0), sha256, path: st.text(4) }) }
+    }
+    out
+}
+
+/// Scores with no replay to prove them, such as imported ones.
+fn pending_claims(db: actuon_client.db.Db, mine: Vec<MyScore>) -> Vec<MyScore> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let best: Map<str, Best> = Map.new()
+    for s in mine {
+        let b = Best.of(s)
+        if s.verified {
+            // The ranking hides a claim behind a verified score, so only a new EX or lamp is worth a slot of the claim limit there.
+            b.max_combo = 4294967295
+            b.miss = 0
+        }
+        let _ = raise_best(mut best, s.sha256, b)
+    }
+    let st = db.prepare("SELECT sha256,ex,clear,min_bp,max_combo,date FROM score WHERE mode=0 AND (ex>0 OR clear>0)")?
+    defer st.finalize()
+    let out: Vec<MyScore> = []
+    while st.next()? {
+        let s = MyScore { sha256: st.text(0), ex: u32_at(st, 1), clear: u32_at(st, 2), miss: u32_at(st, 3), max_combo: u32_at(st, 4), date: st.int(5), verified: false }
+        // One the server refuses would take the rest of its batch down with it.
+        if !is_sha256(s.sha256) || s.clear > 10 { continue }
+        let known = best.lookup(s.sha256)
+        if known is .None || Best.of(s).beats(known ?? continue) { out.push(s) }
+    }
+    out
+}
+
+/// Replays handled, of total, while a sync runs. Downloads leave these at 0.
+pub struct SyncProgress { pub done: Atomic<u32>, pub total: Atomic<u32> }
+
+pub fn SyncProgress.new() -> SyncProgress { SyncProgress { done: Atomic.new(0u32), total: Atomic.new(0u32) } }
+
+@derive(Copy, Eq, Show)
+pub struct Synced { pub accepted: u32 = 0, pub claimed: u32 = 0, pub failed: u32 = 0 }
+
+/// Sends what the server lacks. The task needs its own `db`.
+pub fn push_scores(s: Server, db: actuon_client.db.Db, send_failed: bool, progress: SyncProgress) -> Synced needs { Access } fails { actuon_client.web.Error } {
+    let pending = stored(try pending_replays(db, fetch_mine(s)?, send_failed))?
+    progress.total.store(pending.len().to_u32(), .Release)
+    let out = stored(try push_replays(s, db, pending, progress))?
+    if std.tasks.scope_cancelled() { fail actuon_client.web.Error.Canceled }
+    // Asked again because the replays above just changed the answer.
+    let claims = stored(try pending_claims(db, fetch_mine(s)?))?
+    send_claims(s, claims, mut out)?
+    out
+}
+
+/// Takes the server's bests into `db`; answers how many it held.
+pub fn pull_scores(s: Server, db: actuon_client.db.Db) -> u32 needs { Access } fails { actuon_client.web.Error } {
+    stored(try merge_mine(db, fetch_mine(s)?))?
+}
+
+fn stored<T>(move got: Result<T, actuon_client.db.DbError>) -> T fails { actuon_client.web.Error } {
+    match got {
+        .Ok(v) => v,
+        .Err(err) => fail actuon_client.web.Error.Failed("score database: ${err.why}"),
+    }
+}
+
+/// One at a time: the server checks one replay per player and answers 503 to a second.
+fn push_replays(s: Server, db: actuon_client.db.Db, pending: Vec<Pending>, progress: SyncProgress) -> Synced needs { actuon_client.web.Curl, std.sys.Fs, std.sys.Clock, std.sys.Stdio, actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let out = Synced {}
+    let load = db.prepare("SELECT data FROM replay WHERE id=?1")?
+    defer load.finalize()
+    for p in pending {
+        if std.tasks.scope_cancelled() { break }
+        load.bind([.Int(p.id)])?
+        // One bad replay or missing chart must not stop the rest.
+        let took = load.next()? && submit_patiently(s, Play { sha256: p.sha256.clone(), chart_path: p.path.clone(), replay: load.blob(0) }).status == 200
+        if took { out.accepted += 1 } else { out.failed += 1 }
+        let _ = progress.done.fetch_add(1u32, .Release)
+    }
+    out
+}
+
+fn send_claims(s: Server, claims: Vec<MyScore>, mut out: Synced) needs { actuon_client.web.Curl } fails { actuon_client.web.Error } {
+    let at: u64 = 0
+    while at < claims.len() {
+        if std.tasks.scope_cancelled() { fail actuon_client.web.Error.Canceled }
+        let end = std.num.min(at + CLAIM_BATCH, claims.len())
+        let part = MyScores { scores: std.slice.to_vec(claims[at..end]) }
+        let r = actuon_client.web.send(request(s, .Post, "/me/claims")?.with_json(part))?
+        let n = (end - at).to_u32()
+        if r.status == 200 { out.claimed += n } else { out.failed += n }
+        at = end
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccountAction { Register, Login, Rename }
+
+@derive(std.Json)
+struct Credentials { name: str, password: str }
+
+@derive(std.Json)
+struct NewName { name: str }
+
+@derive(std.Json)
+struct TokenAnswer { token: str }
+
+/// `status` other than 200 is a refusal `account_refusal` explains; a rename has no new token.
+@derive(Eq, Show)
+pub struct AccountReply { pub status: u16, pub token: Option<str> = .None }
+
+/// `secret` is the password, or for a rename the token.
+pub fn account(base: str, name: str, secret: str, action: AccountAction) -> AccountReply needs { actuon_client.web.Net } fails { actuon_client.web.Error } {
+    let req = if action == .Rename {
+        request(Server { base: base.clone(), token: secret.clone() }, .Post, "/me/name")?.with_json(NewName { name: name.clone() })
+    } else {
+        let path = if action == .Register { "/register" } else { "/login" }
+        request(Server { base: base.clone(), token: "" }, .Post, path)?.with_json(Credentials { name: name.clone(), password: secret.clone() })
+    }
+    let r = actuon_client.web.send(req)?
+    if r.status != 200 || action == .Rename { return AccountReply { status: r.status } }
+    let got = try { std.json.decode_bytes<TokenAnswer>(r.body)? } catch { _ => fail bad_answer() }
+    AccountReply { status: 200, token: .Some(got.token) }
+}
+
+/// English, as the translation tables are keyed.
+pub fn account_refusal(status: u16, action: AccountAction) -> str {
+    let rename = action == .Rename
+    match status {
+        400 => if rename { "Name must be 1-32 letters, digits or _ - . /" } else { "Name must be 1-32 letters, digits or _ - . /, and password at least 8" },
+        401 => if rename { "Sign in again first" } else { "Wrong name or password" },
+        409 => "That name is taken",
+        429 => "Too many attempts, try again later",
+        _ => "The IR server refused",
+    }
+}

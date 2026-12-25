@@ -1,0 +1,142 @@
+namespace actuon_client.input
+
+shareable extern service Evdev {
+    fn open(@ptr path: [u8], flags: i32, mode: i32) -> i32 = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn read(fd: i32, @ptr mut buf: [u8], len: std.ffi.CSize) -> i64 = "read";
+    fn poll(@ptr mut fds: [u64], count: u64, timeout_ms: i32) -> i32 = "poll";
+    fn ioctl(fd: i32, request: u64, @ptr mut arg: [u64]) -> i32 = "ioctl";
+}
+
+/// O_RDONLY | O_NONBLOCK | O_CLOEXEC
+const OPEN_FLAGS: i32 = 0x80800
+const EV_KEY: u16 = 1
+const EVENT_LEN: u64 = 24
+/// Read at once.
+const EVENTS: u64 = 64
+/// _IOW('E', 0xa0, int): stamps events with CLOCK_MONOTONIC, which std.sys.Clock reads too.
+const EVIOCSCLOCKID: u64 = 0x400445a0
+/// EVIOCGBIT(EV_KEY, 64 bytes): which keys a device has, to skip mice and power buttons.
+const EVIOCGBIT_KEY: u64 = 0x80404521
+/// 16 bytes: the keys held right now, for codes below 128.
+const EVIOCGKEY: u64 = 0x80104518
+const KEY_A: u64 = 30
+const POLL_IN: u64 = 1
+/// POLLERR, POLLHUP and POLLNVAL.
+const POLL_BROKEN: u64 = 56
+const MAX_NODES: u32 = 64
+const MAX_DEVS: u64 = 32
+const SECOND: u64 = 1_000_000_000
+/// udev opens a new node to the player a moment after it appears.
+const RESCAN_NS: u64 = 5_000_000_000
+
+struct Dev { fd: i32, node: u32, held: [u64; 2] = [0u64, 0] }
+
+fn sample_dev(fd: i32, mut bits: [u64; 2]) needs { Evdev } {
+    let one: [u64; 2] = [0u64, 0]
+    if Evdev.ioctl(fd, EVIOCGKEY, mut one) < 0 { return }
+    bits[0] = bits[0] | one[0]
+    bits[1] = bits[1] | one[1]
+}
+
+fn open_keyboard(node: u32) -> Option<i32> needs { Evdev } {
+    let fd = Evdev.open(actuon_client.fs.c_bytes("/dev/input/event$node"), OPEN_FLAGS, 0)
+    if fd < 0 { return .None }
+    let keys: [u64; 8] = [0u64; 8]
+    if Evdev.ioctl(fd, EVIOCGBIT_KEY, mut keys) >= 0 && keys[0] >> KEY_A & 1 != 0 { return .Some(fd) }
+    let _ = Evdev.close(fd)
+    .None
+}
+
+fn any_keyboard() -> bool needs { Evdev } {
+    for node in 0..MAX_NODES {
+        if open_keyboard(node) is .Some(fd) {
+            let _ = Evdev.close(fd)
+            return true
+        }
+    }
+    false
+}
+
+fn Input.open_keyboards(i: Input) needs { Evdev } {
+    let nodes = i.devs.with({ mut devs => devs.map({ d => d.node }) })
+    for node in 0..MAX_NODES {
+        if nodes.contains(node) { continue }
+        if i.devs.with({ mut devs => devs.len() }) >= MAX_DEVS { return }
+        let fd = open_keyboard(node) ?? continue
+        let clock: [u64; 1] = [1u64]
+        let _ = Evdev.ioctl(fd, EVIOCSCLOCKID, mut clock)
+        i.devs.with({ mut devs => devs.push(Dev { fd, node }) })
+        i.direct.store(true, .Release)
+    }
+}
+
+fn nodes_changed_at() -> Option<i64> needs { std.sys.Fs } { .Some(actuon_client.fs.stat("/dev/input")?.mtime) }
+
+fn Input.run_evdev(i: Input) needs { Access } {
+    let _ = actuon_client.engine.Thread.set_priority(TIME_CRITICAL)
+    let buf = Vec.zeroed_u8(EVENT_LEN * EVENTS)
+    let looked_at = std.sys.Clock.now()
+    let nodes_at = nodes_changed_at()
+    let rescan_until: u64 = 0
+    i.open_keyboards()
+    while !i.quit.load(.Acquire) {
+        let fds = i.devs.with({ mut devs => devs.map({ d => d.fd }) })
+        // Each u64 is one struct pollfd.
+        let polls = fds.map({ fd => fd.to_u64() | POLL_IN << 32 })
+        let _ = Evdev.poll(mut polls, fds.len(), STOP_MS)
+        // Events carry kernel timestamps, so the time this takes cannot move a judgement.
+        let now = std.sys.Clock.now()
+        if now - looked_at >= SECOND {
+            looked_at = now
+            // Opening a device can wake it, so idle mice and pads are left alone until a node changes.
+            let changed = nodes_changed_at()
+            if changed.is_none() || changed != nodes_at { rescan_until = now + RESCAN_NS }
+            nodes_at = changed
+            if now < rescan_until || !i.is_direct() { i.open_keyboards() }
+        }
+        for k in 0..fds.len() {
+            let revents = polls[k] >> 48
+            // An unplugged device reports HUP forever: without dropping it this loop would spin.
+            if revents & POLL_BROKEN != 0 { i.unplug(fds[k], now) } else if revents & POLL_IN != 0 {
+                let n = Evdev.read(fds[k], mut buf, std.ffi.CSize.from_u64(EVENT_LEN * EVENTS))
+                if n <= 0 { continue }
+                i.devs.with({ mut devs => if devs.find_index({ d => d.fd == fds[k] }) is .Some(at) { i.on_events(mut devs[at], buf.view_of()[0..n.to_u64()]) } })
+            }
+        }
+    }
+    for fd in i.devs.with({ mut devs => devs.map({ d => d.fd }) }) { i.unplug(fd, std.sys.Clock.now()) }
+}
+
+fn Input.unplug(i: Input, fd: i32, now: u64) needs { Evdev } {
+    i.devs.with { mut devs =>
+        if devs.find_index({ d => d.fd == fd }) is .Some(at) {
+            i.release_held(mut devs[at], now)
+            let _ = try devs.remove(at)
+        }
+    }
+    let _ = Evdev.close(fd)
+}
+
+fn Input.release_held(i: Input, mut d: Dev, now: u64) {
+    let _ = i.push_edges(d.held, [0u64, 0], now)
+    d.held = [0u64, 0]
+}
+
+/// `bytes` is an array of struct input_event.
+fn Input.on_events(i: Input, mut d: Dev, bytes: [u8]) {
+    let listening = i.focused.load(.Acquire) && i.poll_hz.load(.Acquire) == 0
+    for k in 0..bytes.len() / EVENT_LEN {
+        let at = k * EVENT_LEN
+        let code = std.bytes.load_u16_le(bytes, at + 18).to_u64()
+        let value = std.bytes.load_u32_le(bytes, at + 20)
+        // 2 is a repeat.
+        if std.bytes.load_u16_le(bytes, at + 16) != EV_KEY || value == 2 || code >= 128 { continue }
+        if value == 0 { set_bit(mut d.held, code, false) }
+        // Reading keeps the kernel queue empty; the sampler owns the keys while it runs.
+        if !listening || SET1_TO_SDL[code] == 0 { continue }
+        if value == 1 { set_bit(mut d.held, code, true) }
+        let ns = std.bytes.load_u64_le(bytes, at) * SECOND + std.bytes.load_u64_le(bytes, at + 8) * 1000
+        i.push(Raw { mono_ns: ns, code: SET1_TO_SDL[code], down: value == 1 })
+    }
+}

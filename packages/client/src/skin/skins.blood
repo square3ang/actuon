@@ -1,0 +1,328 @@
+// The skins folder: which file serves which screen, what each lets the player choose, and loading them.
+namespace actuon_client.skins
+
+pub const TYPE_SELECT: i32 = 5
+pub const TYPE_DECIDE: i32 = 6
+pub const TYPE_RESULT: i32 = 7
+/// Not beatoraja types: no LR2 or beatoraja skin claims them.
+pub const TYPE_BEAT4: i32 = 100
+pub const TYPE_BEAT6: i32 = 101
+const MAX_FILE: u64 = 33_554_432
+const MAX_CONF: u64 = 4_194_304
+/// One osu! skin.ini serves every key mode, each from its own [Mania] Keys section.
+const OSU_TYPES: [i32; 7] = [0, 1, 2, 3, 4, TYPE_BEAT4, TYPE_BEAT6]
+
+pub bundle Access = { actuon_client.lua.Access, actuon_client.skin_osu.Stbi, std.sys.Fs, std.sys.Stdio }
+
+pub fn play_slot(mode: actuon_core.Mode) -> actuon_client.config.SkinSlot {
+    match mode {
+        .Beat7 => .Beat7,
+        .Beat5 => .Beat5,
+        .Beat14 => .Beat14,
+        .Beat10 => .Beat10,
+        .Popn9 => .Popn9,
+        .Beat4 => .Beat4,
+        .Beat6 => .Beat6,
+    }
+}
+
+/// Skin type ids shared by LR2 #INFORMATION and beatoraja "type".
+pub fn slot_type(slot: actuon_client.config.SkinSlot) -> i32 {
+    match slot {
+        .Beat7 => 0,
+        .Beat5 => 1,
+        .Beat14 => 2,
+        .Beat10 => 3,
+        .Popn9 => 4,
+        .Select => TYPE_SELECT,
+        .Decide => TYPE_DECIDE,
+        .Result => TYPE_RESULT,
+        .Beat4 => TYPE_BEAT4,
+        .Beat6 => TYPE_BEAT6,
+    }
+}
+
+pub fn play_type(mode: actuon_core.Mode) -> i32 { slot_type(play_slot(mode)) }
+
+fn is_play(t: i32) -> bool {
+    for x in OSU_TYPES { if x == t { return true } }
+    false
+}
+
+/// Other types are never drawn, so their options would do nothing.
+fn offers_options(t: i32) -> bool { t <= TYPE_RESULT }
+
+fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && std.text.is_ascii_space(b[i]) { i += 1 }
+    i
+}
+
+/// A peek at a JSON skin's `type` field, which saves parsing every file to list them.
+fn json_type(text: str) -> Option<i32> {
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        let next = if i + 1 < b.len() { b[i + 1] } else { 0u8 }
+        if b[i] == '/' && next == '/' {
+            i = text.find_from("\n", i) ?? b.len()
+        } else if b[i] == '/' && next == '*' {
+            i = (try text.find_from("*/", i + 2)).ok()? + 2
+        } else if b[i] != '"' {
+            i += 1
+        } else {
+            let start = i + 1
+            i = start
+            while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            if i >= b.len() { return .None }
+            let is_type = text[start..i] == "type"
+            i += 1
+            let at = skip_space(b, i)
+            if !is_type || at >= b.len() || b[at] != ':' { continue }
+            let from = skip_space(b, at + 1)
+            let end = from
+            while end < b.len() && (b[end] == '-' || std.text.is_ascii_digit(b[end])) { end += 1 }
+            return (try std.num.parse_i32(text[from..end].clone())).ok()
+        }
+    }
+    .None
+}
+
+fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let room = MAX_FILE
+    (try actuon_client.skin_files.read_text(path, mut room)).ok()
+}
+
+fn is_lua(path: str) -> bool { actuon_client.skin_files.ends_with_ci(path, ".luaskin") }
+
+fn is_lr2(path: str) -> bool { actuon_client.skin_files.ends_with_ci(path, ".lr2skin") }
+
+fn is_json(path: str) -> bool { actuon_client.skin_files.ends_with_ci(path, ".json") }
+
+fn is_skin_file(name: str) -> bool { actuon_client.skin_osu.is_ini(name) || is_lr2(name) || is_json(name) || is_lua(name) }
+
+fn header_type(head: std.json.Value) -> Option<i32> {
+    let t = head.get_view("type")?.as_i64()?
+    if t < -2147483648 || t > 2147483647 { .None } else { .Some(t.to_i32()) }
+}
+
+fn type_of_file(path: str) -> Option<i32> needs { Access } {
+    // Lua skins compute their header, so the script has to run; it runs sandboxed.
+    if is_lua(path) { return header_type((try actuon_client.lua.header(path)).ok()?) }
+    let text = text_of(path)?
+    if !is_lr2(path) { return json_type(text) }
+    let at = actuon_client.skin_files.find_ci(text, "#INFORMATION,")? + 13
+    let end = (try text.find_from(",", at)).ok()?
+    (try std.num.parse_i32(std.text.trim(text[at..end]).clone())).ok()
+}
+
+fn has_type(path: str, want: i32) -> bool needs { Access } {
+    if actuon_client.skin_osu.is_ini(path) { return is_play(want) && actuon_client.skin_osu.has_mania(path) }
+    type_of_file(path) == .Some(want)
+}
+
+/// The skin files of a folder and the folders right under it, its own first.
+fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = actuon_client.fs.list(dir) ?? []
+    for e in entries { if !e.is_dir && is_skin_file(e.name) { out.push(std.path.join(dir, e.name)) } }
+    for e in entries {
+        if !e.is_dir { continue }
+        let sub = std.path.join(dir, e.name)
+        for f in actuon_client.fs.list(sub) ?? [] { if !f.is_dir && is_skin_file(f.name) { out.push(std.path.join(sub, f.name)) } }
+    }
+    out
+}
+
+/// The folders holding a skin, in name order.
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in actuon_client.fs.list(dir) ?? [] { if e.is_dir && !files_in(std.path.join(dir, e.name)).is_empty() { out.push(e.name.clone()) } }
+    out.sort_by_key({ a => std.text.ascii_lower_str(a) })
+    out
+}
+
+@derive(Eq, Show)
+pub struct SkinFile { pub path: str, pub type: i32 }
+
+/// Each file may run a Lua header, so stopping waits for one file at most.
+pub fn all_files(root: str, stop: Atomic<bool>) -> Vec<SkinFile> needs { Access } fails { actuon_client.skin_files.SkinError } {
+    let out: Vec<SkinFile> = []
+    for name in names(root) {
+        for path in files_in(std.path.join(root, name)) {
+            if stop.load(.Acquire) { fail .Canceled }
+            if actuon_client.skin_osu.is_ini(path) {
+                if actuon_client.skin_osu.has_mania(path) { for t in OSU_TYPES { out.push(SkinFile { path: path.clone(), type: t }) } }
+            } else if type_of_file(path) is .Some(t) {
+                out.push(SkinFile { path: path.clone(), type: t })
+            }
+        }
+    }
+    out
+}
+
+/// `data` is the game's data folder, with its trailing separator.
+pub fn skins_dir(data: str) -> str { "${data}skins" }
+
+/// A file of another type stands for its folder: its siblings cover the other key modes.
+pub fn find(root: str, want: i32) -> Option<str> needs { Access } {
+    let st = actuon_client.fs.stat(root)?
+    let dir = root.clone()
+    if !st.is_dir {
+        if has_type(root, want) { return .Some(root.clone()) }
+        dir = (try std.path.parent(root)).ok()?
+    }
+    for path in files_in(dir) { if has_type(path, want) { return .Some(path.clone()) } }
+    .None
+}
+
+const SECRET: [u64; 4] = [0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3]
+
+fn read_le(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v | b[at + i].to_u64() << (8 * i) }
+    v
+}
+
+fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
+
+/// Zig's std.hash.Wyhash with seed 0, which names the choices files players already have.
+fn wyhash(text: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let start = mix(SECRET[0], SECRET[1])
+    let state = [start, start, start]
+    let (x, y) = (0u64, 0u64)
+    if n > 16 {
+        let i: u64 = 0
+        while i + 48 < n {
+            for k in 0..3u64 { state[k] = mix(read_le(b, i + 16 * k, 8) ^ SECRET[k + 1], read_le(b, i + 16 * k + 8, 8) ^ state[k]) }
+            i += 48
+        }
+        if n >= 48 { state[0] = state[0] ^ state[1] ^ state[2] }
+        while i + 16 < n {
+            state[0] = mix(read_le(b, i, 8) ^ SECRET[1], read_le(b, i + 8, 8) ^ state[0])
+            i += 16
+        }
+        x = read_le(b, n - 16, 8)
+        y = read_le(b, n - 8, 8)
+    } else if n >= 4 {
+        let quarter = n / 8 * 4
+        x = read_le(b, 0, 4) << 32 | read_le(b, quarter, 4)
+        y = read_le(b, n - 4, 4) << 32 | read_le(b, n - 4 - quarter, 4)
+    } else if n > 0 {
+        x = b[0].to_u64() << 16 | b[n / 2].to_u64() << 8 | b[n - 1].to_u64()
+    }
+    x = x ^ SECRET[1]
+    y = y ^ state[0]
+    mix(x.wrapping_mul(y) ^ SECRET[0] ^ n, x.mul_hi(y) ^ SECRET[1])
+}
+
+/// As beatoraja, each screen and key mode keeps its own choices.
+fn conf_stem(data: str, root: str) -> str needs { std.sys.Fs } {
+    let is_file = if actuon_client.fs.stat(root) is .Some(st) { !st.is_dir } else { false }
+    let dir = if is_file { std.path.parent(root) ?? root } else { root.clone() }
+    "${data}skinconf/${std.text.fmt_hex_u64(wyhash(dir), 1)}"
+}
+
+fn read_conf(path: str) -> Option<actuon_client.skin_files.Conf> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_CONF)).ok()?
+    .Some((try std.json.decode<actuon_client.skin_files.Conf>(std.text.from_utf8_lossy(bytes))).ok() ?? actuon_client.skin_files.Conf {})
+}
+
+pub fn load_conf(data: str, root: str, want: i32) -> actuon_client.skin_files.Conf needs { std.sys.Fs } {
+    let stem = conf_stem(data, root)
+    if read_conf("$stem-$want.json") is .Some(c) { return c }
+    // Before choices were per screen, one file covered the whole folder.
+    read_conf("$stem.json") ?? actuon_client.skin_files.Conf {}
+}
+
+pub fn save_conf(data: str, root: str, want: i32, conf: actuon_client.skin_files.Conf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${data}skinconf")?
+    actuon_client.fs.write_atomic("${conf_stem(data, root)}-$want.json", std.bytes.of_str(std.json.encode(conf)))?
+}
+
+fn add_choice(mut out: Vec<actuon_client.skin_files.Choice>, move o: actuon_client.skin_files.Choice) {
+    for i in 0..out.len() {
+        if out[i].kind != o.kind || out[i].field != o.field || out[i].name != o.name { continue }
+        for c in o.choices { if !out[i].choices.contains(c) { out[i].choices.push(c.clone()) } }
+        return
+    }
+    out.push(o)
+}
+
+fn header_choices(mut out: Vec<actuon_client.skin_files.Choice>, dir: str, head: std.json.Value) needs { std.sys.Fs } {
+    for p in actuon_client.skin_json.items(head, "property") {
+        let choices: Vec<str> = []
+        for it in actuon_client.skin_json.items(p, "item") { if it.is_object() { choices.push(actuon_client.skin_json.text(it, "name")) } }
+        if choices.len() < 2 { continue }
+        let def = if actuon_client.skin_json.default_item(p) is .Some(d) { actuon_client.skin_json.text(d, "name") } else { "" }
+        add_choice(mut out, actuon_client.skin_files.Choice { kind: .Property, name: actuon_client.skin_json.text(p, "name"), choices, def })
+    }
+    for f in actuon_client.skin_json.items(head, "filepath") {
+        let choices = actuon_client.skin_files.wild_choices(dir, actuon_client.skin_json.text(f, "path"))
+        if choices.len() < 2 { continue }
+        let def = actuon_client.skin_files.closest(choices, actuon_client.skin_json.text(f, "def")) ?? ""
+        add_choice(mut out, actuon_client.skin_files.Choice { kind: .File, name: actuon_client.skin_json.text(f, "name"), choices, def })
+    }
+    for o in actuon_client.skin_json.items(head, "offset") {
+        for i in 0..actuon_client.skin_files.AXES.len() {
+            if actuon_client.skin_json.truth(o, actuon_client.skin_files.AXES[i]) { add_choice(mut out, actuon_client.skin_files.Choice { kind: .Offset, name: actuon_client.skin_json.text(o, "name"), field: i }) }
+        }
+    }
+}
+
+/// lane_order moves the scratch only on the single play screens.
+fn offers_scratch_side(want: i32) -> bool { want == play_type(.Beat7) || want == play_type(.Beat5) }
+
+/// What the skin at `root` lets the player choose for one screen. An empty root is the built-in look.
+pub fn options(root: str, want: i32) -> Vec<actuon_client.skin_files.Choice> needs { Access } {
+    let out: Vec<actuon_client.skin_files.Choice> = []
+    if root.is_empty() {
+        if offers_scratch_side(want) { out.push(actuon_client.skin_osu.scratch_side_choice()) }
+        return out
+    }
+    let .Some(path) = find(root, want) else { return out }
+    if actuon_client.skin_osu.is_ini(path) {
+        out = actuon_client.skin_osu.choices()
+        if offers_scratch_side(want) { out.push(actuon_client.skin_osu.scratch_side_choice()) }
+        return out
+    }
+    if !offers_options(want) { return out }
+    if is_lr2(path) {
+        for o in (try actuon_client.skin_lr2.choices(path)).ok() ?? [] { if o.kind is .Offset || o.choices.len() > 1 { add_choice(mut out, o.clone()) } }
+        return out
+    }
+    let room = actuon_client.skin_files.MAX_SKIN_BYTES
+    let head = if is_lua(path) { (try actuon_client.lua.header(path)).ok() } else { (try actuon_client.skin_json.parse_file(path, mut room)).ok() }
+    if head is .Some(h) { header_choices(mut out, std.path.parent(path) ?? ".", h) }
+    out
+}
+
+/// The song reaches a Lua script as it loads. The UI then loads `Skin.images`, and `close` frees the scripts.
+pub fn load(from: actuon_client.skin.Load, song: actuon_client.lua.Song) -> actuon_client.skin.Skin needs { Access } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    let path = from.path
+    let skin = if actuon_client.skin_osu.is_ini(path) {
+        actuon_client.skin_osu.load(from)?
+    } else if is_lr2(path) || actuon_client.skin_files.ends_with_ci(path, ".csv") {
+        actuon_client.skin_lr2.load(from)?
+    } else if is_json(path) {
+        actuon_client.skin_json.load(from)?
+    } else {
+        actuon_client.lua.load(from, song)?
+    }
+    skin.path = path.clone()
+    skin.mtime = mtime_of(path) ?? 0
+    skin
+}
+
+pub fn close(move s: actuon_client.skin.Skin) needs { actuon_client.lua.Lua } { if s.lua != 0 { actuon_client.lua.Lua.close(s.lua) } }
+
+fn mtime_of(path: str) -> Option<i64> needs { std.sys.Fs } { .Some(actuon_client.fs.stat(path)?.mtime) }
+
+/// True when the skin must load again.
+pub fn changed(s: actuon_client.skin.Skin, aspect: f32) -> bool needs { std.sys.Fs } {
+    // An osu! skin is laid out for one window shape.
+    if actuon_client.skin_osu.is_ini(s.path) && (s.w - actuon_client.skin_osu.canvas_width(aspect)).abs() / s.h > 0.01 { return true }
+    if mtime_of(s.path) is .Some(m) { m != s.mtime } else { false }
+}

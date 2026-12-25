@@ -1,0 +1,47 @@
+// A running instance owns the window, so later launches pass their command through a polled file.
+namespace actuon_client.editor
+
+@derive(Eq, Show, std.Json)
+pub struct Command { pub stop: bool = false, pub file: str = "", pub measure: i32 = 0 }
+
+const ALIVE_WINDOW_S: i64 = 3
+
+/// BMSE, iBMSC, uBMSC and BmsONE run `<exe> -P -N<measure> <file>` to preview and `-S` to stop. `args` leaves the program's name out.
+pub fn parse_args(args: [str]) -> Option<Command> {
+    let cmd = Command {}
+    let found = false
+    for a in args {
+        if a == "-P" { found = true } else if a == "-S" {
+            found = true
+            cmd.stop = true
+        } else if a.starts_with("-N") { cmd.measure = (std.num.parse_i64(a[2..]) ?? 0).to_i32() } else if !a.starts_with("-") { cmd.file = a.clone() }
+    }
+    if found { .Some(cmd) } else { .None }
+}
+
+/// `now` is in wall-clock seconds, `data` the data folder.
+pub fn other_instance_running(data: str, now: i64) -> bool needs { std.sys.Fs } {
+    if actuon_client.fs.stat("${data}instance") is .Some(st) { now - st.mtime <= ALIVE_WINDOW_S } else { false }
+}
+
+pub fn heartbeat(data: str) needs { std.sys.Fs } { std.sys.Fs.write("${data}instance", b"") ?? () }
+
+pub fn clear_heartbeat(data: str) needs { std.sys.Fs } { actuon_client.fs.remove("${data}instance") }
+
+pub fn send(data: str, cmd: Command) needs { std.sys.Fs } fails { std.sys.IoError } { actuon_client.fs.write_atomic("${data}command.json", std.bytes.of_str(std.json.encode(cmd)))? }
+
+pub fn receive(data: str) -> Option<Command> needs { std.sys.Fs } {
+    let path = "${data}command.json"
+    let text = (try actuon_client.fs.read_small(path)).ok()?
+    actuon_client.fs.remove(path)
+    (try std.json.decode<Command>(text)).ok()
+}
+
+pub fn measure_start(chart: actuon_core.Chart, measure: i32) -> i64 {
+    let best: i64 = 0
+    for t in chart.timelines {
+        if t.section > measure.to_f64() { break }
+        best = t.time_us
+    }
+    best
+}

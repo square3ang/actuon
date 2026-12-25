@@ -1,0 +1,165 @@
+namespace actuon_client.input
+
+priv fn taken(i: Input) -> Vec<Raw> {
+    let out: Vec<Raw> = []
+    i.take(mut out, 0)
+    out
+}
+
+priv fn bits(codes: [u64]) -> [u64; 2] {
+    let out: [u64; 2] = [0u64, 0]
+    for code in codes { set_bit(mut out, code, true) }
+    out
+}
+
+priv fn key(mono_ns: u64, code: u16, down: bool) -> Raw { Raw { mono_ns, code, down } }
+
+test "the code tables name the right keys, each with its own macOS code" {
+    // Z, left shift, space, S, left ctrl, right ctrl, home, delete, keypad enter
+    for (code, sc) in [(44u64, 29u16), (42, 225), (57, 44), (31, 22), (29, 224), (97, 228), (102, 74), (111, 76), (96, 88)] { assert SET1_TO_SDL[code] == sc }
+    let seen: Set<u16> = Set.new()
+    for code in 0..128 { if SET1_TO_SDL[code] != 0 { assert seen.insert(SET1_TO_MAC[code]) } }
+    assert SET1_TO_MAC[44] == 0x06 && SET1_TO_MAC[71] == 0x59 && SET1_TO_MAC[102] == 0x73
+}
+
+test "sampling pushes one event per changed key" {
+    let i = Input.new()
+    let held = bits([42])
+    let same = i.push_edges(held, held, 1)
+    let none = taken(i)
+    let changed = i.push_edges(held, bits([44, 57, 97]), 7)
+    let got = taken(i)
+    Input.close(move i)
+    assert !same && none.is_empty() && changed
+    assert got == [key(7, 225, false), key(7, 29, true), key(7, 44, true), key(7, 228, true)]
+}
+
+/// One struct input_event.
+priv fn event(sec: u32, usec: u32, kind: u16, code: u16, value: u32) -> Vec<u8> {
+    let out = Vec.zeroed_u8(24)
+    out.put_u32_le(0, sec)
+    out.put_u32_le(8, usec)
+    out.put_u16_le(16, kind)
+    out.put_u16_le(18, code)
+    out.put_u32_le(20, value)
+    out
+}
+
+test "kernel events become keys with their own time, and unplugging lets go of what is held" {
+    let i = Input.new()
+    let d = Dev { fd: 1, node: 0 }
+    i.on_events(mut d, event(2, 5, 1, 44, 1))
+    let unfocused = taken(i)
+    i.set_focused(true)
+    let bytes = event(2, 5, 1, 44, 1)
+    // A repeat, a mouse move, a button past the table and half an event.
+    bytes.push_bytes(event(3, 0, 1, 44, 2))
+    bytes.push_bytes(event(3, 0, 2, 44, 1))
+    bytes.push_bytes(event(3, 0, 1, 272, 1))
+    bytes.push_bytes([0u8; 9])
+    i.on_events(mut d, bytes)
+    let pressed = taken(i)
+    i.release_held(mut d, 9)
+    i.release_held(mut d, 10)
+    let let_go = taken(i)
+    i.set_poll_rate(1000)
+    i.on_events(mut d, event(4, 0, 1, 44, 1))
+    let polling = taken(i)
+    Input.close(move i)
+    assert unfocused.is_empty() && polling.is_empty()
+    assert pressed == [key(2000005000, 29, true)]
+    assert let_go == [key(9, 29, false)]
+}
+
+test "while polling, HID events only bring keys the sampler cannot read, until it proves blind" {
+    let i = Input.new()
+    i.set_focused(true)
+    i.set_poll_rate(1000)
+    // Z, then F11
+    i.on_hid(29, true, 1)
+    i.on_hid(68, true, 2)
+    let polling = taken(i)
+    let missed = i.misses_hid_key([0u64, 0])
+    let seen = !i.misses_hid_key(bits([44]))
+    i.sampler_blind.store(true, .Release)
+    i.on_hid(29, false, 3)
+    let blind = taken(i)
+    let settled = !i.misses_hid_key([0u64, 0])
+    Input.close(move i)
+    assert polling == [key(2, 68, true)]
+    assert missed && seen && settled
+    assert blind == [key(3, 29, false)]
+}
+
+shareable extern service Hook {
+    fn set1(code: u32, down: i32) = "actuon_input_push_set1";
+}
+
+test "a key from an OS hook reaches the queue" {
+    provide { std.sys.Host, Native, Hook } {
+        let i = Input.new()
+        i.set_focused(true)
+        let _ = Native.start()
+        Hook.set1(44, 1)
+        let fetched = i.fetch_native(.Windows)
+        let now = std.sys.Clock.now()
+        let got = taken(i)
+        Input.close(move i)
+        assert fetched && got.len() == 1
+        assert got[0].code == 29 && got[0].down
+        assert got[0].mono_ns <= now && now - got[0].mono_ns < 1000000000
+    }
+}
+
+test "a queued key cuts the judge's wait short, and a full queue drops keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let i = Input.new()
+        let start = std.sys.Clock.now()
+        let got = scope {
+            let later = fork {
+                std.sys.Clock.sleep(std.time.millis(20))
+                i.push(key(0, 1, true))
+            }
+            let got: Vec<Raw> = []
+            i.take(mut got, 5000000000)
+            std.tasks.Task.join_ok(move later)
+            got
+        }
+        let waited = std.sys.Clock.now() - start
+        for _ in 0..QUEUE + 5 { i.push(key(0, 1, true)) }
+        let full = taken(i).len()
+        i.push(key(0, 1, true))
+        i.clear()
+        let cleared = taken(i).is_empty()
+        Input.close(move i)
+        assert got.len() == 1 && waited < 1000000000
+        assert full == QUEUE && cleared
+    }
+}
+
+test "a turntable's movement is a press, a turn back swaps it, and a pause lets go" {
+    let p = Pad.new()
+    assert p.moved(0, 5).is_none()
+    assert p.moved(16, 500).is_none()
+    let fwd = JOY_AXIS_BASE + 2
+    let back = JOY_AXIS_BASE + 3
+    assert p.moved(1, 100) == .Some(fwd)
+    assert p.press(fwd, 10) == [key(10, fwd, true)]
+    assert p.press(fwd, 20).is_empty()
+    assert p.moved(1, 50) == .Some(back)
+    assert p.press(back, 30) == [key(30, fwd, false), key(30, back, true)]
+    assert p.release(30 + AXIS_RELEASE_NS).is_empty()
+    assert p.release(31 + AXIS_RELEASE_NS) == [key(31 + AXIS_RELEASE_NS, back, false)]
+}
+
+test "a turntable passing the end of its range keeps its direction" {
+    let p = Pad.new()
+    let _ = p.moved(0, 32000)
+    assert p.moved(0, -32000) == .Some(JOY_AXIS_BASE)
+    assert p.moved(0, 32000) == .Some(JOY_AXIS_BASE + 1)
+}
+
+test "buttons past the axis codes are refused" {
+    assert button_code(127) == .Some(639u16)
+    assert button_code(128).is_none()
+}

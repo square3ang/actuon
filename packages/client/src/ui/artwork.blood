@@ -1,0 +1,132 @@
+// Pictures of the songs in the list: the selected one's jacket, and one per card.
+namespace actuon_client.ui
+
+shareable extern service Assets {
+    fn get(which: u32, mut len: u64) -> u64 = "actuon_ui_asset";
+}
+
+const JACKET_FADE_MS: u64 = 190
+const CARD_ART_W: i32 = 768
+const CARD_ART_KEEP: u64 = 40
+const PICTURE_EXTS: [str; 6] = ["png", "jpg", "jpeg", "bmp", "gif", "tga"]
+const MAX_PICTURE_FILE: u64 = 33_554_432
+
+/// Runs on a task, so changing songs never stalls a frame. `max_w` 0 keeps the picture whole.
+fn read_picture(dir: str, name: str, max_w: i32) -> Option<Pixels> needs { Surfaces, std.sys.Fs } {
+    let path = actuon_client.fs.resolve_asset(dir, name, PICTURE_EXTS)?
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_PICTURE_FILE)).ok()?
+    let image = decode(bytes, MAX_CHART_IMAGE_PX)?
+    if max_w > 0 { shrink(mut image, max_w) }
+    .Some(image)
+}
+
+/// By a whole number of pixels, each block averaged.
+fn shrink(mut image: Pixels, max_w: i32) {
+    if image.w <= max_w { return }
+    let step = ((image.w + max_w - 1) / max_w).to_u64()
+    if image.h.to_u64() < step { return }
+    let from_w = image.w.to_u64()
+    let w = from_w / step
+    let h = image.h.to_u64() / step
+    let area = (step * step).to_u32()
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let sum = [0u32; 4]
+            for dy in 0..step {
+                let at = ((y * step + dy) * from_w + x * step) * 4
+                for dx in 0..step { for k in 0..4u64 { sum[k] += image.px[at + dx * 4 + k].to_u32() } }
+            }
+            for k in 0..4u64 { out.push((sum[k] / area).to_u8()) }
+        }
+    }
+    image = Pixels { px: out, w: w.to_i32(), h: h.to_i32() }
+}
+
+fn SelectState.find_card(s: SelectState, key: str) -> Option<u64> {
+    for i in 0..s.card_art.len() { if s.card_art[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Idle while the wheel moves, so rows only passed over are never read; nearest the cursor loads first.
+fn App.tick_card_art(mut a: App, reach: u64) {
+    while a.sel.card_art.len() > CARD_ART_KEEP {
+        let oldest: u64 = 0
+        for i in 0..a.sel.card_art.len() { if a.sel.card_art[i].used < a.sel.card_art[oldest].used { oldest = i } }
+        if a.sel.card_art[oldest].tex is .Some(t) { a.g.destroy(t) }
+        let _ = a.sel.card_art.swap_remove(oldest) ?? return
+    }
+    if a.sel.card_busy || (a.sel.scroll - a.sel.cursor.to_f32()).abs() > 0.5 { return }
+    for off in 0..reach + 1 {
+        for i in [a.sel.cursor + off, a.sel.cursor.saturating_sub(off)] {
+            if i >= a.sel.rows.len() { continue }
+            let .Some(image) = a.sel.rows[i].artwork() else { continue }
+            let key = image.key()
+            if a.sel.find_card(key).is_some() { continue }
+            a.sel.card_busy = true
+            a.wishes.push(.Picture { key, dir: image.dir, name: image.name, max_w: CARD_ART_W, card: true })
+            return
+        }
+    }
+}
+
+fn App.draw_card_art(mut a: App, row: Row, x: f32, y: f32, w: f32, h: f32, r: f32) needs { Ticks } {
+    let .Some(image) = row.artwork() else { return }
+    let .Some(i) = a.sel.find_card(image.key()) else { return }
+    a.sel.card_art[i].used = a.g.frame
+    let .Some(tex) = a.sel.card_art[i].tex else { return }
+    a.g.cover(tex, x, y, w, h, r, Cover { crop_y: 0.41, alpha: (255.0 * fade(Ticks.ms() - a.sel.card_art[i].at)).to_u8() })
+}
+
+/// What a `Wish.Picture` came back with.
+fn App.take_picture(mut a: App, key: str, card: bool, image: Option<Pixels>) needs { Gpu, Ticks } {
+    let wanted = card || key == a.sel.jacket_key
+    let tex: Option<Texture> = if wanted && image is .Some(px) { a.g.texture_from(px.px, px.w, px.h) } else { .None }
+    if card {
+        a.sel.card_busy = false
+        a.sel.card_art.push(CardArt { key: key.clone(), tex, used: a.g.frame, at: Ticks.ms() })
+        return
+    }
+    a.sel.jacket_busy = false
+    if wanted { a.swap_jacket(tex) }
+}
+
+fn App.swap_jacket(mut a: App, next: Option<Texture>) needs { Ticks } {
+    if next is .None && a.sel.jacket is .None { return }
+    a.sel.jacket_old = a.sel.jacket
+    a.sel.jacket = next
+    a.sel.jacket_fade_at = Ticks.ms()
+}
+
+fn App.tick_jacket(mut a: App, file: Option<Artwork>) needs { Ticks } {
+    // Keyed by the image, so charts of one song sharing it keep showing it untouched.
+    let key = if file is .Some(f) { f.key() } else { "" }
+    let now = Ticks.ms()
+    if key != a.sel.jacket_key {
+        a.sel.jacket_key = key.clone()
+        a.sel.jacket_since = now
+        a.sel.jacket_tried = false
+    }
+    if a.sel.jacket_old is .Some(old) && now - a.sel.jacket_fade_at >= JACKET_FADE_MS {
+        a.g.destroy(old)
+        a.sel.jacket_old = .None
+    }
+    // Waits out a running fade too, so stepping through songs never cuts one short.
+    if a.sel.jacket_busy || a.sel.jacket_tried || a.sel.jacket_old.is_some() || now - a.sel.jacket_since < 150 { return }
+    a.sel.jacket_tried = true
+    let .Some(f) = file else { return a.swap_jacket(.None) }
+    a.sel.jacket_busy = true
+    a.wishes.push(.Picture { key, dir: f.dir.clone(), name: f.name.clone(), max_w: 0, card: false })
+}
+
+fn jacket_presence(has_new: bool, has_old: bool, eased: f32) -> f32 {
+    if has_new && has_old { 1.0 } else if has_new { eased } else if has_old { 1.0 - eased } else { 0.0 }
+}
+
+fn App.load_logo(mut a: App) needs { Assets, actuon_client.fs.Libc, Surfaces, Gpu } {
+    if a.sel.logo.is_some() { return }
+    let len: u64 = 0
+    let from = Assets.get(4, mut len)
+    let .Some(px) = decode(actuon_client.fs.copy_bytes(from, len), MAX_CHART_IMAGE_PX) else { return }
+    a.sel.logo = a.g.texture_from(px.px, px.w, px.h)
+}
