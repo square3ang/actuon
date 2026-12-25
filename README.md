@@ -11,7 +11,7 @@ The next-generation BMS player.
 
 [![CI](https://github.com/square3ang/actuon/actions/workflows/ci.yml/badge.svg)](https://github.com/square3ang/actuon/actions/workflows/ci.yml)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-489CFF)](LICENSE)
-[![Zig 0.17](https://img.shields.io/badge/zig-0.17-5C6A86)](https://ziglang.org)
+[![Blood 0.0.22](https://img.shields.io/badge/blood-0.0.22-5C6A86)](https://github.com/anomalyco/blood)
 
 [Quick start](#quick-start) · [Controls](#controls) · [Features](#features) · [Docs](#documents)
 
@@ -41,7 +41,7 @@ The next-generation BMS player.
 | **Tables** | Difficulty tables and courses, with chart downloads |
 | **Skins** | beatoraja, LR2 and osu! mania skins, chosen per screen and key mode |
 | **BGA** | Still images and FFmpeg video, with optional deblocking and FSRCNNX upscaling |
-| **Online** | Verified rankings at [ir.actuon.app](https://ir.actuon.app), with sign-up in the game. Host your own with [`server/`](server) |
+| **Online** | Verified rankings at [ir.actuon.app](https://ir.actuon.app), with sign-up in the game. Host your own with [`packages/server`](packages/server) |
 
 ```mermaid
 flowchart LR
@@ -54,45 +54,47 @@ flowchart LR
 
 ## Quick start
 
-Download the package for your OS from [Releases](https://github.com/square3ang/actuon/releases/latest): a zip for Windows, a dmg for macOS, an AppImage for Linux.
+Download the package for your OS from [Releases](https://github.com/square3ang/actuon/releases/latest): a zip for Windows, a zip for macOS (arm64), an AppImage for Linux.
 
 1. Press <kbd>F10</kbd> for settings and add a library folder. Charts are scanned in the background.
 2. <kbd>Enter</kbd> opens a folder or starts a chart. <kbd>Esc</kbd> leaves play.
 
-To build from source, you need Zig 0.17.x and these libraries, found through pkg-config: SDL3 3.4 or newer, SDL3_ttf, PortAudio, SQLite, Lua 5.4,
-libarchive and FFmpeg (avformat, avcodec, avfilter, avutil, swscale). Linux also needs Vulkan and ALSA (libasound).
-Shaders build from WGSL with `naga` (`cargo install naga-cli`); Windows and macOS also need `spirv-cross`. On Windows, use MSYS2's `portaudio-asio` for ASIO output.
-With Homebrew, add the `lib/pkgconfig` of `libarchive`, `lua@5.4` and `sqlite` to `PKG_CONFIG_PATH`.
+To build from source, you need [Blood 0.0.22](https://github.com/anomalyco/blood) and these libraries: SDL3 3.4 or newer, SDL3_ttf, PortAudio, SQLite, Lua 5.4,
+libarchive, libcurl and FFmpeg (avformat, avcodec, avfilter, avutil, swscale). Linux also needs Vulkan and ALSA (libasound).
+On Arch Linux, install `lua54` and pass `CPATH=/usr/include/lua5.4`.
 
 ```sh
-zig build -Doptimize=ReleaseSafe
-./zig-out/bin/actuon
+blood pkg fetch
+blood build actuon_client.main --release -o actuon
+./actuon
 ```
 
-Packaging scripts for each OS are in [`packaging/`](packaging). CI runs on Linux. It runs the test suite natively and cross-compiles the player and tests for Windows x64 and macOS 15+ (Apple Silicon). It starts the Windows package under Wine and checks the macOS bundle's library paths and disk image.
-
-To reproduce a cross-build on Ubuntu, install the host tools from the `cross` job in [CI](.github/workflows/ci.yml), then run:
+To run tests locally:
 
 ```sh
-target=macos  # or windows
-deps=$(mktemp -d)
-bash packaging/cross-deps.sh "$target" "$deps"
-packaging/"$target"/package.sh "$deps"
+blood test packages/core
+blood test packages/tools
+blood test packages/server
+blood test packages/web
+blood test packages/client
 ```
 
-The script verifies downloads against `packaging/<target>/deps.sha256` (MSYS2 UCRT64 packages or Homebrew arm64_sequoia bottles). The macOS build also downloads the macOS 26.1 SDK.
+Packaging scripts for each OS are in [`packaging/`](packaging). [CI](.github/workflows/ci.yml) builds all three targets on push:
+- **Linux**: `archlinux:latest`, builds all 7 release binaries and packages `actuon-x86_64.AppImage` via `packaging/linux/build-appimage.sh`.
+- **macOS**: cross-compiled for `aarch64-apple-darwin` on `archlinux:latest` using `packaging/cross-deps.sh macos` and `BLOOD_CC`.
+- **Windows**: built on `windows-latest` with Blood's experimental Windows toolchain and MSYS2 UCRT64 deps (`packaging/cross-deps.sh windows`), bundled with runtime DLLs and `assets/` into `actuon-windows.zip`.
 
-To release, set `.version` in `build.zig.zon` and push the tag `v` plus that version: CI builds the packages into a draft release. Then sign them on your own machine and publish, and the game offers them under Settings, Online:
+To release, update `BUILD.version` in [`packages/client/src/ui/runtime.blood`](packages/client/src/ui/runtime.blood) and push the tag `v` plus that version: CI builds the packages into a draft release. Then sign them offline on your own machine and publish:
 
 ```sh
 gh release download v1.2.3 --dir out
-zig-out/bin/release_sign sign ~/actuon-release.key v1.2.3 out/*
+blood build actuon_tools.release_sign.main --release -o release_sign
+./release_sign sign ~/actuon-release.key v1.2.3 out/*
 gh release upload v1.2.3 out/*.sig
-gh release edit v1.2.3 --draft=false
+gh release edit v1.2.3 --draft=false --latest
 ```
 
-The game installs only assets signed by the key in the `update-key` build option. A build without it, such as a source build or the Flatpak, never replaces itself and opens the releases page instead.
-Make the key once with `zig build tools && zig-out/bin/release_sign keygen ~/actuon-release.key`, keep that file off GitHub and CI, and set the printed public key as the repository variable `ACTUON_UPDATE_KEY`.
+Keep `~/actuon-release.key` off GitHub and CI. Source builds without an update key open the releases page instead of replacing themselves.
 
 ## Controls
 
