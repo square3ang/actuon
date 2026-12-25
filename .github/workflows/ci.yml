@@ -62,12 +62,11 @@ jobs:
       - run: bash packaging/cross-deps.sh macos "$RUNNER_TEMP/deps"
       - run: blood pkg fetch
       - name: Cross-build macOS arm64 binary
-        env:
-          SDKROOT: ${{ runner.temp }}/deps/sdk
-          BLOOD_CC: clang
-          CPATH: ${{ runner.temp }}/deps/include:${{ runner.temp }}/deps/include/lua5.4
-          LIBRARY_PATH: ${{ runner.temp }}/deps/lib
         run: |
+          export SDKROOT="$RUNNER_TEMP/deps/sdk"
+          export BLOOD_CC=clang
+          export CPATH="$RUNNER_TEMP/deps/include:$RUNNER_TEMP/deps/include/lua5.4"
+          export LIBRARY_PATH="$RUNNER_TEMP/deps/lib"
           mkdir -p release-macos
           blood build actuon_client.main --release --target aarch64-apple-darwin -o release-macos/actuon-arm64-macos
           zip -j release-macos/actuon-macos.zip release-macos/actuon-arm64-macos
