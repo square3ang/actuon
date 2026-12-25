@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 permissions: { contents: read }
 jobs:
-  blood:
+  linux:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
@@ -42,10 +42,64 @@ jobs:
           ./out/fuzz_parser fuzz-seeds.txt 20000 "${GITHUB_RUN_NUMBER:-1}"
       - run: python3 tests/ir_e2e.py out/actuon-ir out/mkreplay tests/charts/stop.bms "$(mktemp -d)"
       - run: python3 tests/backup_check.py server/backup/backup.sh out/actuon-ir "$(mktemp -d)"
+      - name: Stage release artifact
+        run: |
+          mkdir -p release-linux
+          cp out/actuon release-linux/actuon-x86_64-linux
       - uses: actions/upload-artifact@v4
-        with: { name: linux-blood, path: out/, if-no-files-found: error }
+        with: { name: linux, path: release-linux/, if-no-files-found: error }
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native deps
+        run: brew install pkg-config sdl3 sdl3_ttf portaudio sqlite lua libarchive ffmpeg curl
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - name: Build macOS binary
+        env:
+          PKG_CONFIG_PATH: /opt/homebrew/opt/libarchive/lib/pkgconfig:/opt/homebrew/opt/lua@5.4/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig
+          LIBRARY_PATH: /opt/homebrew/lib:/opt/homebrew/opt/libarchive/lib:/opt/homebrew/opt/lua@5.4/lib:/opt/homebrew/opt/sqlite/lib:/opt/homebrew/opt/curl/lib
+          CPATH: /opt/homebrew/include:/opt/homebrew/opt/libarchive/include:/opt/homebrew/opt/lua@5.4/include/lua:/opt/homebrew/opt/sqlite/include:/opt/homebrew/opt/curl/include
+        run: |
+          mkdir -p release-macos
+          blood build actuon_client.main --release -o release-macos/actuon-arm64-macos
+          zip -j release-macos/actuon-macos.zip release-macos/actuon-arm64-macos
+          rm -f release-macos/actuon-arm64-macos
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: release-macos/, if-no-files-found: error }
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+      - name: Configure git line endings
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - name: Install Blood toolchain (experimental)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
+          pwsh -File "$env:RUNNER_TEMP\install.ps1" -Version 0.0.22
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build Windows binary (experimental)
+        shell: pwsh
+        run: |
+          blood pkg fetch
+          New-Item -ItemType Directory -Force -Path release-windows | Out-Null
+          blood build actuon_client.main --release -o release-windows\actuon.exe
+          Compress-Archive -Path release-windows\actuon.exe -DestinationPath release-windows\actuon-windows.zip -Force
+          Remove-Item release-windows\actuon.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: release-windows/, if-no-files-found: error }
   release:
-    needs: [blood]
+    needs: [linux, macos, windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions: { contents: write }
