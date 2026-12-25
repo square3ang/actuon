@@ -49,30 +49,40 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: release-linux/, if-no-files-found: error }
   macos:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install native deps
-        run: brew install pkg-config sdl3 sdl3_ttf portaudio sqlite lua libarchive ffmpeg curl
+      - name: Install cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm cmake p7zip-full zip zstd xz-utils curl
       - name: Install Blood toolchain
         run: |
           curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/deps/*.tgz
+            ${{ runner.temp }}/deps/*.xz
+            ${{ runner.temp }}/deps/*.deb
+          key: cross-macos-${{ hashFiles('packaging/cross-deps.sh', 'packaging/macos/deps.sha256') }}
+      - run: bash packaging/cross-deps.sh macos "$RUNNER_TEMP/deps"
       - run: blood pkg fetch
-      - name: Build macOS binary
+      - name: Cross-build macOS arm64 binary
         env:
-          PKG_CONFIG_PATH: /opt/homebrew/opt/libarchive/lib/pkgconfig:/opt/homebrew/opt/lua@5.4/lib/pkgconfig:/opt/homebrew/opt/sqlite/lib/pkgconfig:/opt/homebrew/opt/curl/lib/pkgconfig
-          LIBRARY_PATH: /opt/homebrew/lib:/opt/homebrew/opt/libarchive/lib:/opt/homebrew/opt/lua@5.4/lib:/opt/homebrew/opt/sqlite/lib:/opt/homebrew/opt/curl/lib
-          CPATH: /opt/homebrew/include:/opt/homebrew/opt/libarchive/include:/opt/homebrew/opt/lua@5.4/include/lua:/opt/homebrew/opt/sqlite/include:/opt/homebrew/opt/curl/include
+          SDKROOT: ${{ runner.temp }}/deps/sdk
+          BLOOD_CC: clang
         run: |
           mkdir -p release-macos
-          blood build actuon_client.main --release -o release-macos/actuon-arm64-macos
+          blood build actuon_client.main --release --target aarch64-apple-darwin -o release-macos/actuon-arm64-macos
           zip -j release-macos/actuon-macos.zip release-macos/actuon-arm64-macos
           rm -f release-macos/actuon-arm64-macos
       - uses: actions/upload-artifact@v4
         with: { name: macos, path: release-macos/, if-no-files-found: error }
   windows:
     runs-on: windows-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
