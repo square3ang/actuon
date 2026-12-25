@@ -13,7 +13,7 @@ jobs:
     steps:
       - name: Install native deps
         run: |
-          pacman -Syu --noconfirm git clang pkgconf sqlite libarchive lua portaudio \
+          pacman -Syu --noconfirm git clang pkgconf sqlite libarchive lua54 portaudio \
             sdl3 sdl3_ttf alsa-lib vulkan-headers vulkan-icd-loader curl ffmpeg \
             python rclone nodejs base-devel
       - uses: actions/checkout@v4
@@ -23,6 +23,8 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - name: Build release binaries
+        env:
+          CPATH: /usr/include/lua5.4
         run: |
           mkdir -p out
           blood build actuon_tools.chartdump.main --release -o out/chartdump
@@ -63,6 +65,8 @@ jobs:
         env:
           SDKROOT: ${{ runner.temp }}/deps/sdk
           BLOOD_CC: clang
+          CPATH: ${{ runner.temp }}/deps/include:${{ runner.temp }}/deps/include/lua5.4
+          LIBRARY_PATH: ${{ runner.temp }}/deps/lib
         run: |
           mkdir -p release-macos
           blood build actuon_client.main --release --target aarch64-apple-darwin -o release-macos/actuon-arm64-macos
