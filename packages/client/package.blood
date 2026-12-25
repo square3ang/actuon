@@ -12,6 +12,6 @@ Package {
         }
         linux: Link { libs: ["asound", "vulkan"], c_sources: ["src/ui/render_backend.c"] }
         macos: Link { frameworks: ["ApplicationServices", "CoreFoundation", "IOKit", "Metal", "QuartzCore", "Foundation"], c_sources: ["src/ui/render_backend.m"], c_flags: ["-fobjc-arc"] }
-        windows: Link { libs: ["user32", "d3d11", "dxgi", "dxguid"], c_sources: ["src/ui/render_backend.c"] }
+        windows: Link { libs: ["user32", "d3d11", "dxgi", "dxguid"], c_sources: ["src/ui/render_backend.c", "src/platform/win_compat.c"] }
     }
 }
