@@ -23,6 +23,32 @@
 
 #include "shaders.inc"
 
+#ifdef _WIN32
+static const char *const asset_paths[6] = {
+    "assets/fonts/SUITE-Medium.ttf",
+    "assets/fonts/SUITE-ExtraBold.ttf",
+    "assets/fonts/NotoSansCJK-Medium.ttc",
+    "assets/fonts/NotoSansCJK-Bold.ttc",
+    "assets/brand/logo.png",
+    "assets/brand/icon.png",
+};
+static struct { uint8_t *data; size_t len; } win_assets[6];
+static bool load_win_asset(uint32_t which, const uint8_t **data, size_t *len) {
+    if (which >= 6) return false;
+    if (!win_assets[which].data) {
+        const char *base = SDL_GetBasePath();
+        char *path = NULL;
+        if (SDL_asprintf(&path, "%s%s", base ? base : "", asset_paths[which]) >= 0 && path) {
+            win_assets[which].data = SDL_LoadFile(path, &win_assets[which].len);
+            SDL_free(path);
+        }
+    }
+    if (!win_assets[which].data) return false;
+    *data = win_assets[which].data;
+    *len = win_assets[which].len;
+    return true;
+}
+#else
 static const uint8_t font_medium[] = {
 #embed "../../../../assets/fonts/SUITE-Medium.ttf"
 };
@@ -41,6 +67,7 @@ static const uint8_t logo[] = {
 static const uint8_t app_icon[] = {
 #embed "../../../../assets/brand/icon.png"
 };
+#endif
 
 #define PASSES 14
 
@@ -379,19 +406,37 @@ void *actuon_gpu_shot(void) {
     return NULL;
 }
 
+#ifndef _WIN32
 static const struct { const uint8_t *data; size_t len; } assets[] = {
     {font_medium, sizeof font_medium}, {font_heavy, sizeof font_heavy}, {font_cjk_medium, sizeof font_cjk_medium}, {font_cjk_heavy, sizeof font_cjk_heavy}, {logo, sizeof logo}, {app_icon, sizeof app_icon},
 };
+#endif
 
 const uint8_t *actuon_ui_asset(uint32_t which, uint64_t *len) {
+#ifdef _WIN32
+    const uint8_t *data = NULL;
+    size_t sz = 0;
+    if (!load_win_asset(which, &data, &sz)) return NULL;
+    *len = sz;
+    return data;
+#else
     if (which >= SDL_arraysize(assets)) return NULL;
     *len = assets[which].len;
     return assets[which].data;
+#endif
 }
 
 void *actuon_font_open(uint32_t which, float size) {
     if (which >= 4) return NULL;
-    TTF_Font *f = TTF_OpenFontIO(SDL_IOFromConstMem(assets[which].data, assets[which].len), true, size);
+    const uint8_t *data = NULL;
+    size_t sz = 0;
+#ifdef _WIN32
+    if (!load_win_asset(which, &data, &sz)) return NULL;
+#else
+    data = assets[which].data;
+    sz = assets[which].len;
+#endif
+    TTF_Font *f = TTF_OpenFontIO(SDL_IOFromConstMem(data, sz), true, size);
     // Hinting bends SUITE's outlines at small sizes.
     if (f) TTF_SetFontHinting(f, TTF_HINTING_NONE);
     return f;

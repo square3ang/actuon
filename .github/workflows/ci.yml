@@ -79,7 +79,6 @@ jobs:
         with: { name: macos, path: release-macos/, if-no-files-found: error }
   windows:
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,24 +88,51 @@ jobs:
         run: |
           git config --global core.autocrlf false
           git config --global core.eol lf
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/deps/*.pkg.tar.zst
+          key: cross-windows-${{ hashFiles('packaging/cross-deps.sh', 'packaging/windows/deps.sha256') }}
+      - name: Fetch Windows UCRT64 deps
+        shell: bash
+        run: |
+          bash packaging/cross-deps.sh windows "$RUNNER_TEMP/deps"
+          lib="$RUNNER_TEMP/deps/ucrt64/lib"
+          for f in "$lib"/lib*.dll.a; do
+            name="${f##*/lib}"
+            name="${name%.dll.a}"
+            cp -n "$f" "$lib/$name.lib"
+          done
       - name: Install Blood toolchain (experimental)
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
           pwsh -File "$env:RUNNER_TEMP\install.ps1" -Version 0.0.22
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Build Windows binary (experimental)
-        shell: pwsh
+      - name: Build Windows binary
+        shell: bash
         run: |
+          DEPS="$(cygpath -w "$RUNNER_TEMP/deps/ucrt64")"
+          DEPS_UNIX="$RUNNER_TEMP/deps/ucrt64"
+          export INCLUDE="$DEPS\\include;$DEPS\\include\\lua5.4;${INCLUDE:-}"
+          export LIB="$DEPS\\lib;${LIB:-}"
+          export CPATH="$DEPS_UNIX/include:$DEPS_UNIX/include/lua5.4:${CPATH:-}"
+          export LIBRARY_PATH="$DEPS_UNIX/lib:${LIBRARY_PATH:-}"
           blood pkg fetch
-          New-Item -ItemType Directory -Force -Path release-windows | Out-Null
-          blood build actuon_client.main --release -o release-windows\actuon.exe
-          Compress-Archive -Path release-windows\actuon.exe -DestinationPath release-windows\actuon-windows.zip -Force
-          Remove-Item release-windows\actuon.exe
+          rm -rf release-windows staging-windows
+          mkdir -p release-windows staging-windows/assets/fonts staging-windows/assets/brand
+          blood build actuon_client.main --release -o staging-windows/actuon.exe
+          cp LICENSE docs/licenses.md staging-windows/
+          cp assets/fonts/SUITE-Medium.ttf assets/fonts/SUITE-ExtraBold.ttf \
+            assets/fonts/NotoSansCJK-Medium.ttc assets/fonts/NotoSansCJK-Bold.ttc \
+            assets/fonts/LICENSE-SUITE.txt assets/fonts/LICENSE-NotoCJK.txt \
+            staging-windows/assets/fonts/
+          cp assets/brand/logo.png assets/brand/icon.png staging-windows/assets/brand/
+          python packaging/bundle.py staging-windows/actuon.exe "$DEPS_UNIX/bin" staging-windows
+          (cd staging-windows && 7z a -tzip ../release-windows/actuon-windows.zip .)
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: release-windows/, if-no-files-found: error }
   release:
-    needs: [linux, macos]
+    needs: [linux, macos, windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions: { contents: write }
