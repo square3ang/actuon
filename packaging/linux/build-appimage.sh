@@ -20,5 +20,6 @@ NO_STRIP=1 linuxdeploy --appdir "$appdir"
 if [ -e /usr/lib/libleancrypto.so.1.9 ]; then
     install -Dm755 "$(readlink -f /usr/lib/libleancrypto.so.1.9)" "$appdir/usr/lib/libleancrypto.so.1.9"
 fi
+install -Dm644 assets/brand/icon.png "$appdir/io.github.square3ang.actuon.png"
 appimagetool "$appdir" actuon-x86_64.AppImage
 test -s ./actuon-x86_64.AppImage
