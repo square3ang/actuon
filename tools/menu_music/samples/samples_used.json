@@ -1,0 +1,86 @@
+[
+  {
+    "file": "bd_haus.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/bd_haus.flac",
+    "sha256": "b9aa2aa81a8ccabc1a93763e689587447860497a661ed03ba3f9bd6c06e99346"
+  },
+  {
+    "file": "classic-01.wav",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/octalmusic/octal-samples/22d222ce36e290ba3792c776811aa9c69dcc8776/samples/claps/classic-01.wav",
+    "sha256": "7d925a0ffb269f404d2c8da1fab1291616faea5cfab6c6751ac61b3311fcd541"
+  },
+  {
+    "file": "closed-01.wav",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/octalmusic/octal-samples/22d222ce36e290ba3792c776811aa9c69dcc8776/samples/hats/closed-01.wav",
+    "sha256": "eceb021f51c8461f1bb1e5e3ce65492601470e4b495fdc9e54cd1b3be426c404"
+  },
+  {
+    "file": "closed-08.wav",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/octalmusic/octal-samples/22d222ce36e290ba3792c776811aa9c69dcc8776/samples/hats/closed-08.wav",
+    "sha256": "db9e6da61a706a5d9fa1191b2e2143e64a966c4a02f8eb4935e6aaf6f0bc8d68"
+  },
+  {
+    "file": "closed-09.wav",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/octalmusic/octal-samples/22d222ce36e290ba3792c776811aa9c69dcc8776/samples/hats/closed-09.wav",
+    "sha256": "4c70d3f6197b40559d17c29503de8f90ebecc2bc0f6837c100eb5982dc4f50ce"
+  },
+  {
+    "file": "crash-01.wav",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/octalmusic/octal-samples/22d222ce36e290ba3792c776811aa9c69dcc8776/samples/cymbals/crash-01.wav",
+    "sha256": "1b195fb66af2ce562596946bbe1b66c30eb9c28af0a09c44e677e71ed48c6a68"
+  },
+  {
+    "file": "drum_cymbal_closed.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/drum_cymbal_closed.flac",
+    "sha256": "f3b9d6bb14f75ba06ef633baf58b1f75f0e2ea5e07edd491f0a22aedb2480d62"
+  },
+  {
+    "file": "drum_snare_hard.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/drum_snare_hard.flac",
+    "sha256": "1b2325523ed2a93da49df338ef861b4c35bfcbdc2e5e726ce1e873201883ffe4"
+  },
+  {
+    "file": "drum_snare_soft.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/drum_snare_soft.flac",
+    "sha256": "3da004f932da94c4a4ccf1066f973c08ebe314875304333c1b257dbd6725ad9e"
+  },
+  {
+    "file": "elec_mid_snare.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/elec_mid_snare.flac",
+    "sha256": "37cc37fcefef613f3a1e8d4e16e212345930f80ff2132de22c2ca2b88ec59a1c"
+  },
+  {
+    "file": "hat_cats.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/hat_cats.flac",
+    "sha256": "df3c99c42156b82df1209d9e91ff022ff5d2ee6f70d15911b7cdd06409124692"
+  },
+  {
+    "file": "hat_mess.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/hat_mess.flac",
+    "sha256": "8263ce5a63851888df819c436dd36c0d7d97ac8742018f0a93e8ed0578fa0f3c"
+  },
+  {
+    "file": "open-03.wav",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/octalmusic/octal-samples/22d222ce36e290ba3792c776811aa9c69dcc8776/samples/hats/open-03.wav",
+    "sha256": "0efceadad9e7ef780510207f9a8b31cf5ff225af559539368ec624b1e67aa2c0"
+  },
+  {
+    "file": "sn_dolf.flac",
+    "license": "CC0-1.0",
+    "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/sn_dolf.flac",
+    "sha256": "88d04c0cf427f1af163479edb9d6477b95d0db0a790633cb87bbd3f3430207c7"
+  }
+]

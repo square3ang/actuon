@@ -17,7 +17,7 @@ actuon is GPLv3 (`LICENSE`). Everything it links or bundles is compatible with t
 | FSRCNNX | LGPL 3 | BGA upscaling shaders, generated from `third_party/fsrcnnx` |
 | ASIO SDK | GPLv3 option from Steinberg | ASIO output on Windows, through the MSYS2 `portaudio-asio` package |
 
-Assets: the player ships no skins, and the icon is our own. The menu music (`assets/audio/select.ogg`) is an arrangement of actuon's original theme. It and the menu effects (`assets/audio/*.flac`) use [VS Chamber Orchestra: Community Edition](https://github.com/sgossner/VSCO-2-CE/tree/440300901dfe9275fd84e0b7763af1f8443ae62e) recordings by Sam Gossner and Simon Dalzell, edited by Elan Hickler/Soundemote. The effects also use [Interface Sounds](https://opengameart.org/content/interface-sounds) by Kenney. Both sample libraries are [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+Assets: the player ships no skins, and the icon is our own. The menu music (`assets/audio/select.ogg`) and effects (`assets/audio/*.flac`) use custom synthesizers and 14 percussion samples from [Octal house-core](https://github.com/octalmusic/octal-samples/tree/22d222ce36e290ba3792c776811aa9c69dcc8776) and [Sonic Pi](https://github.com/sonic-pi-net/sonic-pi/tree/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples). The samples are [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). The source tree includes the score, renderer and sample manifest in `tools/menu_music/`.
 
 The SUITE font (SIL OFL 1.1, `assets/fonts/LICENSE-SUITE.txt`) and Noto Sans CJK (SIL OFL 1.1, `assets/fonts/LICENSE-NotoCJK.txt`) are built into the binary.
 No IIDX assets may be added. The crate list covers direct dependencies only, so run `cargo license` before a release.

@@ -8,21 +8,25 @@ priv fn peak(data: [f32]) -> f32 {
 
 test "menu effects start promptly and end at silence" {
     provide { Access } {
-        for which in [Sfx.Move, Sfx.Adjust, Sfx.Confirm, Sfx.Back, Sfx.Start, Sfx.Clear, Sfx.Fail] {
-            let data = load_sfx(which, 48000)?
-            assert peak(data) > 0.15 && peak(data) < 0.6
-            assert peak(data.view_of()[0..960]) > 0.01
-            assert peak(data.view_of()[data.len() - 2..]) < 0.001
+        for rate in [44100u32, 48000] {
+            for which in [Sfx.Move, Sfx.Adjust, Sfx.Confirm, Sfx.Back, Sfx.Start, Sfx.Clear, Sfx.Fail] {
+                let data = load_sfx(which, rate)?
+                let level = peak(data)
+                assert level > 0.15 && level < 0.6
+                assert peak(data.view_of()[0..rate.to_u64() * 2 / 100]) > 0.01
+                assert peak(data.view_of()[data.len() - 2..]) < 0.001
+            }
         }
     }
 }
 
-test "menu music loops after 64 beats at 126 BPM at either device rate" {
+test "menu music loops after 36 bars at 126 BPM at either device rate" {
     provide { Access } {
         for rate in [44100u32, 48000] {
             let bgm = load_bgm(rate)?
-            assert bgm.len() / 2 == (rate.to_u64() * 3840 + 125) / 126
-            assert peak(bgm) > 0.4 && peak(bgm) < 0.65
+            assert bgm.len() / 2 == (rate.to_u64() * 36 * 4 * 60 + 125) / 126
+            let level = peak(bgm)
+            assert level > 0.4 && level < 0.65
             for ch in 0..2 { assert (bgm[ch] - bgm[bgm.len() - 2 + ch]).abs() < 0.02 }
         }
     }
