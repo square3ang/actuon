@@ -81,7 +81,7 @@ blood test packages/client
 
 Packaging scripts for each OS are in [`packaging/`](packaging). [CI](.github/workflows/ci.yml) builds all three targets on push:
 - **Linux**: `archlinux:latest`, builds all 7 release binaries and packages `actuon-x86_64.AppImage` via `packaging/linux/build-appimage.sh`.
-- **macOS**: cross-compiled for `aarch64-apple-darwin` on `archlinux:latest` using `packaging/cross-deps.sh macos` and `BLOOD_CC`.
+- **macOS**: cross-compiled for `aarch64-apple-darwin` on `archlinux:latest` using `packaging/cross-deps.sh macos` and `BLOOD_CC`. `packaging/macos/package.sh "$DEPS" "$BINARY" "$ZIP"` bundles the libraries in `actuon.app` and applies an ad hoc signature. A manual CI run also verifies the signature and runs `actuon latency` on Apple Silicon.
 - **Windows**: built on `windows-latest` with Blood's experimental Windows toolchain and MSYS2 UCRT64 deps (`packaging/cross-deps.sh windows`), bundled with runtime DLLs and `assets/` into `actuon-windows.zip`.
 
 To release, update `BUILD.version` in [`packages/client/src/ui/runtime.blood`](packages/client/src/ui/runtime.blood) and push the tag `v` plus that version: CI builds the packages into a draft release. Then sign them offline on your own machine and publish:

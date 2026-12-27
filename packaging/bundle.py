@@ -1,10 +1,10 @@
 """Copy the transitive runtime libraries of a cross-built executable."""
-from pathlib import Path
+
 import re
 import shutil
 import subprocess
 import sys
-
+from pathlib import Path
 
 exe, source, dest = map(Path, sys.argv[1:])
 windows = exe.suffix == ".exe"
@@ -20,7 +20,8 @@ while pending:
     else:
         output = subprocess.check_output(["llvm-otool", "-L", binary], text=True)
         imports = re.findall(r"\t(\S+) \(compatibility version", output)
-        args = []
+        # Every import below is explicit; Homebrew's build-time search paths would point outside the app.
+        args = ["-delete_all_rpaths"]
         if binary != exe:
             imports.pop(0)  # LC_ID_DYLIB precedes the imports.
             args.extend(["-id", "@loader_path/" + binary.name])

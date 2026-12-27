@@ -62,7 +62,7 @@ jobs:
     steps:
       - name: Install cross-build tools
         run: |
-          pacman -Syu --noconfirm git clang lld llvm cmake p7zip zip zstd xz curl base-devel
+          pacman -Syu --noconfirm git clang lld llvm cmake p7zip zip zstd xz curl python base-devel
       - uses: actions/checkout@v4
       - *install-blood
       - *blood-cache
@@ -75,7 +75,7 @@ jobs:
           key: cross-macos-${{ hashFiles('packaging/cross-deps.sh', 'packaging/macos/deps.sha256') }}
       - run: bash packaging/cross-deps.sh macos "$RUNNER_TEMP/deps"
       - run: blood pkg fetch
-      - name: Cross-build macOS arm64 binary
+      - name: Build and bundle macOS arm64 app
         run: |
           DEPS="$RUNNER_TEMP/deps"
           cat > "$RUNNER_TEMP/cc-macos.sh" << EOF
@@ -85,12 +85,24 @@ jobs:
           chmod +x "$RUNNER_TEMP/cc-macos.sh"
           export SDKROOT="$DEPS/sdk"
           export BLOOD_CC="$RUNNER_TEMP/cc-macos.sh"
-          mkdir -p release-macos
-          blood build actuon_client.main --release --target aarch64-apple-darwin -o release-macos/actuon-arm64-macos
-          zip -j release-macos/actuon-macos.zip release-macos/actuon-arm64-macos
-          rm -f release-macos/actuon-arm64-macos
+          blood build actuon_client.main --release --target aarch64-apple-darwin -o "$RUNNER_TEMP/actuon"
+          packaging/macos/package.sh "$DEPS" "$RUNNER_TEMP/actuon" "$RUNNER_TEMP/actuon-macos.zip"
       - uses: actions/upload-artifact@v4
-        with: { name: macos, path: release-macos/, if-no-files-found: error }
+        with: { name: macos, path: '${{ runner.temp }}/actuon-macos.zip', if-no-files-found: error }
+  verify-macos:
+    if: github.event_name == 'workflow_dispatch'
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: macos }
+      - name: Verify and run the packaged app on Apple Silicon
+        run: |
+          ditto -x -k actuon-macos.zip .
+          codesign --verify --deep --strict --verbose actuon.app
+          shasum -a 256 actuon.app/Contents/MacOS/actuon
+          actuon.app/Contents/MacOS/actuon latency
   windows:
     runs-on: windows-latest
     steps:
