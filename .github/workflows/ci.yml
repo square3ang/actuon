@@ -6,6 +6,8 @@ on:
   pull_request:
   workflow_dispatch:
 permissions: { contents: read }
+env:
+  BLOOD_VERSION: 0.0.24
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -17,10 +19,19 @@ jobs:
             sdl3 sdl3_ttf alsa-lib vulkan-headers vulkan-icd-loader curl ffmpeg \
             python rclone nodejs base-devel
       - uses: actions/checkout@v4
-      - name: Install Blood toolchain
+      - &install-blood
+        name: Install Blood toolchain
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.24
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - &blood-cache
+        name: Cache Blood build
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/blood/cache' || '~/.cache/blood' }}
+          key: blood-${{ github.job }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'workspace.blood') }}-${{ hashFiles('packages/**/*.blood') }}
+          restore-keys: blood-${{ github.job }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock', 'workspace.blood') }}-
       - run: blood pkg fetch
       - name: Build release binaries
         env:
@@ -53,10 +64,8 @@ jobs:
         run: |
           pacman -Syu --noconfirm git clang lld llvm cmake p7zip zip zstd xz curl base-devel
       - uses: actions/checkout@v4
-      - name: Install Blood toolchain
-        run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.24
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - *install-blood
+      - *blood-cache
       - uses: actions/cache@v4
         with:
           path: |
@@ -110,9 +119,10 @@ jobs:
       - name: Install Blood toolchain (experimental)
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
-          pwsh -File "$env:RUNNER_TEMP\install.ps1" -Version 0.0.24
+          Invoke-WebRequest -MaximumRetryCount 3 -Uri https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
+          pwsh -File "$env:RUNNER_TEMP\install.ps1" -Version "$env:BLOOD_VERSION"
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - *blood-cache
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Build Windows binary
         shell: bash
