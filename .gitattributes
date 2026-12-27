@@ -1,0 +1,3 @@
+packages/client/src/ui/shaders/*.hlsl linguist-generated
+packages/client/src/ui/shaders/*.msl linguist-generated
+packages/client/src/ui/shaders/*.spv linguist-generated
