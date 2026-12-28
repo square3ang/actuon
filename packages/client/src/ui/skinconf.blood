@@ -1,4 +1,3 @@
-// The choices a skin offers. A change shows only when that skin next loads.
 namespace actuon_client.ui
 
 struct SkinConfState {
@@ -48,6 +47,7 @@ fn App.change_skinconf(mut a: App, row: u64, dir: i32) needs { std.sys.Fs, std.L
     a.sfx(.Adjust)
     if (try actuon_client.skins.save_conf(a.data, a.skinconf.root, actuon_client.skins.slot_type(a.skinconf.slot), a.skinconf.conf)) is .Err(err) { std.Log.error("skin settings not saved: $err") }
     a.select_skin_root = .None
+    a.preview_dirty = true
 }
 
 /// The choice `dir` steps after `now`, wrapping.

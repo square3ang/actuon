@@ -1,0 +1,195 @@
+namespace actuon_client.ui
+
+struct SkinPreview {
+    slot: actuon_client.config.SkinSlot
+    root: str
+    shown: Option<ShownSkin>
+    play: actuon_client.session.Session
+    view: PlayView
+    state: actuon_client.skin.State
+    since: u64
+}
+
+fn preview_session(mode: actuon_core.Mode, cfg: actuon_client.config.Config) -> actuon_client.session.Session {
+    let chart = actuon_core.Chart { title: "Actuon", artist: "Skin Preview", bpm: 120.0, min_bpm: 120.0, max_bpm: 120.0, mode, total: 300.0, playlevel: "7" }
+    for n in 0..9u64 {
+        chart.timelines.push(actuon_core.Timeline { time_us: n.to_i64() * 2000000, section: n.to_f64(), y: n.to_f64(), bpm: 120.0, scroll: 1.0, speed: 1.0, stop_us: 0, bar: true })
+    }
+    for i in 0..128u64 {
+        let lane = ((i * 3 + i / 4) % mode.keys().to_u64()).to_u8()
+        chart.notes.push(actuon_core.Note { time_us: i.to_i64() * 125000, y: i.to_f64() / 16.0, wav: -1, lane, kind: .Normal })
+    }
+    chart.total_notes = chart.notes.len().to_u32()
+    chart.last_note_us = chart.notes[chart.notes.len() - 1].time_us
+    chart.last_time_us = 16000000
+    let params = actuon_client.session.Params { path: "", autoplay: true }
+    actuon_client.session.Session.new(actuon_client.session.Loaded { chart, params, wavs: [] }, cfg, [])
+}
+
+fn App.close_skin_preview(mut a: App) needs { actuon_client.lua.Lua, Videos } {
+    if std.mem.take(mut a.skin_preview) is .Some(p) {
+        close_skin(mut p.shown)
+        a.prune_skin_art()
+    }
+}
+
+fn App.open_skin_preview(mut a: App, slot: actuon_client.config.SkinSlot, root: str) needs { Ui } {
+    if std.mem.take(mut a.skin_preview) is .Some(old) { close_skin(mut old.shown) }
+    a.preview_dirty = false
+    let mode: actuon_core.Mode = match slot {
+        .Beat4 => .Beat4, .Beat5 => .Beat5, .Beat6 => .Beat6, .Beat10 => .Beat10,
+        .Beat14 => .Beat14, .Popn9 => .Popn9, _ => .Beat7,
+    }
+    let play = preview_session(mode, a.cfg)
+    let state = actuon_client.skin.State {}
+    state.start(play, a.cfg)
+    state.timers[1] = 0
+    if slot == .Select { state.select = .Some(actuon_client.skin.SelectInfo {}) }
+    if slot == .Result {
+        let _ = play.step(actuon_client.session.Tick { now_us: 16000000 }, [])
+        state.snap = play.snap.clone()
+        state.clear = .Max
+        state.show_clear = true
+    }
+    let shown = a.load_skin(slot, mode, state.song(slot != .Result), .Some(root.clone()))
+    let view = PlayView.new(play)
+    a.skin_preview = .Some(SkinPreview { slot, root: root.clone(), shown, play, view, state, since: Ticks.ms() })
+    a.prune_skin_art()
+}
+
+fn App.preview_root(a: App, slot: actuon_client.config.SkinSlot) -> str {
+    if a.skinconf.is_open() { return a.skinconf.root.clone() }
+    if a.skinslots.row == 0 {
+        if a.set.drop.open && a.set.drop_for == .Skin { return a.set.values.get_cloned(a.set.drop.cursor) ?? a.cfg.skin.clone() }
+        return a.cfg.skin.clone()
+    }
+    if a.skinslots.drop.open {
+        let at = a.skinslots.drop.cursor
+        if at == 0 { return a.cfg.skin.clone() }
+        if at == 1 { return "" }
+        return a.skinslots.choices(a.skinslots.drop_slot).get_cloned(at - 2) ?? ""
+    }
+    a.cfg.skin_for(slot)
+}
+
+fn App.draw_skin_preview(mut a: App, x: f32, w: f32, bottom: f32) needs { Ui } {
+    let u = a.g.unit()
+    let slot = if a.skinconf.is_open() { a.skinconf.slot } else if a.skinslots.row == 0 { actuon_client.config.SkinSlot.Beat7 } else { SLOTS[a.skinslots.row - 1] }
+    let root = a.preview_root(slot)
+    let same = a.skin_preview is .Some(old) && old.slot == slot && old.root == root
+    if !same || a.preview_dirty { a.open_skin_preview(slot, root) }
+    let .Some(p) = std.mem.take(mut a.skin_preview) else { return }
+    let y = 72.0 * u
+    let scale = std.f32.min(w / a.g.w, (bottom - y - 56.0 * u) / a.g.h)
+    let width = a.g.w * scale
+    let h = a.g.h * scale
+    let left = x + (w - width) / 2.0
+    a.g.text(a.g.tr("Preview"), x, 29.0 * u, a.g.scaled(20.0), WHITE)
+    a.g.text_right(a.g.slot_name(slot), x + w, 32.0 * u, a.g.scaled(15.0), SKY)
+    a.g.round(left - 2.0 * u, y - 2.0 * u, width + 4.0 * u, h + 4.0 * u, 3.0 * u, RULE)
+    a.g.rect(left, y, width, h, BG)
+    let failed = !root.is_empty() && p.shown.is_none()
+    if failed {
+        a.g.text_centered(a.g.tr("Preview unavailable"), x + w / 2.0, y + h / 2.0 - 10.0 * u, a.g.scaled(16.0), DIM)
+    } else {
+        a.g.clip(0.0, 0.0, a.g.w, a.g.h)
+        let first = a.g.batch.verts.len()
+        let first_cmd = a.g.batch.cmds.len()
+        a.paint_preview(mut p)
+        for i in first..a.g.batch.verts.len() {
+            a.g.batch.verts[i].x = left + a.g.batch.verts[i].x * scale
+            a.g.batch.verts[i].y = y + a.g.batch.verts[i].y * scale
+        }
+        // The song wheel sets its own scissor in full-screen coordinates.
+        for i in first_cmd..a.g.batch.cmds.len() {
+            let c = a.g.batch.cmds[i]
+            let dx = if c.clip_w < 0 { 0.0f32 } else { c.clip_x.to_f32() - a.g.offset_x }
+            let dy = if c.clip_h < 0 { 0.0f32 } else { c.clip_y.to_f32() - a.g.offset_y }
+            a.g.batch.cmds[i].clip_x = (left + a.g.offset_x + dx * scale).to_i32()
+            a.g.batch.cmds[i].clip_y = (y + a.g.offset_y + dy * scale).to_i32()
+            a.g.batch.cmds[i].clip_w = if c.clip_w < 0 { width.to_i32() } else { (c.clip_w.to_f32() * scale).to_i32() }
+            a.g.batch.cmds[i].clip_h = if c.clip_h < 0 { h.to_i32() } else { (c.clip_h.to_f32() * scale).to_i32() }
+        }
+        a.g.unclip()
+    }
+    let name = if root.is_empty() { a.g.tr("Built-in") } else if a.skinconf.is_open() { folder_and_name(root) } else { base_name(root) }
+    a.g.text_clip(name, x, y + h + 14.0 * u, w, a.g.scaled(16.0), DIM)
+    a.skin_preview = .Some(move p)
+}
+
+fn App.paint_preview(mut a: App, mut p: SkinPreview) needs { Ui } {
+    let elapsed = Ticks.ms() - p.since
+    let ms = elapsed.to_i64() + 2000
+    let (w, h) = (a.g.w, a.g.h)
+    if !(p.slot is .Select | .Decide | .Result) {
+        let t = (2000 + elapsed % 12000).to_i64() * 1000
+        if t < p.play.snap.time_us { p.play.seek(t) }
+        let _ = p.play.step(actuon_client.session.Tick { now_us: t }, [])
+    }
+    if std.mem.take(mut p.shown) is .Some(sk) {
+        let mouse = actuon_client.skin.Mouse {}
+        let drawn = match p.slot {
+            .Select => {
+                let list = actuon_client.skin.BarList { len: a.sel.rows.len(), scroll: a.sel.scroll, bars: [] }
+                if list.len > 0 && sk.skin.bar_places() is .Some(places) {
+                    for i in 0..places.0 { list.bars.push(bar_of(a.sel.rows[actuon_client.skin.bar_row(list.scroll, i, places.1, list.len)])) }
+                }
+                actuon_client.skin.draw_select(sk.skin, mut p.state, list, ms, w, h, mouse)
+            },
+            .Decide => actuon_client.skin.draw_loading(sk.skin, mut p.state, ms, w, h, mouse),
+            .Result => actuon_client.skin.draw_static(sk.skin, mut p.state, ms, w, h, mouse),
+            _ => actuon_client.skin.draw_play(sk.skin, mut p.state, p.play, mut p.view.notes, a.cfg, w, h, mouse),
+        }
+        a.paint(mut sk, drawn, ms, true)
+        p.shown = .Some(move sk)
+    } else if p.slot is .Select | .Decide | .Result {
+        let demo = App { data: "", db: a.db, g: std.mem.replace(mut a.g, Gfx {}) }
+        let blocked = demo.g.hits_blocked
+        demo.g.hits_blocked = true
+        if p.slot == .Select {
+            let first = a.sel.cursor.saturating_sub(8)
+            for i in first..std.num.min(first + 17, a.sel.rows.len()) { demo.sel.rows.push(a.sel.rows[i].clone()) }
+            demo.sel.cursor = a.sel.cursor - first
+            demo.sel.scroll = demo.sel.cursor.to_f32()
+            let dock = h - 88.0 * demo.g.unit()
+            demo.draw_header()
+            demo.draw_wheel(w * 0.47, dock)
+            demo.draw_chart_info(w * 0.47, dock)
+            demo.draw_dock(dock)
+        } else if p.slot == .Result {
+            demo.res = ResultState { title: p.play.chart.title.clone(), snap: p.play.snap.clone(), clear: .Max, notes: p.play.chart.total_notes }
+            demo.draw_result()
+        } else { demo.draw_loading() }
+        demo.g.hits_blocked = blocked
+        a.g = move demo.g
+    } else {
+        let now = Moment { snap: p.play.snap.clone(), states: p.play.note_states().to_vec() }
+        p.view.draw(mut a.g, now, a.cfg, "")
+    }
+}
+
+test "preview lanes stay within the selected play mode" {
+    for mode in [actuon_core.Mode.Beat4, .Beat5, .Beat6, .Beat7, .Beat10, .Beat14, .Popn9] {
+        let s = preview_session(mode, actuon_client.config.Config {})
+        assert s.chart.mode == mode && s.chart.notes.all({ n => n.lane < mode.keys() })
+        let _ = s.step(actuon_client.session.Tick { now_us: 2000000 }, [])
+        assert s.snap.score.ex_score() > 0
+    }
+}
+
+test "previewing a different skin leaves the saved choice intact" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        a.cfg.skin = "default"
+        a.cfg.skins.insert("beat7", "saved")
+        a.skinslots.row = 4
+        a.skinslots.drop.open = true
+        assert a.preview_root(.Beat7) == "default"
+        a.skinslots.drop.cursor = 1
+        assert a.preview_root(.Beat7).is_empty()
+        a.skinslots.drop.open = false
+        assert a.preview_root(.Beat7) == "saved"
+    }
+}

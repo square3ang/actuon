@@ -72,6 +72,7 @@ pub fn run() -> u8 needs { Runtime, actuon_client.crash.Tty, actuon_client.input
     actuon_client.skin_sound.Player.close(move player)
     actuon_client.engine.Engine.close(move e)
     a.save_config()
+    a.close_skin_preview()
     a.drop_view()
     a.drop_skins()
     close_skin(mut a.select_skin)
@@ -150,7 +151,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.2.51", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.2.52", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -690,6 +691,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 session = a.load_session(e, move ready)
             }
         }
+        if a.skin_preview.is_some() && (!(a.scene is .Settings) || !(a.set.item is .Skin)) { a.close_skin_preview() }
         if a.scene is .Select { a.sync_select_skin() }
         let motion = a.begin_scene()
         match a.scene {
@@ -915,14 +917,14 @@ fn App.apply_reply(mut a: App, mut o: Online, move reply: Reply) needs { Ui } {
         .Tables(failed, total) => a.tables_done(failed, total),
         .Checked(found) => {
             o.updating = false
-            if found is .Some(f) { a.show_notice(a.g.fill("actuon {s} is out: see Settings, Online", [f.release.version.clone()])) }
+            if found is .Some(f) { a.show_notice(a.g.fill("actuon {s} is out: see Settings, Online", [f.release.version.clone()]), true) }
             a.version = if found is .Some(f) { a.g.fill("{s}, {s} available", [BUILD.version, f.release.version.clone()]) } else { a.g.fill("{s} (latest)", [BUILD.version]) }
             o.found = move found
         },
         .Installed(version) => {
             o.updating = false
             o.installed = true
-            a.show_notice(a.g.tr("Restart to use the new version"))
+            a.show_notice(a.g.tr("Restart to use the new version"), true)
             a.version = a.g.fill("Updated to {s}. Restart to use it.", [version])
         },
         .UpdateFailed(err) => {

@@ -24,8 +24,8 @@ fn load_skin_media(mut g: Gfx, path: str) -> Media needs { Access, Videos, std.s
     if g.texture_from(image.px, image.w, image.h) is .Some(t) { .Image(t) } else { .None }
 }
 
-fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_core.Mode, song: actuon_client.lua.Song) -> Option<ShownSkin> needs { Ui } {
-    let root = a.cfg.skin_for(slot)
+fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_core.Mode, song: actuon_client.lua.Song, preview_root: Option<str> = .None) -> Option<ShownSkin> needs { Ui } {
+    let root = preview_root ?? a.cfg.skin_for(slot)
     if root.is_empty() { return .None }
     let want = actuon_client.skins.slot_type(slot)
     let .Some(path) = actuon_client.skins.find(root, want) else {
@@ -47,7 +47,7 @@ fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_c
         skin.images[i].size = m.size()
         media.push(m)
     }
-    a.hear_skin(skin.lua)
+    if preview_root.is_none() { a.hear_skin(skin.lua) }
     .Some(ShownSkin { skin, media })
 }
 
@@ -62,6 +62,7 @@ fn App.prune_skin_art(mut a: App) needs { Videos } {
     collect_paths(a.decide_skin, mut used)
     collect_paths(a.result_skin, mut used)
     collect_paths(a.select_skin, mut used)
+    if a.skin_preview is .Some(p) { collect_paths(p.shown, mut used) }
     for path in a.skin_art.keys() { if !used.contains(path) { a.drop_skin_art(path) } }
 }
 
@@ -104,7 +105,7 @@ fn App.hear_skin(mut a: App, lua: u64) needs { actuon_client.lua.Access, std.sys
 }
 
 /// `now_ms` is the scene's clock, which the skin's own movies follow.
-fn App.paint(mut a: App, mut sk: ShownSkin, drawn: actuon_client.skin.Drawn, now_ms: i64) needs { Ui } {
+fn App.paint(mut a: App, mut sk: ShownSkin, drawn: actuon_client.skin.Drawn, now_ms: i64, preview: bool = false) needs { Ui } {
     if drawn.took_mouse { a.g.clicked = false }
     for d in drawn.out {
         match d {
@@ -125,7 +126,9 @@ fn App.paint(mut a: App, mut sk: ShownSkin, drawn: actuon_client.skin.Drawn, now
             },
         }
     }
-    a.hear_skin(sk.skin.lua)
+    if preview {
+        if sk.skin.lua != 0 { let _ = actuon_client.lua.sounds(sk.skin.lua) }
+    } else { a.hear_skin(sk.skin.lua) }
 }
 
 fn App.paint_sprite(mut a: App, mut sk: ShownSkin, image: u64, from: actuon_client.skin.Rect, at: actuon_client.skin.Rect, look: actuon_client.skin.Look, now_ms: i64) needs { Gpu, Videos } {

@@ -1065,7 +1065,9 @@ fn App.draw_settings(mut a: App) needs { Ui } {
     let slide = a.g.slide(0.0, a.set.direction * 24.0 * u * (1.0 - space(age)))
     if !a.skinconf.is_open() { a.g.text(a.g.tr(sec.title()), px + 20.0 * u, 22.0 * u, a.g.scaled(26.0), WHITE) }
     if sec == .Skin {
-        if a.skinconf.is_open() { a.draw_skinconf(px, pw, bottom) } else { a.draw_skinslots(px, pw, bottom) }
+        let controls = if pw > 640.0 * u { std.f32.max(460.0 * u, pw * 0.51) } else { pw }
+        if a.skinconf.is_open() { a.draw_skinconf(px, controls, bottom) } else { a.draw_skinslots(px, controls, bottom) }
+        if pw > controls + 180.0 * u { a.draw_skin_preview(px + controls + 16.0 * u, pw - controls - 24.0 * u, bottom) }
     } else { a.draw_setting_rows(sec, px + 8.0 * u, pw - 16.0 * u, bottom) }
     a.g.end_slide(slide)
     if a.set.direction != 0.0 { a.g.fade_in(px, 0.0, a.g.w - px, bottom, age, 155.0) }
@@ -1081,7 +1083,7 @@ fn App.draw_setting_help(mut a: App, y: f32, now: u64) needs { Ui } {
     a.g.rect(0.0, y, a.g.w, u, RULE)
     let help = if a.set.picker.is_some() { a.g.tr("Waiting for the file dialog...") }
         else if a.is_binding() { a.set.message.clone() }
-        else if a.skinconf.is_open() { a.g.tr("Left/Right changes the value. Changes show on song select and from the next play. Esc goes back.") }
+        else if a.skinconf.is_open() { a.g.tr("Left/Right changes the value and updates the preview. Esc goes back.") }
         else if a.set.inside && a.set.item is .Skin && a.skinslots.row > 0 { a.g.tr("Enter or click: pick a skin   Left/Right: step   O: its options   Esc: back") }
         else if a.set.inside { a.g.tr(a.set.item.help()) } else { a.g.tr("Enter or click to open this tab.") }
     if !a.is_binding() { a.set.message_fade.tick(mut a.set.message, now) }

@@ -9,10 +9,14 @@ test "a newer release is visible outside settings and installation prompts a res
         defer o.close()
         a.apply_reply(mut o, .Checked(.None))
         assert a.notice.is_empty()
+        let before = Ticks.ms()
         a.apply_reply(mut o, .Checked(.Some(actuon_client.update.Found { release: actuon_client.update.Release { version: "9.9.9" }, target: .None })))
+        assert a.update_notice && a.notice_until >= before + 8000
         assert a.notice.contains("9.9.9")
         a.apply_reply(mut o, .Installed("9.9.9"))
         assert o.installed && a.notice == a.g.tr("Restart to use the new version")
+        a.show_notice("Screenshot saved")
+        assert !a.update_notice
     }
 }
 

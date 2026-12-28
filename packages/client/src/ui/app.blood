@@ -85,6 +85,8 @@ struct App {
     set: SettingsState = SettingsState {}
     skinconf: SkinConfState = SkinConfState {}
     skinslots: SkinSlotsState = SkinSlotsState {}
+    skin_preview: Option<SkinPreview> = .None
+    preview_dirty: bool = false
     practice: PracticeState = PracticeState {}
     versus: VersusState = VersusState {}
     course: Option<CourseRun> = .None
@@ -109,6 +111,7 @@ struct App {
     direct_keys: bool = false
     notice: str = ""
     notice_until: u64 = 0
+    update_notice: bool = false
     shot_wanted: bool = false
     launch: Launch = Launch {}
     failed: bool = false
@@ -162,9 +165,10 @@ fn App.save_config(a: App) needs { std.sys.Fs, std.Log } {
     actuon_client.config.save(a.data, a.cfg_file, a.cfg) ?? { std.Log.error("config save failed") }
 }
 
-fn App.show_notice(mut a: App, text: str) needs { Ticks } {
+fn App.show_notice(mut a: App, text: str, update: bool = false) needs { Ticks } {
     a.notice = text.clone()
-    a.notice_until = Ticks.ms() + 2000
+    a.update_notice = update
+    a.notice_until = Ticks.ms() + if update { 8000 } else { 2000 }
 }
 
 /// On the settings screen's message line.
@@ -477,6 +481,14 @@ fn App.is_binding(a: App) -> bool { a.scene is .Settings && a.set.capture_slot.i
 fn App.draw_notice(mut a: App) needs { Ui } {
     if Ticks.ms() >= a.notice_until { return }
     let u = a.g.unit()
+    if a.update_notice {
+        if a.scene is .Play | .Loading { return }
+        let size = a.g.scaled(24.0)
+        let w = std.f32.min(a.g.w - 32.0 * u, a.g.measure(a.notice, size) + 56.0 * u)
+        a.g.panel((a.g.w - w) / 2.0, 16.0 * u, w, 64.0 * u, "")
+        a.g.text_pop(a.notice, a.g.w / 2.0, 33.0 * u, size, SKY, w - 32.0 * u)
+        return
+    }
     let size = a.g.scaled(14.0)
     let w = a.g.measure(a.notice, size) + 24.0 * u
     a.g.panel(a.g.w - w - 12.0 * u, 12.0 * u, w, 32.0 * u, "")

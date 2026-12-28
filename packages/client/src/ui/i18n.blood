@@ -84,7 +84,7 @@ fn row(en: str) -> Option<u64> {
 }
 
 // Sorted by the English text, in bytes.
-const ROWS: [[str; 4]; 456] = [
+const ROWS: [[str; 4]; 458] = [
     ["0 Search", "0 검색", "0 検索", "0 搜索"],
     ["10 key", "10키", "10鍵", "10键"],
     ["14 key", "14키", "14鍵", "14键"],
@@ -281,7 +281,7 @@ const ROWS: [[str; 4]; 456] = [
     ["Lane option for the 2P side of double play.", "더블 플레이 2P 쪽 레인 옵션이에요.", "ダブルプレイ2P側のレーンオプション。", "双人游玩 2P 侧的轨道选项。"],
     ["Language", "언어", "言語", "语言"],
     ["Left and right change a value. Enter starts.", "좌우로 값을 바꾸고 Enter로 시작합니다.", "左右で値を変更し、Enterで開始します。", "左右键改变数值，回车键开始。"],
-    ["Left/Right changes the value. Changes show on song select and from the next play. Esc goes back.", "좌우 키로 값을 바꿔요. 곡 선택 화면과 다음 플레이부터 적용돼요. Esc로 돌아가요.", "左右で値を変更します。選曲と次のプレイから反映されます。Esc: 戻る。", "左右键更改数值。在选曲和下次游玩时生效。Esc 返回。"],
+    ["Left/Right changes the value and updates the preview. Esc goes back.", "좌우 키로 값을 바꾸면 미리보기에 바로 반영돼요. Esc로 돌아가요.", "左右で値を変更するとプレビューに反映されます。Esc: 戻る。", "左右键更改数值并更新预览。Esc 返回。"],
     ["Left/Right changes values. Enter selects. Esc closes.", "좌우로 값을 바꾸고 Enter로 선택해요. Esc로 닫아요.", "左右で変更、Enterで決定、Escで閉じます。", "左右键调整，Enter 确认，Esc 关闭。"],
     ["Legacy note", "레거시 노트", "レガシーノート", "传统音符"],
     ["Level {s}  ({d})", "레벨 {s}  ({d})", "レベル {s}  ({d})", "等级 {s}  ({d})"],
@@ -381,6 +381,8 @@ const ROWS: [[str; 4]; 456] = [
     ["Positive forgives a player who hits late.", "늦게 치는 편이면 양수로 맞추세요.", "正の値は遅く叩くプレイヤーを補正します。", "正值用于补偿击打偏晚的玩家。"],
     ["Practice", "연습", "プラクティス", "练习"],
     ["Press the input for button {d} of {d}. Esc cancels.", "{d}/{d}번 버튼에 쓸 입력을 누르세요. Esc로 취소해요.", "ボタン {d}/{d} の入力を押してください。Esc: 取消。", "请按下按钮 {d}/{d} 的输入。Esc 取消。"],
+    ["Preview", "미리보기", "プレビュー", "预览"],
+    ["Preview unavailable", "미리보기를 불러올 수 없어요", "プレビューを表示できません", "无法预览"],
     ["Put each skin in its own folder here, then pick it under Skin.", "스킨마다 폴더째로 여기에 넣고 스킨에서 고르세요.", "スキンはフォルダごとここに入れ、スキンで選んでください。", "把每个皮肤按文件夹放进这里，然后在皮肤里选择。"],
     ["QUIT", "그만두기", "終了", "退出"],
     ["Quit", "종료", "終了", "退出"],
