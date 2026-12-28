@@ -238,6 +238,7 @@ fn App.panel_lines(a: App, panel: u8) -> Vec<str> needs { Window, actuon_client.
     if panel == 2 {
         let out: Vec<str> = []
         for i in 0..7u64 { out.push("${k[i]}  ${actuon_client.config.ASSIST_NAMES[i]}  ${on_off(c.assist.flags()[i])}") }
+        out.push("${k[7]}  ${actuon_client.config.ASSIST_NAMES[7]}  ${on_off(c.assist.flags()[7])}")
         return out
     }
     [

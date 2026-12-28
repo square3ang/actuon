@@ -84,7 +84,7 @@ fn row(en: str) -> Option<u64> {
 }
 
 // Sorted by the English text, in bytes.
-const ROWS: [[str; 4]; 454] = [
+const ROWS: [[str; 4]; 456] = [
     ["0 Search", "0 검색", "0 検索", "0 搜索"],
     ["10 key", "10키", "10鍵", "10键"],
     ["14 key", "14키", "14鍵", "14键"],
@@ -126,6 +126,7 @@ const ROWS: [[str; 4]; 454] = [
     ["Assist options...", "어시스트 옵션...", "アシストオプション...", "辅助选项..."],
     ["Audio", "오디오", "オーディオ", "音频"],
     ["Auto", "자동", "オート", "自动"],
+    ["Auto scratch", "스크래치 자동", "スクラッチオート", "自动转盘"],
     ["Autoplay", "오토플레이", "オートプレイ", "自动演奏"],
     ["BGA", "BGA", "BGA", "BGA"],
     ["BGA movie upscaling (FSRCNNX)", "BGA 영상 업스케일 (FSRCNNX)", "BGA動画アップスケール (FSRCNNX)", "BGA 视频放大 (FSRCNNX)"],
@@ -376,6 +377,7 @@ const ROWS: [[str; 4]; 454] = [
     ["Play again", "다시 플레이", "もう一度プレイ", "再玩一次"],
     ["Play result", "플레이 결과", "プレイ結果", "游玩结果"],
     ["Players", "플레이어", "プレイヤー", "玩家"],
+    ["Plays the scratch lanes for you. A play with it keeps only an assist lamp.", "스크래치 레인을 대신 쳐요. 켜고 한 플레이는 어시스트 램프만 남아요.", "スクラッチレーンを自動で叩きます。オンのプレイはアシストランプだけが残ります。", "自动游玩转盘轨道。开启时的游玩只保留辅助灯。"],
     ["Positive forgives a player who hits late.", "늦게 치는 편이면 양수로 맞추세요.", "正の値は遅く叩くプレイヤーを補正します。", "正值用于补偿击打偏晚的玩家。"],
     ["Practice", "연습", "プラクティス", "练习"],
     ["Press the input for button {d} of {d}. Esc cancels.", "{d}/{d}번 버튼에 쓸 입력을 누르세요. Esc로 취소해요.", "ボタン {d}/{d} の入力を押してください。Esc: 取消。", "请按下按钮 {d}/{d} 的输入。Esc 取消。"],

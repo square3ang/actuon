@@ -153,7 +153,7 @@ fn App.pad_browse(mut a: App, at: u64) needs { Ui } {
 }
 
 fn App.pad_option(mut a: App, panel: u8, at: u64) {
-    if at >= 7 || (panel == 3 && at == 2) { return }
+    if (panel == 2 && at >= 8) || (panel != 2 && at >= 7) || (panel == 3 && at == 2) { return }
     if panel == 1 {
         match at {
             0 => a.cfg.random = cycle(a.cfg.random, RANDOM_NAMES.len(), 1),

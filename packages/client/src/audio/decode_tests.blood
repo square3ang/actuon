@@ -1,5 +1,15 @@
 namespace actuon_client.decode
 
+test "stereo interpolation keeps channels separate through an odd final frame" {
+    provide { Decoders } {
+        let result = resample([0.0f32, 1.0, 1.0, 0.0], 2, 2, 3)?
+        assert result.frames() == 3
+        assert result.data[0] == 0.0 && result.data[1] == 1.0
+        assert result.data[2] > 0.66 && result.data[3] < 0.34
+        assert result.data[4] > 1.0 && result.data[5] < 0.0
+    }
+}
+
 /// A PCM WAV header for `data` bytes of sound.
 priv fn wav_header(channels: u16, rate: u32, bits: u16, data: u32) -> Vec<u8> {
     let out: Vec<u8> = []

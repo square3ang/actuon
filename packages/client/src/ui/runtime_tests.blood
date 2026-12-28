@@ -1,5 +1,35 @@
 namespace actuon_client.ui
 
+test "a newer release is visible outside settings and installation prompts a restart" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        let o = Online {}
+        defer o.close()
+        a.apply_reply(mut o, .Checked(.None))
+        assert a.notice.is_empty()
+        a.apply_reply(mut o, .Checked(.Some(actuon_client.update.Found { release: actuon_client.update.Release { version: "9.9.9" }, target: .None })))
+        assert a.notice.contains("9.9.9")
+        a.apply_reply(mut o, .Installed("9.9.9"))
+        assert o.installed && a.notice == a.g.tr("Restart to use the new version")
+    }
+}
+
+test "editor preview does not record and stop returns to select" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        a.editor_command = .Some(actuon_client.editor.Command { file: "test.bms", measure: 3 })
+        a.launch_editor()
+        assert a.load.start.measure == .Some(3) && a.load.start.params.autoplay && !a.load.start.record
+        a.editor_command = .Some(actuon_client.editor.Command { stop: true })
+        a.launch_editor()
+        assert a.scene is .Select && a.load.start.measure.is_none()
+    }
+}
+
 test "runtime saves a successful login and keeps the token on rename and refusal" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let dir = std.test.TempDir.with_prefix("actuon-ir-settings")?
@@ -102,7 +132,7 @@ test "retry rerolls the layout only when a random option is on" {
 }
 
 test "chart worker publishes skin state before sounds and joins on close" {
-    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks, Surfaces } {
         let j = Jobs.new()
         scope {
             let loader = fork { j.load_charts(48000) }
@@ -113,8 +143,13 @@ test "chart worker publishes skin state before sounds and joins on close" {
             j.loads.close()
             std.tasks.Task.join_ok(move loader)
         }
-        assert j.answers.try_recv() is .Ok(.Parsed(_))
+        assert j.answers.try_recv() is .Ok(.Parsed(_, art)) && art.len() == 3
         assert j.answers.try_recv() is .Ok(.Loaded(.Some(_)))
+        let wrong = LoadJob {
+            params: actuon_client.session.Params { path: "tests/charts/stop.bms", replay: .Some(actuon_core.Replay {}) },
+            cfg: actuon_client.config.Config {}, gains: actuon_client.mixer.Gains {},
+        }
+        assert j.prepare(wrong, 48000).is_none()
         assert j.answers.try_recv() is .Err(.Empty)
         Jobs.close(move j)
     }

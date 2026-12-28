@@ -190,7 +190,7 @@ fn apply_options(mut chart: actuon_core.Chart, mut p: Params) {
     if p.assist.picked.legacy && chart.has_ln { actuon_core.legacy_notes(mut chart) } else { p.assist.picked.legacy = false }
     if p.assist.battle && !actuon_core.battle(mut chart) {
         p.assist.battle = false
-        p.assist.auto_scratch = false
+        p.assist.auto_scratch = p.assist.picked.auto_scratch
     }
     actuon_core.apply_lanes(mut chart, p.rec)
     if p.practice is .Some(section) {

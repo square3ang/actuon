@@ -2,6 +2,7 @@
 namespace actuon_client.decode
 
 shareable extern service Decoders {
+    fn resample(@ptr src: [f32], frames: u64, channels: u32, ratio: f64, @ptr mut out: [f32], count: u64) = "actuon_resample";
     fn open(@ptr bytes: [u8], len: u64, kind: u8, mut channels: u32, mut rate: u32, mut total: u64) -> u64 = "actuon_decoder_open";
     fn read(handle: u64, frames: u64, @ptr mut out: [f32]) -> u64 = "actuon_decoder_read";
     fn ogg_length(handle: u64) -> u64 = "actuon_decoder_ogg_length";
@@ -161,15 +162,7 @@ fn us_of(frames: u64, rate: u32) -> Option<i64> {
     .Some((secs * 1_000_000 + frames % r * 1_000_000 / r).to_i64())
 }
 
-fn hermite(x0: f32, x1: f32, x2: f32, x3: f32, t: f32) -> f32 {
-    let a = -0.5 * x0 + 1.5 * x1 - 1.5 * x2 + 0.5 * x3
-    let b = x0 - 2.5 * x1 + 2.0 * x2 - 0.5 * x3
-    let c = -0.5 * x0 + 0.5 * x2
-    ((a * t + b) * t + c) * t + x1
-}
-
-// shortcut: scalar, where the Zig build had SIMD paths; vectorise it if song loads get slow.
-fn resample(samples: [f32], channels: u32, rate: u32, out_rate: u32) -> Sample fails { DecodeError } {
+fn resample(samples: [f32], channels: u32, rate: u32, out_rate: u32) -> Sample needs { Decoders } fails { DecodeError } {
     let ch = channels.to_u64()
     let frames = samples.len() / ch
     if frames == 0 { return Sample {} }
@@ -187,19 +180,7 @@ fn resample(samples: [f32], channels: u32, rate: u32, out_rate: u32) -> Sample f
     // A tiny header rate would make a small file resample into gigabytes.
     if out_len > (MAX_SECONDS * out_rate.to_u64()).to_f64() { fail DecodeError.Undecodable }
     let out_frames = out_len.to_u64()
-    let out: Vec<f32> = Vec.with_capacity(out_frames * 2)
-    let last = frames - 1
-    for i in 0..out_frames {
-        let pos = i.to_f64() * ratio
-        let p = std.num.min(pos.to_u64(), last)
-        let t = (pos - p.to_f64()).to_f32()
-        let a = (if p > 0 { p - 1 } else { 0 }) * ch
-        let b = p * ch
-        let c = std.num.min(p + 1, last) * ch
-        let d = std.num.min(p + 2, last) * ch
-        let left = hermite(samples[a], samples[b], samples[c], samples[d], t)
-        out.push(left)
-        out.push(if right == 0 { left } else { hermite(samples[a + 1], samples[b + 1], samples[c + 1], samples[d + 1], t) })
-    }
+    let out = Vec.filled(out_frames * 2, 0.0f32)
+    Decoders.resample(samples, frames, channels, ratio, mut out, out_frames)
     Sample { data: move out }
 }

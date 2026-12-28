@@ -8,10 +8,10 @@ Package {
         symbols: ["sqlite3_*", "archive_*", "SDL_*", "Pa_*", "snd_*", "poll", "free", "gettid", "access", "statfs", "memcpy", "strlen", "setlocale", "open", "close", "dup2", "read", "ioctl", "isatty", "symlink", "stbi_info_from_memory", "actuon_*", "TTF_*"]
         common: Link {
             libs: ["sqlite3", "archive", "SDL3", "SDL3_ttf", "portaudio", "lua5.4", "avformat", "avcodec", "avutil", "swscale", "avfilter", "curl"]
-            c_sources: ["src/audio/decoders.c", "src/audio/menu_sounds.c", "src/audio/portaudio.c", "src/input/native_keys.c", "src/skin/lua_host.c", "src/ui/gpu.c", "src/ui/video.c", "src/ui/window.c", "src/platform/http_curl.c"]
+            c_sources: ["src/audio/decoders.c", "src/audio/menu_sounds.c", "src/audio/portaudio.c", "src/db/watch.c", "src/input/native_keys.c", "src/skin/lua_host.c", "src/ui/gpu.c", "src/ui/video.c", "src/ui/window.c", "src/platform/http_curl.c"]
         }
         linux: Link { libs: ["asound", "vulkan"], c_sources: ["src/ui/render_backend.c"] }
-        macos: Link { frameworks: ["ApplicationServices", "CoreFoundation", "IOKit", "Metal", "QuartzCore", "Foundation"], c_sources: ["src/ui/render_backend.m"], c_flags: ["-fobjc-arc"] }
+        macos: Link { frameworks: ["ApplicationServices", "CoreFoundation", "CoreServices", "IOKit", "Metal", "QuartzCore", "Foundation"], c_sources: ["src/ui/render_backend.m"], c_flags: ["-fobjc-arc"] }
         windows: Link { libs: ["user32", "d3d11", "dxgi", "dxguid"], c_sources: ["src/ui/render_backend.c", "src/platform/win_compat.c"] }
     }
 }

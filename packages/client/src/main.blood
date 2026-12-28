@@ -1,10 +1,10 @@
 namespace actuon_client
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log } {
-    provide { actuon_client.ui.Host, actuon_client.input.Native, actuon_client.input.Evdev, actuon_client.web.Curl } { launch() }
+    provide { actuon_client.ui.Host, actuon_client.input.Native, actuon_client.input.Evdev, actuon_client.web.Curl, actuon_client.crash.Tty } { launch() }
 }
 
-fn launch() -> u8 needs { std.sys.Env, actuon_client.ui.Runtime, actuon_client.latency.Access } {
+fn launch() -> u8 needs { std.sys.Env, actuon_client.ui.Runtime, actuon_client.latency.Access, actuon_client.crash.Tty } {
     let args = std.os.args()
     if !args.is_empty() && args[0] == "latency" {
         let seconds = 0u32

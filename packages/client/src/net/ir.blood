@@ -177,6 +177,11 @@ fn Board.row_at(b: Board, i: i32) -> Option<Row> {
     b.page.rows.get_cloned(at - b.page.first)
 }
 
+pub fn add_rival(s: Server, name: str) -> u16 needs { actuon_client.web.Net } fails { actuon_client.web.Error } {
+    let path = "/rivals/${actuon_client.fs.url_path(name, false)}"
+    actuon_client.web.send(request(s, .Put, path)?)?.status
+}
+
 /// A ranking that cannot be fetched is a board that is not `ok`.
 pub fn fetch_board(s: Server, sha256: str) -> Board needs { actuon_client.web.Net, std.sys.Stdio } {
     board_of(s, sha256)

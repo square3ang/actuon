@@ -3,7 +3,7 @@ import groove
 import numpy as np
 import soundfile as sf
 import voices
-from engine import PI2, SR, add, amp, bp, fade, high, hz, ib, low, pan, seconds, space
+from engine import PI2, SR, add, amp, bp, fade, high, hz, ib, low, pan, sample, seconds, space
 
 
 def strike(root, decay, metal):
@@ -20,26 +20,29 @@ def strike(root, decay, metal):
     return np.tanh(0.64 * (x + groove.early(x, 1400, 0.35))) / 0.64
 
 
-def button(opening):
-    t = seconds(0.31 if opening else 0.265)
-    f = 110 if opening else 98
-    phase = PI2 * (f * t + 0.86 * (1 - np.exp(-t * 44)))
-    decay = 27 if opening else 35
-    x = pan((np.sin(phase) + 0.13 * np.sin(phase * 3)) * np.exp(-t * decay) * fade(t, 0.001, 0.05), 0)
-    add(x, strike(57 if opening else 53, 0.009, 12), 0, gain=0.52)
+def button(name, rate, length, cutoff):
+    t = seconds(length)
+    click = bp(sample(name, len(t), rate), 120, cutoff)
+    body = bp(sample("drum_snare_soft", len(t), 1.04), 130, 480) * np.exp(-t * 36)
+    x = np.tanh(2 * (click + 0.85 * body))
+    x = pan(x, 0) + groove.early(x, 1200, 0.19)
+    return x + space(x, 0.15, 0.005, 330, 4800, -22, 77)
+
+
+def start_attack():
+    t = seconds(0.31)
+    phase = PI2 * (110 * t + 0.86 * (1 - np.exp(-t * 44)))
+    x = pan((np.sin(phase) + 0.13 * np.sin(phase * 3)) * np.exp(-t * 27) * fade(t, 0.001, 0.05), 0)
+    add(x, strike(57, 0.009, 12), 0, gain=0.52)
     snap = bp(groove.snare(False, 2), 1280, 6400)
-    add(x, snap * np.exp(-np.arange(len(snap)) / SR * 24), 0, gain=1.8 if opening else 2.4)
+    add(x, snap * np.exp(-np.arange(len(snap)) / SR * 24), 0, gain=1.8)
     rand = np.random.default_rng(89)
-    for i, note in enumerate([76, 81] if opening else [72, 67]):
-        tone = voices.spark(388, note, -11 if opening else -14, rand)
+    for i, note in enumerate([76, 81]):
+        tone = voices.spark(388, note, -11, rand)
         tone *= np.exp(-np.arange(len(tone)) / SR * 25)
         add(x, tone, i * 0.375, p=(i - 0.5) * 0.38)
-    if opening:
-        add(x, groove.hat(2, "normal"), 0.375, gain=2.25)
-        add(x, strike(64, 0.009, 10), 0.375, gain=0.63)
-    else:
-        add(x, bp(groove.hat(3, "normal"), 1910, 8200), 0, gain=3.7)
-        add(x, high(strike(57, 0.0055, 9), 1200), 0.16, gain=0.49)
+    add(x, groove.hat(2, "normal"), 0.375, gain=2.25)
+    add(x, strike(64, 0.009, 10), 0.375, gain=0.63)
     x = np.tanh(x * 1.22)
     return x + space(x, 0.33, 0.009, 420, 6200, -18.5, 77)
 
@@ -48,7 +51,7 @@ def flourish(name, length, chords, plucks, downbeat, root):
     x = np.zeros((round(length * SR), 2))
     rand = np.random.default_rng(126)
     if name == "start":
-        add(x, button(True), 0, gain=0.26)
+        add(x, start_attack(), 0, gain=0.26)
         swell = voices.solo(256, 76, 2, -21, 0.145, rand)[: ib(2)]
         add(x, swell[::-1], 0)
         add(x, groove.hat(1, "open")[::-1], 0, gain=0.52)
@@ -93,8 +96,8 @@ def write(folder):
     for name, sound, peak in [
         ("move", move, -13.4),
         ("adjust", adjust, -10.6),
-        ("confirm", button(True), -9.7),
-        ("back", button(False), -11.5),
+        ("confirm", button("switch16", 0.78, 0.16, 5600), -9.7),
+        ("back", button("switch17", 0.49, 0.105, 3700), -11.5),
         ("start", start, -6.6),
         ("clear", clear, -6.0),
         ("fail", fail, -8.8),

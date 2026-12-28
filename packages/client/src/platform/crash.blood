@@ -36,8 +36,8 @@ pub fn install(dir: str) -> bool needs { Tty } {
 }
 
 fn redirect(path: str, target: i32) -> bool needs { Tty } {
-    // shortcut: Linux values of O_WRONLY|O_CREAT|O_TRUNC, take them per OS when macOS or Windows builds.
-    let fd = Tty.open(actuon_client.fs.c_bytes(path), 0x241, 0x1a4)
+    let flags = match std.os.target() { .Windows => 0x301, .MacOs => 0x601, _ => 0x241 }
+    let fd = Tty.open(actuon_client.fs.c_bytes(path), flags, 0x180)
     if fd < 0 { return false }
     defer { let _ = Tty.close(fd) }
     Tty.dup2(fd, target) >= 0

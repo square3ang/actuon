@@ -195,7 +195,7 @@ pub fn Engine.run(e: Engine) needs { Access } {
         match move (if !allow_open { Out.Silent } else { e.open(device, pa_ready) }) {
             .Alsa(o) => e.play_alsa(mut f, move o),
             .Pa { out, frames } => {
-                while e.goes_on(f) {
+                while e.goes_on(f) && out.wait() {
                     e.block(mut f, frames, out.lead_us)
                     out.write(f.buf.view_of()[0..frames * 2])
                 }

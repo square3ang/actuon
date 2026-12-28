@@ -46,6 +46,7 @@ enum Wish {
 
 /// How a play starts, kept so it can start again.
 struct Start {
+    measure: Option<i32> = .None
     params: actuon_client.session.Params = actuon_client.session.Params { path: "" }
     table_name: str = ""
     table_level: str = ""
@@ -109,6 +110,11 @@ struct App {
     notice: str = ""
     notice_until: u64 = 0
     shot_wanted: bool = false
+    launch: Launch = Launch {}
+    failed: bool = false
+    cursor_hidden: bool = false
+    editor_command: Option<actuon_client.editor.Command> = .None
+    editor_file: Option<actuon_client.fs.Stat> = .None
     scene_shown_at: u64 = 0
     last_scene: Option<Scene> = .None
     skin_art: Map<str, Media> = Map.new()
@@ -152,6 +158,7 @@ fn App.backspace(mut a: App) {
 }
 
 fn App.save_config(a: App) needs { std.sys.Fs, std.Log } {
+    if !a.launch.shot.is_empty() { return }
     actuon_client.config.save(a.data, a.cfg_file, a.cfg) ?? { std.Log.error("config save failed") }
 }
 
@@ -201,6 +208,33 @@ fn App.retry_start(mut a: App, reroll: bool) -> Start needs { Ui } {
     start
 }
 
+fn App.poll_editor(mut a: App) needs { std.sys.Fs } {
+    actuon_client.editor.heartbeat(a.data)
+    if actuon_client.editor.receive(a.data) is .Some(cmd) {
+        if a.course.is_some() || a.versus.in_round { return }
+        if cmd.stop && a.load.start.measure.is_none() && a.editor_command.is_none() { return }
+        if !cmd.stop && (cmd.file.is_empty() || cmd.file.contains("\x00")) { return }
+        if a.load.busy { a.cancel_load() }
+        a.editor_command = .Some(cmd)
+    } else if !a.load.busy && a.editor_command.is_none() && a.load.start.measure is .Some(n) {
+        let path = a.load.start.params.path
+        if actuon_client.fs.stat(path) is .Some(st) && a.editor_file != .Some(st) {
+            a.editor_command = .Some(actuon_client.editor.Command { file: path.clone(), measure: n })
+        }
+    }
+}
+
+fn App.launch_editor(mut a: App) needs { Ui } {
+    let .Some(cmd) = std.mem.take(mut a.editor_command) else { return }
+    if cmd.stop {
+        a.load.start.measure = .None
+        a.scene = .Select
+        return
+    }
+    a.editor_file = actuon_client.fs.stat(cmd.file)
+    a.start_play(Start { measure: .Some(cmd.measure), params: actuon_client.session.Params { path: cmd.file, autoplay: true } })
+}
+
 fn App.start_play(mut a: App, move start: Start) needs { Ui } {
     if a.load.busy { return }
     if a.scene is .Select | .Versus { a.sfx(.Start) }
@@ -232,7 +266,7 @@ fn App.cancel_load(mut a: App) {
 }
 
 fn App.load_failed(mut a: App) {
-    if a.exit_after_play { a.running = false }
+    if a.exit_after_play || !a.launch.path.is_empty() { a.running = false; a.failed = true }
     a.scene = .Select
     a.sel.status = a.g.tr("Could not load that chart")
     // A course without this stage is over, or the next play would count as its next stage.
@@ -418,6 +452,10 @@ fn App.key(mut a: App, sc: u32, ns: u64, down: bool, repeat: bool) needs { Ui } 
 fn App.press(mut a: App, sc: u32) needs { Ui } { a.key(sc, 0, true, false) }
 
 fn App.apply_mouse(mut a: App) needs { Ui } {
+    let hide = a.scene is .Play && !a.pause.open && !a.is_autoplay()
+    if hide != a.cursor_hidden {
+        if (if hide { Window.hide_cursor() } else { Window.show_cursor() }) { a.cursor_hidden = hide }
+    }
     let clicked = a.g.clicked
     let right_clicked = a.g.right_clicked
     let wheel = a.g.wheel.round()

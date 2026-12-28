@@ -14,9 +14,13 @@ pub fn parse_args(args: [str]) -> Option<Command> {
         if a == "-P" { found = true } else if a == "-S" {
             found = true
             cmd.stop = true
-        } else if a.starts_with("-N") { cmd.measure = (std.num.parse_i64(a[2..]) ?? 0).to_i32() } else if !a.starts_with("-") { cmd.file = a.clone() }
+        } else if a.starts_with("-N") {
+            let measure = std.num.parse_u32(a[2..]) ?? return .None
+            if measure > 2147483647 { return .None }
+            cmd.measure = measure.to_i32()
+        } else if !a.starts_with("-") { cmd.file = a.clone() }
     }
-    if found { .Some(cmd) } else { .None }
+    if found && (cmd.stop || !cmd.file.is_empty()) { .Some(cmd) } else { .None }
 }
 
 /// `now` is in wall-clock seconds, `data` the data folder.

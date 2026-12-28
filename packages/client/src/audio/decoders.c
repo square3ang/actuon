@@ -5,6 +5,31 @@
 // Included, not listed in package.blood: a listed source has to be inside its package.
 #include "../../../../third_party/impl.c"
 
+typedef float StereoPair __attribute__((vector_size(16)));
+
+void actuon_resample(const float *src, uint64_t frames, uint32_t ch, double ratio, float *out, uint64_t count) {
+    const uint64_t r = ch > 1;
+    for (uint64_t i = 0; i < count; i += 2) {
+        StereoPair x[4], t;
+        for (unsigned j = 0; j < 2; j++) {
+            double pos = (i + j) * ratio;
+            uint64_t p = pos < frames ? (uint64_t)pos : frames - 1;
+            t[j * 2] = t[j * 2 + 1] = (float)(pos - p);
+            for (unsigned k = 0; k < 4; k++) {
+                uint64_t at = p + k ? p + k - 1 : 0;
+                const float *v = src + (at < frames ? at : frames - 1) * ch;
+                x[k][j * 2] = v[0];
+                x[k][j * 2 + 1] = v[r];
+            }
+        }
+        StereoPair a = -0.5f * x[0] + 1.5f * x[1] - 1.5f * x[2] + 0.5f * x[3];
+        StereoPair b = x[0] - 2.5f * x[1] + 2.0f * x[2] - 0.5f * x[3];
+        StereoPair c = -0.5f * x[0] + 0.5f * x[2];
+        StereoPair y = ((a * t + b) * t + c) * t + x[1];
+        memcpy(out + 2 * i, &y, i + 1 < count ? sizeof y : 2 * sizeof(float));
+    }
+}
+
 typedef struct {
     char kind;
     uint32_t channels;

@@ -82,5 +82,17 @@
     "license": "CC0-1.0",
     "url": "https://raw.githubusercontent.com/sonic-pi-net/sonic-pi/f4f8103265c6b670347ba3ea30ac511793911edb/etc/samples/sn_dolf.flac",
     "sha256": "88d04c0cf427f1af163479edb9d6477b95d0db0a790633cb87bbd3f3430207c7"
+  },
+  {
+    "file": "switch16.wav",
+    "license": "CC0-1.0",
+    "url": "https://opengameart.org/sites/default/files/UI_SFX_Set.zip",
+    "sha256": "efad5da6089098c5d790be52fb6542b662ee9d85050eaedf9f586d70377169b7"
+  },
+  {
+    "file": "switch17.wav",
+    "license": "CC0-1.0",
+    "url": "https://opengameart.org/sites/default/files/UI_SFX_Set.zip",
+    "sha256": "9403ad431c23b005c6ed656e48258262b2e453c7f52d80ef722d9871edc691e4"
   }
 ]

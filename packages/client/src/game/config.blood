@@ -222,27 +222,28 @@ pub struct Assists {
     pub mark_note: bool = false
     pub bpm_guide: bool = false
     pub no_mine: bool = false
+    pub auto_scratch: bool = false
 }
 
-pub const ASSIST_NAMES: [str; 7] = ["EXPAND JUDGE", "CONSTANT", "JUDGE AREA", "LEGACY NOTE", "MARK NOTE", "BPM GUIDE", "NO MINE"]
+pub const ASSIST_NAMES: [str; 8] = ["EXPAND JUDGE", "CONSTANT", "JUDGE AREA", "LEGACY NOTE", "MARK NOTE", "BPM GUIDE", "NO MINE", "AUTO SCRATCH"]
 
 /// In the order of `ASSIST_NAMES`.
-pub fn Assists.flags(a: Assists) -> [bool; 7] {
-    [a.expand_judge, a.constant, a.judge_area, a.legacy, a.mark_note, a.bpm_guide, a.no_mine]
+pub fn Assists.flags(a: Assists) -> [bool; 8] {
+    [a.expand_judge, a.constant, a.judge_area, a.legacy, a.mark_note, a.bpm_guide, a.no_mine, a.auto_scratch]
 }
 
 /// `at` is an index into `ASSIST_NAMES`.
 pub fn Assists.toggle(mut a: Assists, at: u64) {
     let f = a.flags()
     f[at] = !f[at]
-    a = Assists { expand_judge: f[0], constant: f[1], judge_area: f[2], legacy: f[3], mark_note: f[4], bpm_guide: f[5], no_mine: f[6] }
+    a = Assists { expand_judge: f[0], constant: f[1], judge_area: f[2], legacy: f[3], mark_note: f[4], bpm_guide: f[5], no_mine: f[6], auto_scratch: f[7] }
 }
 
 @derive(Copy, Eq, Show)
 pub struct Assist { pub battle: bool = false, pub auto_scratch: bool = false, pub picked: Assists = Assists {} }
 
 /// Changes the notes or their judging: beatoraja's ASSIST rather than LIGHT ASSIST.
-pub fn Assist.judging(a: Assist) -> bool { a.battle || a.picked.legacy || a.picked.no_mine || a.picked.expand_judge }
+pub fn Assist.judging(a: Assist) -> bool { a.battle || a.auto_scratch || a.picked.legacy || a.picked.no_mine || a.picked.expand_judge }
 
 /// The rest only draw aids: they judge nothing differently, but beatoraja counts them as assists too.
 pub fn Assist.is_any(a: Assist) -> bool {
@@ -251,7 +252,7 @@ pub fn Assist.is_any(a: Assist) -> bool {
 
 pub fn Config.assist_of(cfg: Config) -> Assist {
     let double = actuon_core.Double.of(cfg.double_option.to_u64())
-    Assist { battle: double is .Battle | .BattleAutoScratch, auto_scratch: double is .BattleAutoScratch, picked: cfg.assist }
+    Assist { battle: double is .Battle | .BattleAutoScratch, auto_scratch: double is .BattleAutoScratch || cfg.assist.auto_scratch, picked: cfg.assist }
 }
 
 fn or_default(v: u32, fallback: u32, lo: u32, hi: u32) -> u32 { if v == 0 { fallback } else { std.num.clamp(v, lo, hi) } }

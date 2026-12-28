@@ -8,9 +8,9 @@ shareable extern service Pa {
     fn device(dev: i32, mut api: i32) -> u64 = "actuon_pa_device";
     fn default_of(api: i32) -> i32 = "actuon_pa_default_of";
     fn open(dev: i32, api: i32, rate: u32, frames: u32, exclusive: i32, mut latency: f64) -> u64 = "actuon_pa_open";
-    fn write(stream: u64, @ptr buf: [f32], frames: std.ffi.CULong) -> i32 = "Pa_WriteStream";
-    fn stop(stream: u64) -> i32 = "Pa_StopStream";
-    fn close(stream: u64) -> i32 = "Pa_CloseStream";
+    fn wait(stream: u64) -> bool = "actuon_pa_wait";
+    fn submit(stream: u64, @ptr buf: [f32], frames: std.ffi.CULong) = "actuon_pa_submit";
+    fn close(stream: u64) = "actuon_pa_close";
     fn loopback(@ptr mut ms: [f64], @ptr mut reported: [f64]) -> i32 = "actuon_pa_loopback";
 }
 
@@ -29,7 +29,6 @@ fn device_key(os: std.os.Os, api: i32, name: str) -> str {
     "$label: $name"
 }
 
-// shortcut: blocking writes, where the Zig build mixed in PortAudio's callback; go back to one if a 32-64 frame buffer crackles on Windows or macOS.
 @derive(Copy)
 pub struct Out { stream: u64, pub lead_us: i64 }
 
@@ -74,13 +73,11 @@ fn devices() -> Vec<Device> needs { Pa, actuon_client.fs.Libc } {
 
 pub fn output_names() -> Vec<str> needs { Pa, actuon_client.fs.Libc } { devices().map({ d => d.name.clone() }) }
 
-/// Waits until the device has room.
-pub fn Out.write(o: Out, buf: [f32]) needs { Pa } { let _ = Pa.write(o.stream, buf, std.ffi.CULong.from_u64(buf.len() / 2)) }
+pub fn Out.wait(o: Out) -> bool needs { Pa } { Pa.wait(o.stream) }
 
-pub fn Out.close(o: Out) needs { Pa } {
-    let _ = Pa.stop(o.stream)
-    let _ = Pa.close(o.stream)
-}
+pub fn Out.write(o: Out, buf: [f32]) needs { Pa } { Pa.submit(o.stream, buf, std.ffi.CULong.from_u64(buf.len() / 2)) }
+
+pub fn Out.close(o: Out) needs { Pa } { Pa.close(o.stream) }
 
 test "a device's name tells one API from another only on Windows" {
     assert device_key(.Windows, WASAPI, "Speakers") == "WASAPI: Speakers"

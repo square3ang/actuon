@@ -5,6 +5,8 @@ test "editor command lines" {
     assert cmd == .Some(Command { file: "a b.bms", measure: 12 })
     assert parse_args(["-S"]) == .Some(Command { stop: true })
     assert parse_args(["a.bms"]).is_none()
+    assert parse_args(["-P"]).is_none()
+    assert parse_args(["-P", "-N2147483648", "a.bms"]).is_none()
 }
 
 test "a command reaches the running instance once, and the heartbeat tells it is there" {

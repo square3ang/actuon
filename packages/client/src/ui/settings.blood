@@ -59,6 +59,7 @@ enum SettingsItem {
     AssistMarkNote,
     AssistBpmGuide,
     AssistNoMine,
+    AssistAutoScratch,
     Volume,
     KeyVolume,
     BgVolume,
@@ -115,7 +116,7 @@ fn SettingsItem.section(it: SettingsItem) -> SettingsSection {
         .AddRoot | .RemoveRoot | .OpenData => .Library,
         .AddTable | .UpdateTables | .TableList => .Tables,
         .Random | .Random2 | .DoubleOption | .Gauge | .GaugeAutoShift | .GasFloor | .HsFix | .HsAutoAdjust | .LnMode | .JudgeAlgorithm | .PaceTarget | .Constant | .JudgeAutoAdjust => .Play,
-        .AssistExpandJudge | .AssistConstant | .AssistJudgeArea | .AssistLegacy | .AssistMarkNote | .AssistBpmGuide | .AssistNoMine => .Assist,
+        .AssistExpandJudge | .AssistConstant | .AssistJudgeArea | .AssistLegacy | .AssistMarkNote | .AssistBpmGuide | .AssistNoMine | .AssistAutoScratch => .Assist,
         .Volume | .KeyVolume | .BgVolume | .BgmVolume | .BgmSet | .SfxVolume | .SoundSet | .AudioRate | .AudioFrames | .AudioDevice => .Audio,
         .Resolution | .Fullscreen | .Vsync | .FpsLimit | .Reflex | .Bga | .BgaUpscale | .Language => .Display,
         .Skin => .Skin,
@@ -126,7 +127,7 @@ fn SettingsItem.section(it: SettingsItem) -> SettingsSection {
     }
 }
 
-const SETTINGS_ITEMS: [SettingsItem; 75] = [
+const SETTINGS_ITEMS: [SettingsItem; 76] = [
     .AddRoot,
     .RemoveRoot,
     .OpenData,
@@ -153,6 +154,7 @@ const SETTINGS_ITEMS: [SettingsItem; 75] = [
     .AssistMarkNote,
     .AssistBpmGuide,
     .AssistNoMine,
+    .AssistAutoScratch,
     .Volume,
     .KeyVolume,
     .BgVolume,
@@ -238,6 +240,7 @@ fn SettingsItem.name(it: SettingsItem) -> str {
         .AssistMarkNote => "Mark note",
         .AssistBpmGuide => "BPM guide",
         .AssistNoMine => "No mine",
+        .AssistAutoScratch => "Auto scratch",
         .LaneCover => "Lane cover",
         .LaneCoverOn => "Show lane cover",
         .LiftOn => "Show lift",
@@ -312,6 +315,7 @@ fn SettingsItem.help(it: SettingsItem) -> str {
         .Constant => "Notes appear the green number's time before the line, whatever the BPM does.",
         .JudgeAutoAdjust => "After each play, moves the judge offset to centre that play's timing.",
         .AssistExpandJudge | .AssistLegacy | .AssistNoMine => "Changes the notes or their judging: a play with it keeps only an assist lamp.",
+        .AssistAutoScratch => "Plays the scratch lanes for you. A play with it keeps only an assist lamp.",
         .AssistConstant => "Notes scroll at one speed through BPM changes and stops. A play with it keeps only an assist lamp.",
         .AssistJudgeArea | .AssistMarkNote | .AssistBpmGuide => "A drawing aid. A play with it keeps only an assist lamp, as beatoraja counts it as an assist.",
         .LaneCover => "Covers the top of the lane. Page Up and Page Down change it during play.",

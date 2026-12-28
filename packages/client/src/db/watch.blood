@@ -1,7 +1,9 @@
-// shortcut: only Linux reports changes; elsewhere every scan reads each chart's time, port FSEvents and ReadDirectoryChangesW when those builds ship.
 namespace actuon_client.db
 
 shareable extern service Mounts {
+    fn open_tree(@ptr path: [u8]) -> u64 = "actuon_tree_open";
+    fn changed(handle: u64) -> bool = "actuon_tree_changed";
+    fn close_tree(handle: u64) = "actuon_tree_close";
     fn statfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 = "statfs";
 }
 
@@ -28,6 +30,7 @@ pub struct Watch {
     reals: Set<str>
     paths: Map<i32, str>
     roots: Vec<str>
+    trees: Vec<u64> = []
     lost: bool
     /// Set once the system runs out of watches: retrying would cost a full pass every time.
     off: bool
@@ -38,7 +41,7 @@ pub fn Watch.new() -> Watch {
     Watch { dirs: Map.new(), reals: Set.new(), paths: Map.new(), roots: [], lost: true, off: false, handles: .None }
 }
 
-pub fn Watch.close(mut w: Watch) needs { std.sys.Fs } {
+pub fn Watch.close(mut w: Watch) needs { std.sys.Fs, Mounts } {
     w.clear()
     if w.handles is .Some(h) { std.sys.pal_watch_linux_close(h.ifd, h.ep) }
     w.handles = .None
@@ -47,9 +50,11 @@ pub fn Watch.close(mut w: Watch) needs { std.sys.Fs } {
 
 /// Changed folders, each true when the folder itself went, as its name may come back as another folder.
 /// `.None` when this scan must read every chart's time.
-fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs { std.sys.Fs } {
+fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs { std.sys.Fs, Mounts } {
     if !w.lost && w.roots == roots {
-        if w.drain() is .Some(dirty) { return .Some(dirty) }
+        if std.os.linux() {
+            if w.drain() is .Some(dirty) { return .Some(dirty) }
+        } else if !w.trees.any({ h => Mounts.changed(h) }) { return .Some(Map.new()) }
     }
     w.clear()
     w.roots = roots.clone()
@@ -57,8 +62,15 @@ fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs 
     .None
 }
 
-fn Watch.start(mut w: Watch) -> bool needs { std.sys.Fs } {
-    if !std.os.linux() { return false }
+fn Watch.start(mut w: Watch) -> bool needs { std.sys.Fs, Mounts } {
+    if !std.os.linux() {
+        for root in w.roots {
+            let h = Mounts.open_tree(actuon_client.fs.c_bytes(root))
+            if h == 0 { w.clear(); return false }
+            w.trees.push(h)
+        }
+        return true
+    }
     if w.handles is .None { w.handles = (try std.sys.pal_watch_linux_open()).ok() }
     w.handles.is_some()
 }
@@ -69,7 +81,7 @@ fn Watch.ep(w: Watch) -> i32 { if w.handles is .Some(h) { h.ep } else { -1 } }
 
 /// Before the folder is listed, so a change made during the listing still shows next time.
 fn Watch.add(mut w: Watch, path: str, real: str) needs { std.sys.Fs, std.sys.Stdio, Mounts } {
-    if w.lost { return }
+    if w.lost || !std.os.linux() { return }
     // A folder nobody watches could change unnoticed, as on a network drive or an unplugged one.
     if on_remote_fs(path) {
         w.lost = true
@@ -113,7 +125,9 @@ fn Watch.drop_tree(mut w: Watch, path: str) needs { std.sys.Fs } {
     }
 }
 
-fn Watch.clear(mut w: Watch) needs { std.sys.Fs } {
+fn Watch.clear(mut w: Watch) needs { std.sys.Fs, Mounts } {
+    for h in w.trees { Mounts.close_tree(h) }
+    w.trees.clear()
     for folder in w.dirs.values_view() { std.sys.pal_watch_linux_rm_watch(w.fd(), folder.wd) }
     w.dirs.clear()
     w.paths.clear()

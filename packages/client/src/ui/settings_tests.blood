@@ -2,7 +2,7 @@ namespace actuon_client.ui
 
 test "settings rail and rows follow the original order" {
     let titles = ["Library", "Tables", "Play", "Assist", "Audio", "Display", "Skin", "Timing", "Scores", "Online", "Controls"]
-    let counts = [3u64,3,13,7,10,8,1,9,2,9,10]
+    let counts = [3u64,3,13,8,10,8,1,9,2,9,10]
     let at = 0u64
     for i in 0..titles.len() {
         assert SETTINGS_SECTIONS[i].title() == titles[i]

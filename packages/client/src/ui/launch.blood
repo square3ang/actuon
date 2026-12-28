@@ -1,0 +1,127 @@
+namespace actuon_client.ui
+
+fn network_command(args: [str], data: str) -> u8 needs { Runtime } {
+    let cmd = args[0]
+    let login = cmd is "ir-register" | "ir-login"
+    if args.len() != (if login { 3 } else { 2 }) || args[1].is_empty() { return 2 }
+    if cmd == "fetch-table" {
+        let db = actuon_client.db.open_main(data) ?? return 1
+        defer db.close()
+        let result = actuon_client.table.fetch(db, args[1]) ?? return 1
+        std.sys.Stdio.write_out("${result.songs} songs, ${result.courses} courses\n") ?? return 1
+        return 0
+    }
+    let loaded = actuon_client.config.load(data)
+    if cmd == "fetch-chart" {
+        if loaded.cfg.roots.is_empty() { return 1 }
+        let url = actuon_client.download.expand(loaded.cfg.download_url, args[1])
+        let job = actuon_client.download.Job.new(url, url, loaded.cfg.roots[0], args[1]) ?? return 2
+        job.run()
+        return if job.state.load(.Acquire) == actuon_client.download.DONE { 0 } else { 1 }
+    }
+    if cmd == "ir-rival" {
+        if loaded.cfg.ir_token.is_empty() || args[1] is "." | ".." { return 1 }
+        let server = actuon_client.ir.Server { base: loaded.cfg.ir_url, token: loaded.cfg.ir_token }
+        let status = actuon_client.ir.add_rival(server, args[1]) ?? return 1
+        return if status / 100 == 2 { 0 } else { 1 }
+    }
+    let url = args[1].clone()
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    if actuon_client.web.url_host(url).is_none() || actuon_client.web.sends_in_clear(url) {
+        std.sys.Stdio.eprintln("An IR on the internet needs https://")
+        return 2
+    }
+    if actuon_client.editor.other_instance_running(data, Window.wall_seconds()) {
+        std.sys.Stdio.eprintln("Quit actuon first to avoid overwriting the saved token.")
+        return 1
+    }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 1024 {
+        let n = std.sys.Stdio.read_in_max(mut bytes, 1024 - bytes.len()) ?? return 1
+        if n == 0 || bytes.byte(bytes.len() - 1) == 10 { break }
+    }
+    let text = bytes.to_str() ?? return 2
+    let password = if text.ends_with("\r\n") { text[..text.len() - 2].clone() } else if text.ends_with("\n") { text[..text.len() - 1].clone() } else { return 2 }
+    if password.is_empty() || password.contains("\n") { return 2 }
+    let reply = actuon_client.ir.account(url, args[2], password, if cmd == "ir-login" { .Login } else { .Register }) ?? return 1
+    loaded.cfg.ir_token = reply.token ?? return 1
+    loaded.cfg.ir_url = url
+    actuon_client.config.save(data, loaded.file, loaded.cfg) ?? return 1
+    std.sys.Stdio.write_out("logged in as ${args[2]}; token saved\n") ?? ()
+    0
+}
+
+struct Launch {
+    path: str = ""
+    replay: str = ""
+    autoplay: bool = false
+    silent: bool = false
+    decide: bool = false
+    start_us: i64 = 0
+    shot: str = ""
+    after_ms: u64 = 3000
+    keys: Vec<str> = []
+}
+
+fn launch_options(args: [str]) -> Option<Launch> {
+    let opts = Launch {}
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--auto" => opts.autoplay = true,
+            "--null-audio" => opts.silent = true,
+            "--decide" => opts.decide = true,
+            "--shot" | "--replay" | "--shot-after-ms" | "--shot-keys" | "--from-ms" => {
+                if i == args.len() || args[i].is_empty() { return .None }
+                let value = args[i]
+                i += 1
+                match arg {
+                    "--shot" => opts.shot = value.clone(),
+                    "--replay" => opts.replay = value.clone(),
+                    "--shot-after-ms" => opts.after_ms = std.num.parse_u64(value) ?? return .None,
+                    "--shot-keys" => for key in value.split(",") { opts.keys.push(key.clone()) },
+                    _ => {
+                        let ms = std.num.parse_i64(value) ?? return .None
+                        if ms < 0 || ms > 9_223_372_036_854_775 { return .None }
+                        opts.start_us = ms * 1000
+                    },
+                }
+            },
+            _ => {
+                if arg.starts_with("-") || !opts.path.is_empty() { return .None }
+                opts.path = arg.clone()
+            },
+        }
+    }
+    if opts.path.is_empty() && !opts.replay.is_empty() { return .None }
+    if opts.shot.is_empty() && !opts.keys.is_empty() { return .None }
+    .Some(opts)
+}
+
+fn App.launch_chart(mut a: App) -> bool needs { Ui } {
+    let p = actuon_client.session.Params {
+        path: a.launch.path.clone(), autoplay: a.launch.autoplay, start_us: a.launch.start_us,
+        rec: a.cfg.play_options(0),
+    }
+    if !a.launch.replay.is_empty() {
+        let bytes = std.sys.Fs.read_regular_bounded(a.launch.replay, 1 << 28) ?? return false
+        let r = actuon_core.decode_replay(bytes) ?? return false
+        p.rec = r.clone()
+        p.replay = .Some(r)
+        p.autoplay = false
+    }
+    a.exit_after_play = a.launch.shot.is_empty()
+    a.start_play(Start { params: p, decide: a.launch.decide, record: a.exit_after_play })
+    true
+}
+
+test "launch options reject incomplete or overflowing values" {
+    assert launch_options(["--replay", "x"]).is_none()
+    assert launch_options(["--shot"]).is_none()
+    assert launch_options(["--from-ms", "9223372036854775807"]).is_none()
+    assert launch_options(["--unknown"]).is_none()
+    let opts = launch_options(["x.bms", "--auto", "--from-ms", "42", "--shot", "a.bmp", "--shot-keys", "F10,Down"])
+    assert opts is .Some(o) && o.autoplay && o.start_us == 42000 && o.keys.len() == 2
+}

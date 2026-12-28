@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
+#include <SDL3/SDL.h>
 #ifdef _WIN32
 #include <pa_win_wasapi.h>
 #endif
@@ -23,7 +25,46 @@ int32_t actuon_pa_default_of(int32_t api) {
     return info ? info->defaultOutputDevice : -1;
 }
 
-// A started stream written to with Pa_WriteStream, or NULL.
+typedef struct {
+    PaStream *stream;
+    SDL_Semaphore *room;
+    SDL_AtomicInt ready;
+    uint32_t frames;
+    float samples[];
+} Output;
+
+// The driver thread cannot enter Blood or wait for the mixer.
+static int render(const void *in, void *out, unsigned long frames, const PaStreamCallbackTimeInfo *time,
+                  PaStreamCallbackFlags flags, void *data) {
+    (void)in; (void)time; (void)flags;
+    Output *o = data;
+    size_t bytes = frames * 2 * sizeof(float);
+    if (frames != o->frames || !SDL_GetAtomicInt(&o->ready)) {
+        memset(out, 0, bytes);
+        return frames == o->frames ? paContinue : paAbort;
+    }
+    memcpy(out, o->samples, bytes);
+    SDL_SetAtomicInt(&o->ready, 0);
+    SDL_SignalSemaphore(o->room);
+    return paContinue;
+}
+
+bool actuon_pa_wait(Output *o) {
+    return SDL_WaitSemaphoreTimeout(o->room, 1000) && Pa_IsStreamActive(o->stream) == 1;
+}
+
+void actuon_pa_submit(Output *o, const float *samples, unsigned long frames) {
+    if (frames != o->frames) return;
+    memcpy(o->samples, samples, frames * 2 * sizeof(float));
+    SDL_SetAtomicInt(&o->ready, 1);
+}
+
+void actuon_pa_close(Output *o) {
+    if (o->stream) Pa_CloseStream(o->stream);
+    if (o->room) SDL_DestroySemaphore(o->room);
+    free(o);
+}
+
 void *actuon_pa_open(int32_t dev, int32_t api, uint32_t rate, uint32_t frames, int32_t exclusive, double *latency) {
     const PaDeviceInfo *info = Pa_GetDeviceInfo(dev);
     if (!info) return NULL;
@@ -45,15 +86,23 @@ void *actuon_pa_open(int32_t dev, int32_t api, uint32_t rate, uint32_t frames, i
     (void)api;
     if (exclusive) return NULL;
 #endif
+    Output *o = calloc(1, sizeof *o + frames * 2ull * sizeof(float));
+    if (!o) return NULL;
+    o->frames = frames;
+    o->room = SDL_CreateSemaphore(1);
     PaStream *stream = NULL;
-    if (Pa_OpenStream(&stream, NULL, &out, rate, frames, paClipOff | paDitherOff, NULL, NULL) != paNoError) return NULL;
-    const PaStreamInfo *opened = Pa_GetStreamInfo(stream);
-    *latency = opened ? opened->outputLatency : 0;
-    if (Pa_StartStream(stream) != paNoError) {
-        Pa_CloseStream(stream);
+    if (!o->room || Pa_OpenStream(&stream, NULL, &out, rate, frames, paClipOff | paDitherOff, render, o) != paNoError) {
+        actuon_pa_close(o);
         return NULL;
     }
-    return stream;
+    o->stream = stream;
+    const PaStreamInfo *opened = Pa_GetStreamInfo(stream);
+    *latency = (opened ? opened->outputLatency : 0) + (double)frames / rate;
+    if (Pa_StartStream(stream) != paNoError) {
+        actuon_pa_close(o);
+        return NULL;
+    }
+    return o;
 }
 
 #define LOOP_RATE 48000

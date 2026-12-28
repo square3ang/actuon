@@ -36,6 +36,8 @@ test "each assist name has its flag, in beatoraja's order" {
     let guide = Assist { picked: Assists { bpm_guide: true } }
     assert guide.is_any()
     assert !guide.judging()
+    let auto = Config { assist: Assists { auto_scratch: true } }.assist_of()
+    assert auto.auto_scratch && auto.is_any() && auto.judging()
 }
 
 test "a slot overrides the default skin, and can ask for the built-in look" {

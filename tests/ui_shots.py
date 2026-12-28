@@ -23,7 +23,8 @@ SCREENS = {
     "select_search": (["F6"], [], EXACT),
     "select_quit": (["Escape"], [], EXACT),
     "select_courses": (["Up", "Return"], [], EXACT),
-    "select_ir": (["F9"], [], EXACT),
+    "select_ir": (["Return", "Return", "Down", "F9"], [], EXACT),
+    "practice": (["Return", "Return", "Down", "P"], [], EXACT),
     "settings_tabs": (tab(0), [], EXACT),
     "settings_library": (tab(0, "Return"), [], EXACT),
     "settings_tables": (tab(1, "Return"), [], EXACT),
@@ -58,7 +59,7 @@ def render(name):
         cfg = os.path.join(data, "actuon", "actuon")
         os.makedirs(cfg)
         with open(os.path.join(cfg, "config.json"), "w") as f:
-            json.dump({"roots": [os.path.join(root, "tests/charts")], "tables": [], **(SIGNED_IN if name.startswith("versus") else {})}, f)
+            json.dump({"roots": [os.path.join(root, "tests/charts")], "tables": [], "ir_url": SIGNED_IN["ir_url"], **(SIGNED_IN if name.startswith("versus") else {})}, f)
         # xvfb-run -a races when several start at once, so each screen gets its own display.
         display = str(100 + list(SCREENS).index(name))
         cmd = ["xvfb-run", "-n", display, "-s", "-screen 0 1280x720x24", binary, *args, "--null-audio", "--shot", path, "--shot-after-ms", str(wait)]
