@@ -80,6 +80,27 @@ test "runtime releases queued rooms and downloads on leave and shutdown" {
     }
 }
 
+test "retry rerolls the layout only when a random option is on" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        a.load.start.params.rec = actuon_core.Replay { seed: 42 }
+        assert !a.can_reroll() && a.retry_start(true).params.rec.seed == 42
+        a.load.start.params.rec = actuon_core.Replay { seed: 42, random: .Mirror, random2: .Mirror }
+        assert !a.can_reroll() && a.retry_start(true).params.rec.seed == 42
+        a.load.start.params.rec.random2 = .Random
+        assert a.can_reroll()
+        a.load.start.params.rec = actuon_core.Replay { seed: 42, random: .Random }
+        a.load.start.params.selected_random = .Some([1])
+        assert a.can_reroll() && a.retry_start(false).params.rec.seed == 42
+        let fresh = a.retry_start(true)
+        assert fresh.params.rec.seed != 42 && fresh.params.selected_random == .Some([1])
+        a.load.start.params.replay = .Some(actuon_core.Replay { seed: 42, random: .Random })
+        assert !a.can_reroll() && a.retry_start(true).params.rec.seed == 42
+    }
+}
+
 test "chart worker publishes skin state before sounds and joins on close" {
     provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
         let j = Jobs.new()

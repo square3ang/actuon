@@ -4,7 +4,7 @@ namespace actuon_client.ui
 const COUNT_MS: u64 = 3000
 
 @derive(Copy, Eq, Show)
-enum PauseAction { Resume, Retry, Quit }
+enum PauseAction { Resume, Retry, RetryNew, Quit }
 
 struct PauseState {
     open: bool = false
@@ -23,14 +23,19 @@ fn App.open_pause(mut a: App) needs { Ticks } {
 
 /// A course's retry would lose the stages before this one, and a versus round's would be a second try.
 fn App.pause_actions(a: App) -> Vec<PauseAction> {
-    if a.course.is_none() && !a.versus.in_round { [.Resume, .Retry, .Quit] } else { [.Resume, .Quit] }
+    if a.course.is_none() && !a.versus.in_round {
+        if a.can_reroll() { return [.Resume, .Retry, .RetryNew, .Quit] }
+        return [.Resume, .Retry, .Quit]
+    }
+    [.Resume, .Quit]
 }
 
 fn App.pause_do(mut a: App, act: PauseAction) needs { Ticks } {
     a.sfx(if act == .Quit { .Back } else { .Confirm })
     match act {
         .Resume => a.pause.closing_at = .Some(Ticks.ms()),
-        .Retry => a.retrying = true,
+        .Retry => { a.retrying = true; a.retry_reroll = false },
+        .RetryNew => { a.retrying = true; a.retry_reroll = true },
         .Quit => a.ending = .Some(false),
     }
 }
@@ -121,6 +126,7 @@ fn App.draw_pause(mut a: App) needs { Ui } {
         let label = match actions[i] {
             .Resume => a.g.tr("RESUME"),
             .Retry => a.g.tr("RETRY"),
+            .RetryNew => a.g.tr("RETRY (NEW LAYOUT)"),
             .Quit => a.g.tr("QUIT"),
         }
         a.g.text_centered(label, cx, ry + 15.0 * u, a.g.scaled(20.0), if on { INK } else { WHITE })

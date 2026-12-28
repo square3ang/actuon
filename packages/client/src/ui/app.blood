@@ -95,6 +95,7 @@ struct App {
     /// The play ends after this frame: true when it was left as finished.
     ending: Option<bool> = .None
     retrying: bool = false
+    retry_reroll: bool = false
     exit_after_play: bool = false
     wishes: Vec<Wish> = []
     tones: Vec<Tone> = []
@@ -183,6 +184,21 @@ fn App.is_autoplay(a: App) -> bool { if a.view is .Some(v) { v.params.autoplay }
 /// Past the last note there is nothing left to play for, and leaving keeps the clear.
 fn App.can_skip(a: App) -> bool {
     if a.view is .Some(v) { v.params.practice is .None && a.now.snap.time_us > v.chart.last_note_us + 1_000_000 } else { false }
+}
+
+fn App.can_reroll(a: App) -> bool {
+    let p = a.load.start.params
+    p.replay is .None && ((p.rec.random != .Off && p.rec.random != .Mirror) ||
+        (p.rec.random2 != .Off && p.rec.random2 != .Mirror))
+}
+
+/// A reroll draws a new seed; otherwise the layout stays as it was.
+fn App.retry_start(mut a: App, reroll: bool) -> Start needs { Ui } {
+    let start = a.load.start.clone()
+    if reroll && a.can_reroll() {
+        start.params.rec.seed = Ticks.ns()
+    }
+    start
 }
 
 fn App.start_play(mut a: App, move start: Start) needs { Ui } {

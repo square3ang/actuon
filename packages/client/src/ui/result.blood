@@ -369,7 +369,12 @@ fn App.draw_result_actions(mut a: App) needs { Ui } {
 
     let retry = a.g.tr("Play again")
     let rw = a.g.measure(retry, s16) + 80.0 * u
-    if a.res.timing.hits > 0 { a.draw_timing(pad + rw + 24.0 * u, y - 6.0 * u, x - pad - rw - 48.0 * u, 66.0 * u) }
+    let reroll = a.can_retry() && a.can_reroll()
+    let new_label = a.g.tr("New layout")
+    let nw = a.g.measure(new_label, s16) + 48.0 * u
+    let gap = 12.0 * u
+    let left = pad + rw + (if reroll { gap + nw } else { 0.0 })
+    if a.res.timing.hits > 0 { a.draw_timing(left + 24.0 * u, y - 6.0 * u, x - pad - left - 48.0 * u, 66.0 * u) }
     if !a.can_retry() { return }
     a.g.round(pad, y, rw, h, h / 2.0, if a.g.hit(pad, y, rw, h) { RULE } else { SLAB })
     a.g.text(retry, pad + 56.0 * u, y + 16.0 * u, s16, WHITE)
@@ -377,7 +382,13 @@ fn App.draw_result_actions(mut a: App) needs { Ui } {
     a.g.ring(cx, cy, 9.0 * u, 2.0 * u, -2.85, 2.48, WHITE)
     a.g.stroke(cx - 8.0 * u, cy - 10.0 * u, cx - 8.0 * u, cy - 2.0 * u, 2.0 * u, WHITE)
     a.g.stroke(cx - 8.0 * u, cy - 2.0 * u, cx, cy - 2.0 * u, 2.0 * u, WHITE)
-    if a.g.click_in(pad, y, rw, h) { a.key_result(KEY_R) }
+    if a.g.click_in(pad, y, rw, h) { a.result_retry(false) }
+    if reroll {
+        let nx = pad + rw + gap
+        a.g.round(nx, y, nw, h, h / 2.0, if a.g.hit(nx, y, nw, h) { HOVER } else { RULE })
+        a.g.text_centered(new_label, nx + nw / 2.0, y + 16.0 * u, s16, WHITE)
+        if a.g.click_in(nx, y, nw, h) { a.result_retry(true) }
+    }
 }
 
 fn App.draw_result(mut a: App) needs { Ui } {
@@ -401,10 +412,14 @@ fn App.draw_result(mut a: App) needs { Ui } {
     a.draw_result_actions()
 }
 
+fn App.result_retry(mut a: App, reroll: bool) needs { Ui } {
+    a.sfx(.Confirm)
+    a.start_play(a.retry_start(reroll))
+}
+
 fn App.key_result(mut a: App, sc: u32) needs { Ui } {
     if sc == KEY_R && a.can_retry() {
-        a.sfx(.Confirm)
-        return a.start_play(a.load.start.clone())
+        return a.result_retry((Window.mods() & KMOD_SHIFT) != 0)
     }
     if sc == KEY_RETURN || sc == KEY_ESCAPE || sc == KEY_SPACE {
         if a.res.leave_at != 0 { return }
