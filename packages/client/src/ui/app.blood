@@ -203,7 +203,8 @@ fn App.can_reroll(a: App) -> bool {
 fn App.retry_start(mut a: App, reroll: bool) -> Start needs { Ui } {
     let start = a.load.start.clone()
     if reroll && a.can_reroll() {
-        start.params.rec.seed = Ticks.ns()
+        let seed = Ticks.ns()
+        start.params.rec.seed = if seed == start.params.rec.seed { seed ^ 1 } else { seed }
     }
     start
 }
