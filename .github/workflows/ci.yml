@@ -19,6 +19,18 @@ jobs:
             sdl3 sdl3_ttf alsa-lib vulkan-headers vulkan-icd-loader curl ffmpeg \
             python rclone nodejs base-devel
       - uses: actions/checkout@v4
+      - &update-key
+        name: Embed release verification key
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          KEY: ${{ vars.ACTUON_UPDATE_KEY }}
+        run: |
+          [[ $KEY =~ ^[[:xdigit:]]{64}$ ]] || exit 1
+          file=packages/client/src/ui/runtime.blood
+          bytes=$(echo "$KEY" | sed -E 's/(..)/0x\1, /g')
+          sed -i "/^const BUILD:/s/key: .None/key: .Some([${bytes%, }])/" "$file"
+          grep -F "key: .Some([${bytes%, }])" "$file"
       - &install-blood
         name: Install Blood toolchain
         run: |
@@ -64,6 +76,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm git clang lld llvm cmake p7zip zip zstd xz curl python base-devel
       - uses: actions/checkout@v4
+      - *update-key
       - *install-blood
       - *blood-cache
       - uses: actions/cache@v4
@@ -112,6 +125,7 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.eol lf
       - uses: actions/checkout@v4
+      - *update-key
         with:
           lfs: false
       - uses: actions/cache@v4
@@ -156,7 +170,9 @@ jobs:
             staging-windows/assets/fonts/
           cp assets/brand/logo.png assets/brand/icon.png staging-windows/assets/brand/
           python packaging/bundle.py staging-windows/actuon.exe "$DEPS_UNIX/bin" staging-windows
-          (cd staging-windows && 7z a -tzip ../release-windows/actuon-windows.zip .)
+          mv staging-windows actuon-windows
+          7z a -tzip release-windows/actuon-windows.zip actuon-windows
+          7z l -slt release-windows/actuon-windows.zip | tr -d '\r' | tr '\\' '/' | grep -Fx 'Path = actuon-windows/actuon.exe'
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: release-windows/, if-no-files-found: error }
   release:
