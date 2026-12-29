@@ -1,7 +1,0 @@
-#!/bin/sh
-# cc-rs passes Rust's target triple, which zig cc cannot read, so zig's own goes instead.
-for arg; do
-	shift
-	case $arg in --target=*) ;; *) set -- "$@" "$arg" ;; esac
-done
-exec zig cc -target x86_64-linux-musl "$@"

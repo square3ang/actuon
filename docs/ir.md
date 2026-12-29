@@ -1,6 +1,6 @@
 # Internet ranking server
 
-`server/` is a self-hosted IR in Rust. It accepts a replay, re-simulates it with the same Zig core through FFI in a child
+`packages/server/` is a self-hosted IR in Blood. It accepts a replay, re-simulates it with the client's core in a child
 process with a 30 s limit, and stores the score it computes itself, not one the client claims.
 
 Each score comes with its chart: `POST /scores/SHA?format=N&chart=LEN`, whose body is the chart's LEN bytes and then the
@@ -22,17 +22,18 @@ A PMS score is refused when reading the chart as BMS finds more notes, because P
 To run it by hand:
 
 ```sh
-zig build core -Doptimize=ReleaseSafe
-cd server && cargo build --release
-./target/release/actuon-ir 127.0.0.1:8730 ir-data
+blood pkg fetch
+blood build actuon_server.main --release -o actuon-ir
+./actuon-ir 127.0.0.1:8730 ir-data
 ```
 
 Run one instance on a local disk: WAL does not work over a network filesystem, and rooms live in the process. Login and
 registration attempts are counted in the database, so a restart keeps them. A database from an older server opens as it is.
 
 To install or update it on a Linux host over SSH, fill in `server/.env` from `server/.env.example`, then run
-`server/deploy.sh root@HOST`. It builds static binaries of the server and the web page here, which needs
-`rustup target add x86_64-unknown-linux-musl`. It copies them to `/opt/actuon/bin` and installs them as the systemd services
+`server/deploy.sh root@HOST` from Linux with Blood, Zig, curl, sha256sum, bsdtar, tar, file and SSH.
+The script verifies pinned musl and SQLite downloads and builds static x86-64 binaries locally.
+It copies them to `/opt/actuon/bin` and installs them as the systemd services
 `actuon-ir` and `actuon-web`. The data lives in `/var/lib/actuon`, and one backup runs to prove the bucket works. The host
 must be RHEL-like, such as Rocky Linux. A host set up by the old Docker deploy has its data moved out of the Podman volume
 once, and the volume is kept.
@@ -131,10 +132,11 @@ player's replay passes the usual check: `POST /scores/SHA?format=N&chart=LEN&roo
 
 ## Web page
 
-`web/` renders recent verified scores and each chart's ranking as plain HTML from this API, with no script in the browser. `GET /recent?limit=` (1 to 100, default 50) is the public feed behind it.
+`packages/web/` renders recent verified scores and each chart's ranking as plain HTML from this API, with no script in the browser. `GET /recent?limit=` (1 to 100, default 50) is the public feed behind it.
 
 ```sh
-web/target/release/actuon-web 127.0.0.1:8731 http://127.0.0.1:8730
+blood build actuon_web.main --release -o actuon-web
+./actuon-web 127.0.0.1:8731 http://127.0.0.1:8730
 ```
 
 The server names a chart each time it checks a score on it.

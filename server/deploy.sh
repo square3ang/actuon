@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: server/deploy.sh root@HOST (RHEL-like host; fill server/.env first; needs zig, cargo, rustup musl target)
+# Usage: server/deploy.sh root@HOST (RHEL-like host; fill server/.env first)
 set -eu
 target=${1:?usage: server/deploy.sh root@HOST}
 cd "$(dirname "$0")/.."
@@ -8,23 +8,42 @@ for key in RCLONE_CONFIG_BACKUP_ENDPOINT RCLONE_CONFIG_BACKUP_ACCESS_KEY_ID RCLO
 	grep -q "^$key=." server/.env 2>/dev/null || { echo "set $key in server/.env" >&2; exit 1; }
 done
 
-# Built here (a small host runs out of memory), static for any libc, baseline CPU to avoid SIGILL.
-musl=x86_64-unknown-linux-musl
-zig build core -Doptimize=ReleaseSafe -Dcpu=baseline -Dtarget=x86_64-linux-musl -p zig-out/musl
-export CC_x86_64_unknown_linux_musl="$PWD/server/musl-cc" AR_x86_64_unknown_linux_musl="zig ar"
-cargo build --release --locked --target $musl --manifest-path server/Cargo.toml
-cargo build --release --locked --target $musl --manifest-path web/Cargo.toml
-
 stage=$(mktemp -d)
-control=$(mktemp -d)
-ssh_shared() { ssh -o ControlMaster=auto -o "ControlPath=$control/ssh" -o ControlPersist=60 "$@"; }
-trap 'ssh -o "ControlPath=$control/ssh" -O exit "$target" 2>/dev/null || true; rm -rf "$control" "$stage"' EXIT
+trap 'rm -rf "$stage"' EXIT
+blood --frozen pkg fetch
+
+# Blood expects the Debian musl sysroot layout; the host's glibc is older than the build machine's.
+export BLOOD_MUSL_SYSROOT="$stage"
+(
+	cd "$stage"
+	curl -fsSL --retry 3 -o musl.deb https://deb.debian.org/debian/pool/main/m/musl/musl-dev_1.2.5-3.1~deb13u1_amd64.deb
+	curl -fsSL --retry 3 -o sqlite.zip https://sqlite.org/2025/sqlite-amalgamation-3500200.zip
+	sha256sum -c <<'SUMS'
+a3f7d47e452129bb65aae201d6c115abf4d5d3efb136b38b7c6b4fa03ec065e9  musl.deb
+387991de2834b5da2894119ff4173a9ea0779ea55ebcf53d9a40b24d1dc2484e  sqlite.zip
+SUMS
+	bsdtar -xf musl.deb data.tar.xz
+	bsdtar -xf data.tar.xz
+	bsdtar -xf sqlite.zip --strip-components 1 '*/sqlite3.c'
+	zig cc -target x86_64-linux-musl -mcpu=baseline -O2 -DSQLITE_OMIT_LOAD_EXTENSION -c sqlite3.c -o sqlite3.o
+	zig ar rcs usr/lib/x86_64-linux-musl/libsqlite3.a sqlite3.o
+)
 
 mkdir "$stage/bin"
-cp server/target/$musl/release/actuon-ir web/target/$musl/release/actuon-web server/backup/backup.sh "$stage/bin"
+blood --frozen build actuon_server.main --release --target x86_64-linux-musl -o "$stage/bin/actuon-ir"
+blood --frozen build actuon_web.main --release --target x86_64-linux-musl -o "$stage/bin/actuon-web"
+for binary in "$stage/bin/actuon-ir" "$stage/bin/actuon-web"; do
+	LC_ALL=C file -b "$binary" | grep -q 'ELF 64-bit .*x86-64.*statically linked' || {
+		echo "expected a static x86-64 binary: $binary" >&2
+		exit 1
+	}
+done
+cp server/backup/backup.sh "$stage/bin"
 cp -r server/systemd "$stage/systemd"
+ssh_shared() { ssh -o ControlMaster=auto -o "ControlPath=$stage/ssh" -o ControlPersist=60 "$@"; }
+trap 'ssh -o "ControlPath=$stage/ssh" -O exit "$target" 2>/dev/null || true; rm -rf "$stage"' EXIT
 ssh_shared "$target" 'mkdir -p /opt/actuon /etc/actuon'
-tar -czf - -C "$stage" bin systemd | ssh_shared "$target" 'tar -xzf - -C /opt/actuon'
+tar -czf - -C "$stage" bin systemd | ssh_shared "$target" 'tar --no-same-owner -xzf - -C /opt/actuon'
 # Through stdin: secrets on a command line would show in the process list.
 ssh_shared "$target" 'umask 077; cat >/etc/actuon/backup.env' <server/.env
 
