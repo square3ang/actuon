@@ -754,6 +754,15 @@ fn App.pick_setting(mut a: App, it: SettingsItem) needs { Window } {
 
 fn App.settings_picked(mut a: App, path: str) needs { Ui } {
     let it = std.mem.take(mut a.set.picker) ?? return
+    if path == "\n" {
+        a.set.editing = .Some(it)
+        a.start_text("")
+        return a.say("No file dialog available: type the path")
+    }
+    a.apply_picked(it, path)
+}
+
+fn App.apply_picked(mut a: App, it: SettingsItem, path: str) needs { Ui } {
     if path.is_empty() { return }
     match it {
         .AddRoot => {
@@ -832,7 +841,9 @@ fn App.commit_setting(mut a: App, it: SettingsItem) needs { Ui } {
         return
     }
     let v = raw.trim().clone()
+    if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone() }
     match it {
+        .AddRoot | .ImportBeatoraja | .ImportLr2 | .BgmSet | .SoundSet => return a.apply_picked(it, v),
         .Green => {
             let n = std.num.parse_u32(v) ?? { return a.say("Type a number from {d} to {d}", ["30", "2000"]) }
             a.cfg.green_ms = green_ms(n.to_i64())

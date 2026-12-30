@@ -203,8 +203,10 @@ test "LR2 song bars become the select list" {
 #BAR_CENTER,3
 #SRC_BAR_TITLE,1,0,0,0
 #DST_BAR_TITLE,1,0,99,2,720,34,0,255,255,255,255,1,1,0,0,0,0,1,0,0
+#SRC_BAR_TITLE,1,0,0,0
 #SRC_BAR_LEVEL,2,0,0,0,100,10,10,1,0,0,0,2,2
 #DST_BAR_LEVEL,2,0,21,8,30,24
+#SRC_BAR_LEVEL,2,0,0,0,100,10,10,1,0,0,0,2,2
 #SRC_BAR_LAMP,4,0,0,0,10,10,1,1,0,0
 #DST_BAR_LAMP,4,0,-5,-5,32,50"#)?
         assert skin.objects.len() == 2

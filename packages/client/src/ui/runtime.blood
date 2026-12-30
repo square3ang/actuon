@@ -13,10 +13,13 @@ pub fn run() -> u8 needs { Runtime, actuon_client.crash.Tty, actuon_client.input
         return 0
     }
     if !args.is_empty() && args[0] is "fetch-table" | "fetch-chart" | "ir-login" | "ir-register" | "ir-rival" {
-        return network_command(args, data)
+        let code = network_command(args, data)
+        if code == 2 { return usage() }
+        if code != 0 { std.sys.Stdio.eprintln("${args[0]} failed") }
+        return code
     }
     let command = actuon_client.editor.parse_args(args)
-    let launch = if command.is_some() { Launch {} } else { launch_options(args) ?? return 2 }
+    let launch = if command.is_some() { Launch {} } else { launch_options(args) ?? return usage() }
     if command is .Some(cmd) {
         if actuon_client.editor.other_instance_running(data, Window.wall_seconds()) {
             actuon_client.editor.send(data, cmd) ?? return 1
@@ -36,10 +39,13 @@ pub fn run() -> u8 needs { Runtime, actuon_client.crash.Tty, actuon_client.input
     let g = Gfx.open(win) ?? return 1
     g.lang = actuon_client.i18n.resolve(loaded.cfg.language)
     g.set_vsync(loaded.cfg.vsync)
+    g.set_reflex(loaded.cfg.reflex)
+    g.upscale_on = loaded.cfg.bga_upscale
     let a = App { data: data.clone(), db, g, cfg: loaded.cfg, cfg_file: loaded.file, launch }
     a.load_logo()
-    a.reload()
-    if crashed { a.show_notice(a.g.tr("The last run crashed: see crash-last.txt in the data folder")) }
+    if (try db.exec("DELETE FROM unparsed")) is .Err(err) { std.Log.warn("cannot retry unreadable charts: $err") }
+    a.set_ln_mode(a.cfg.ln_mode)
+    if crashed { a.sel.status = a.g.tr("The last run crashed: see crash-last.txt in the data folder") }
     match loaded.file {
         .SetAside => a.sel.status = a.g.tr("Settings could not be read: moved to config.json.bad"),
         .Stuck => a.sel.status = a.g.tr("Settings could not be read or moved: changes this run are not saved"),
@@ -60,18 +66,19 @@ pub fn run() -> u8 needs { Runtime, actuon_client.crash.Tty, actuon_client.input
         let audio = fork { e.run() }
         let previews = fork { preview.run(e) }
         let sounds = fork { player.run(e) }
+        let more_sounds = fork { player.run(e) }
         a.event_loop(e, preview, player)
         preview.stop()
         player.stop()
         std.tasks.Task.join_ok(move previews)
         std.tasks.Task.join_ok(move sounds)
+        std.tasks.Task.join_ok(move more_sounds)
         e.stop()
         std.tasks.Task.join_ok(move audio)
     }
     actuon_client.preview.Preview.close(move preview)
     actuon_client.skin_sound.Player.close(move player)
     actuon_client.engine.Engine.close(move e)
-    a.save_config()
     a.close_skin_preview()
     a.drop_view()
     a.drop_skins()
@@ -94,6 +101,10 @@ struct MenuAudio {
     music: Option<u64> = .None
     paths: Vec<Option<str>> = []
     select: Option<str> = .None
+    decide: Option<str> = .None
+    ready: Option<str> = .None
+    deciding: bool = false
+    result_slot: Option<u64> = .None
     playing: Option<u64> = .None
     slot: u64 = 0
 }
@@ -122,6 +133,10 @@ fn MenuAudio.refresh(mut m: MenuAudio, a: App, player: actuon_client.skin_sound.
     }
     m.select = a.find_sound("select", true)
     if m.select is .Some(p) { let _ = player.sound(p) }
+    m.decide = a.find_sound("decide", true)
+    if m.decide is .Some(p) { let _ = player.sound(p) }
+    m.ready = a.find_sound("playready", false)
+    if m.ready is .Some(p) { let _ = player.sound(p) }
 }
 
 /// In `tone_index` order.
@@ -154,7 +169,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.2.54", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.2.55", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -196,7 +211,7 @@ struct Online {
 fn Jobs.requests(j: Jobs, queue: std.sync.Channel<Request>, data: str) needs { actuon_client.ir.Access, actuon_client.update.Access, std.Log } {
     loop {
         let req = queue.recv() ?? return
-        if queue.is_closed() { return }
+        if queue.is_closed() && !(req is .Upload(_, _, _)) { continue }
         let reply = j.request(move req, data)
         let _ = j.answers.try_send(.Online(move reply))
     }
@@ -242,11 +257,7 @@ fn Jobs.request(j: Jobs, move req: Request, data: str) -> Reply needs { actuon_c
             let failed = 0u64
             for url in urls {
                 if j.transfers.is_closed() || std.tasks.scope_cancelled() { break }
-                let got: Option<actuon_client.table.Stored> = try actuon_client.table.fetch(db, url)
-                if got.is_none() {
-                    std.Log.error("table fetch failed: $url")
-                    failed += 1
-                }
+                if fetch_table(db, url).is_none() { failed += 1 }
             }
             .Tables(failed, urls.len())
         },
@@ -357,6 +368,10 @@ fn Jobs.new() -> Jobs {
     }
 }
 
+fn show_bga(cfg: actuon_client.config.Config, p: actuon_client.session.Params) -> bool {
+    cfg.bga && (!cfg.bga_auto || p.autoplay || p.replay.is_some())
+}
+
 fn Jobs.prepare(j: Jobs, job: LoadJob, rate: u32) -> Option<Prepared> needs { actuon_client.keysounds.Access, Surfaces, std.sys.Stdio } {
     if j.progress.cancel.load(.Acquire) { return .None }
     let loaded = actuon_client.session.load(job.params.clone()) ?? return .None
@@ -366,14 +381,14 @@ fn Jobs.prepare(j: Jobs, job: LoadJob, rate: u32) -> Option<Prepared> needs { ac
     }
     let state = actuon_client.skin.State {}
     state.set_chart(loaded.chart, loaded.params, job.cfg)
-    let dir = std.path.parent(job.params.path) ?? "."
+    let dir = std.path.parent_in(std.path.host_flavor(), job.params.path) ?? "."
     let art: Vec<Option<Pixels>> = []
     for name in [loaded.chart.stagefile.clone(), loaded.chart.backbmp.clone(), loaded.chart.banner.clone()] {
         if j.progress.cancel.load(.Acquire) { return .None }
         art.push(if name.is_empty() { .None } else { read_picture(dir, name, 0) })
     }
     let _ = j.answers.try_send(.Parsed(move state, move art))
-    let files = if job.cfg.bga { bga_files(loaded.chart, dir) } else { [] }
+    let files = if show_bga(job.cfg, loaded.params) { bga_files(loaded.chart, dir) } else { [] }
     let images = files.filter({ f => !is_video(f.path) })
     let videos = files.filter({ f => is_video(f.path) })
     let sounds: Option<actuon_client.keysounds.Sounds> = .None
@@ -419,7 +434,10 @@ fn Jobs.scan_library(j: Jobs, data: str) needs { actuon_client.db.ScanAccess } {
             let _ = j.answers.try_send(.Scanned(.None))
             continue
         }
-        let stats = (try actuon_client.db.scan(db, roots, j.scan, mut watch)).ok()
+        let stats = try { Option.Some(actuon_client.db.scan(db, roots, j.scan, mut watch)?) } catch {
+            actuon_client.db.Canceled {} => .None,
+            actuon_client.db.DbError { why, .. } => { std.sys.Stdio.eprintln("library scan failed: $why"); .None },
+        }
         db.close()
         let _ = j.answers.try_send(.Scanned(stats))
     }
@@ -449,7 +467,7 @@ fn LoadState.poll(mut l: LoadState, p: actuon_client.keysounds.Progress) {
 }
 
 fn LoadState.can_start(l: LoadState, now: u64, least: i32) -> bool {
-    !l.canceled && l.decide_at == 0 && (l.start.params.start_us != 0 || now - l.at >= std.num.clamp(least, 0, 5000).to_u64())
+    !l.canceled && l.decide_at == 0 && (l.start.measure.is_some() || l.start.params.start_us != 0 || now - l.at >= std.num.clamp(least, 0, 5000).to_u64())
 }
 
 /// Emptied even after a cancel: the loader waits for room in it.
@@ -465,13 +483,31 @@ fn App.drop_bga_art(mut a: App) {
     for (_, t) in std.mem.take(mut a.bga_art) { a.g.destroy(t) }
 }
 
+fn App.best_ex(a: App, s: actuon_client.session.Session) -> u32 needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let mode = actuon_client.db.score_mode(a.db, s.chart.sha256, a.load.start.params.rec.ln_mode.index().to_u8(), s.params.rec.ln_mode.index().to_u8())?
+    let best = a.db.find_int("SELECT ex FROM score WHERE sha256=?1 AND mode=?2", [.Text(s.chart.sha256.clone()), .Int(mode.to_i64())])?
+    (best ?? 0).to_u32()
+}
+
 fn App.load_session(mut a: App, e: actuon_client.engine.Engine, move prepared: Prepared) -> Option<actuon_client.session.Session> needs { Runtime } {
     let Prepared { loaded, sounds, videos } = move prepared
     if a.load.start.measure is .Some(n) { loaded.params.start_us = actuon_client.editor.measure_start(loaded.chart, n) }
     let s = actuon_client.session.Session.new(move loaded, a.cfg, sounds.wav_us, sounds.premixed)
     a.load.start.params.selected_random = .Some(s.chart.random.clone())
     let v = PlayView.new(s)
-    if a.cfg.bga {
+    v.table_level = a.load.start.table_level.clone()
+    v.sounds_missing = sounds.failed
+    let slot = actuon_client.skins.play_slot(s.chart.mode)
+    v.scratch_right = actuon_client.skin_osu.scratch_right(actuon_client.skins.load_conf(a.data, "", actuon_client.skins.slot_type(slot)))
+    v.best_ex = a.best_ex(s) ?? 0
+    let target = pace_target(a.cfg.pace_target, s.params.practice.is_some())
+    v.target_ex = target_ex(target, v.best_ex, s.chart.total_notes)
+    v.target_label = PACE_TARGETS[pace_of(target)].0.clone()
+    a.skin_state.best_ex = v.best_ex
+    a.skin_state.target_ex = v.target_ex
+    a.skin_state.target_label = v.target_label.clone()
+    if show_bga(a.cfg, s.params) {
+        v.cover = if a.chart_art[0].is_some() { a.chart_art[0] } else { a.chart_art[1] }
         let images = std.mem.take(mut a.bga_art)
         v.bga = Bga.load(mut a.g, s.chart, s.params, images, videos)
     }
@@ -493,6 +529,9 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
     let rate = e.rate
     let input = actuon_client.input.Input.new()
     let direct = input.start_direct()
+    if !direct && std.os.target() is .Linux && a.sel.status.is_empty() {
+        a.sel.status = a.g.tr("Reading /dev/input needs the input group: run sudo usermod -aG input $$USER, then log in again.")
+    }
     defer actuon_client.input.Input.close(move input)
     let judge = actuon_client.judge.Judge.new()
     defer actuon_client.judge.Judge.close(move judge)
@@ -506,11 +545,14 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
         let art = fork { j.read_pictures() }
         let skins = fork { j.list_skins() }
         let ranks = fork { j.requests(j.ranks, data) }
+        let queries = fork { j.requests(j.ranks, data) }
         let transfers = fork { j.requests(j.transfers, data) }
+        let tables = fork { j.requests(j.transfers, data) }
         let updates = fork { j.requests(j.updates, data) }
         let rooms = fork { j.run_rooms() }
         let downloads = fork { j.run_downloads() }
         a.frames(e, preview, player, mut menu, j, input, judge)
+        a.save_config()
         judge.stop()
         std.tasks.Task.join_ok(move judging)
         input.stop()
@@ -535,11 +577,27 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
         std.tasks.Task.join_ok(move scanner)
         std.tasks.Task.join_ok(move art)
         std.tasks.Task.join_ok(move skins)
-        std.tasks.Task.join_ok(move ranks)
-        std.tasks.Task.join_ok(move transfers)
+        let done = Atomic.new(false)
+        let update_done = Atomic.new(false)
+        let code: i32 = if a.failed { 1 } else { 0 }
+        let timeout = fork {
+            let end = Ticks.ms() + 3000
+            while !done.load(.Acquire) {
+                // Never interrupt the Windows updater between renaming the old and new exe.
+                if Ticks.ms() >= end && (update_done.load(.Acquire) || j.install.done.load(.Acquire) == 0) { Ticks.exit_now(code) }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
         std.tasks.Task.join_ok(move updates)
+        update_done.store(true, .Release)
+        std.tasks.Task.join_ok(move ranks)
+        std.tasks.Task.join_ok(move queries)
+        std.tasks.Task.join_ok(move transfers)
+        std.tasks.Task.join_ok(move tables)
         std.tasks.Task.join_ok(move rooms)
         std.tasks.Task.join_ok(move downloads)
+        done.store(true, .Release)
+        std.tasks.Task.join_ok(move timeout)
     }
     Jobs.close(move j)
 }
@@ -559,6 +617,21 @@ fn Jobs.close(move j: Jobs) {
     std.sync.Channel.release(move answers)
 }
 
+fn event_time(stamp: u64, ticks: u64, mono: u64) -> u64 {
+    if stamp == 0 { mono } else { mono.saturating_sub(ticks.saturating_sub(stamp)) }
+}
+
+fn shot_name(t: [i32; 7]) -> str {
+    let name = "actuon-"
+    for i in 0..7u64 {
+        if i == 3 || i == 6 { name.push("-") }
+        if i == 6 && t[i] < 100 { name.push("0") }
+        if t[i] < 10 { name.push("0") }
+        name.push("${t[i]}")
+    }
+    "$name.png"
+}
+
 fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client.preview.Preview, player: actuon_client.skin_sound.Player, mut menu: MenuAudio, j: Jobs, input: actuon_client.input.Input, judge: actuon_client.judge.Judge) needs { Runtime } {
     let online = Online {}
     let pending: Option<Prepared> = .None
@@ -568,10 +641,17 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
     let ev = Event {}
     let pad = actuon_client.input.Pad.new()
     let next_editor: u64 = 0
+    let next_frame = 0u64
+    let next_skin = 0u64
     let began = Ticks.ms()
     let key_index = 0u64
     let text = [0u8; 4096]
     while a.running {
+        if a.cfg.fps_limit > 0 {
+            let now = Ticks.ns()
+            if next_frame > now { Ticks.delay_precise(next_frame - now) }
+            next_frame = std.num.max(next_frame, now) + 1_000_000_000 / a.cfg.fps_limit.to_u64()
+        }
         a.g.wait_frame()
         a.g.begin_frame()
         let age = Ticks.ms() - began
@@ -589,32 +669,34 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             if session.is_some() {
                 e.pause()
                 session = .None
-                let _ = judge.take()
-                a.drop_view()
-                a.pause = PauseState {}
-                a.ending = .None
+                if judge.take() is .Some(s) { a.finish_play(s, s.can_skip()) }
             }
             a.launch_editor()
         }
         a.direct_keys = input.is_direct()
         input.set_poll_rate(if a.scene is .Play && !a.pause.open && !a.is_autoplay() && a.load.start.params.replay.is_none() { a.cfg.input_poll_hz } else { 0 })
         let raw: Vec<actuon_client.input.Raw> = []
-        let playing = a.scene is .Play && !a.pause.open
-        if !playing { input.clear() }
+        if !(a.scene is .Play) { input.clear() }
         let read_at = std.sys.Clock.now()
+        let density = a.g.pixel_density()
         while Window.event(mut ev, mut text) {
+            let event_ns = event_time(ev.ns, Ticks.ns(), std.sys.Clock.now())
             match ev.kind {
                 EV_QUIT => a.running = false,
-                EV_FOCUS => input.set_focused(ev.down != 0),
+                EV_FOCUS => {
+                    input.set_focused(ev.down != 0)
+                    if ev.down == 0 { a.g.down = false; a.search_escape_held = false }
+                },
                 EV_PAD_BUTTON => if actuon_client.input.button_code(ev.code.to_u8()) is .Some(code) {
-                    raw.push(actuon_client.input.Raw { code, down: ev.down != 0, mono_ns: std.sys.Clock.now() })
+                    raw.push(actuon_client.input.Raw { code, down: ev.down != 0, mono_ns: event_ns })
                 },
                 EV_PAD_AXIS => if pad.moved(ev.code.to_u8(), ev.value.to_i16()) is .Some(code) {
-                    for edge in pad.press(code, std.sys.Clock.now()) { raw.push(edge) }
+                    if a.is_binding() { a.captured(code); continue }
+                    for edge in pad.press(code, event_ns) { raw.push(edge) }
                 },
                 EV_KEY => {
-                    if !a.direct_keys && a.scene is .Play && !a.pause.open && ev.repeat == 0 {
-                        input.push(actuon_client.input.Raw { code: ev.code.to_u16(), mono_ns: std.sys.Clock.now(), down: ev.down != 0 })
+                    if !a.direct_keys && a.scene is .Play && ev.repeat == 0 {
+                        input.push(actuon_client.input.Raw { code: ev.code.to_u16(), mono_ns: event_ns, down: ev.down != 0 })
                     }
                     if a.is_binding() {
                         if ev.down != 0 && ev.repeat == 0 { a.captured(ev.code.to_u16()) }
@@ -622,12 +704,12 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 },
                 EV_TEXT => if a.text_active { a.text.push(std.text.from_utf8_lossy(text[..ev.text_len.to_u64()])) },
                 EV_MOVE | EV_BUTTON => {
-                    a.g.mx = ev.x
-                    a.g.my = ev.y
+                    a.g.mx = ev.x * density
+                    a.g.my = ev.y * density
                     if ev.kind == EV_BUTTON {
                         if ev.code == 1 { a.g.down = ev.down != 0; if a.g.down { a.g.clicked = true } }
-                        if a.g.clicked && ev.code == 1 && a.scene is .Play && !a.pause.open { a.click_seek(ev.x) }
-                        if ev.code == 3 { a.g.right_clicked = ev.down != 0 }
+                        if ev.down != 0 && ev.code == 1 && a.scene is .Play && !a.pause.open { a.click_seek(a.g.mx) }
+                        if ev.code == 3 && ev.down != 0 { a.g.right_clicked = true }
                     }
                 },
                 EV_WHEEL => a.g.wheel += ev.y,
@@ -642,7 +724,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 continue
             }
             let _ = a.pad(edge.code, edge.down, false)
-            if a.scene is .Play && !a.pause.open { input.push(edge) }
+            if a.scene is .Play { input.push(edge) }
         }
         input.note_sdl_read(read_at)
         a.tick_pad(Ticks.ms())
@@ -664,7 +746,6 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                     let _ = j.pictures.try_send(PictureJob { key: key.clone(), dir: dir.clone(), name: name.clone(), max_w, card })
                 },
                 .Load => {
-                    preview.want(.None, false)
                     menu.switch_music(e, .None, 0.0)
                     j.progress.done.store(0, .Release)
                     j.progress.total.store(0, .Release)
@@ -695,7 +776,6 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             match move answer {
                 .Online(reply) => a.apply_reply(mut online, move reply),
                 .Scanned(stats) => {
-                    if stats.is_none() { std.Log.error("library scan failed") }
                     a.scan_done(stats is .Some(s) && (s.parsed > 0 || s.removed > 0))
                 },
                 .Listed(files) => {
@@ -710,6 +790,10 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 .Picture { key, card, image } => a.take_picture(key, card, image),
                 .Parsed(state, art) => if !a.load.canceled {
                     a.skin_state = move state
+                    a.skin_state.loaded = false
+                    a.skin_state.load_frac = 0.0
+                    a.skin_state.table_name = a.load.start.table_name.clone()
+                    a.skin_state.table_level = a.load.start.table_level.clone()
                     for i in 0..art.len() {
                         if art[i] is .Some(img) && a.g.texture_fitted(img) is .Some(t) {
                             a.chart_art[i] = .Some(t)
@@ -723,7 +807,13 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                     }
                     a.reload_skins(a.skin_state.mode)
                     a.load.skin_at = Ticks.ms()
-                    if a.load.start.decide && a.decide_skin.is_some() { a.load.decide_at = a.load.skin_at }
+                    if a.load.start.decide && a.decide_skin.is_some() {
+                        a.load.decide_at = a.load.skin_at
+                        if menu.decide is .Some(path) && player.sound(path) is .Some(id) {
+                            e.ui_play(actuon_client.mixer.DECIDE_SLOT, id, false, a.cfg.bgm_volume)
+                            menu.deciding = true
+                        }
+                    }
                 },
                 .Loaded(result) => {
                     pending = move result
@@ -745,7 +835,12 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             } else if a.last_scene == .Some(.Loading) && (!a.versus.in_round || clock_ms() >= a.versus.start_ms) && a.load.can_start(Ticks.ms(), least) && std.mem.take(mut pending) is .Some(ready) {
                 a.load.busy = false
                 session = a.load_session(e, move ready)
-                if session is .Some(s) { judge.open(s.clone()) }
+                if session is .Some(s) {
+                    judge.open(s.clone())
+                    if s.params.start_us == 0 && menu.ready is .Some(path) && player.sound(path) is .Some(id) {
+                        e.ui_play(player.next_slot(), id, false, a.cfg.sfx_volume)
+                    }
+                }
             }
         }
         if a.skin_preview.is_some() && (!(a.scene is .Settings) || !(a.set.item is .Skin)) { a.close_skin_preview() }
@@ -759,7 +854,16 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             .Loading => { a.draw_loading(); a.draw_round_countdown() },
             .Play => if std.mem.take(mut session) is .Some(s) {
                 judge.show(mut s)
+                if Ticks.ms() >= next_skin {
+                    next_skin = Ticks.ms() + 1000
+                    if a.play_skin is .Some(sk) && actuon_client.skins.changed(sk.skin, a.g.w / a.g.h) {
+                        a.drop_skins()
+                        a.prune_skin_art()
+                        a.reload_skins(s.chart.mode)
+                    }
+                }
                 a.now = Moment { snap: s.snap.clone(), states: s.note_states().to_vec() }
+                let status = if s.params.practice is .Some(p) { a.g.fill("PRACTICE {d}%", ["${p.freq}"]) } else if s.was_paused { a.g.tr("NOT RECORDED: PAUSED") } else { "" }
                 if std.mem.take(mut a.play_skin) is .Some(sk) {
                     if std.mem.take(mut a.view) is .Some(v) {
                         let drawn = actuon_client.skin.draw_play(sk.skin, mut a.skin_state, s, mut v.notes, a.cfg, a.g.w, a.g.h, a.g.mouse())
@@ -767,8 +871,8 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                         a.paint(mut sk, drawn, a.skin_state.scene_ms(s.snap.time_us))
                     }
                     a.play_skin = .Some(move sk)
+                    if !status.is_empty() { a.g.text_centered(status, a.g.w / 2.0, 24.0 * a.g.unit(), a.g.scaled(18.0), AMBER) }
                 } else if std.mem.take(mut a.view) is .Some(v) {
-                    let status = if s.params.practice is .Some(p) { a.g.fill("PRACTICE {d}%", ["${p.freq}"]) } else { "" }
                     v.draw(mut a.g, a.now, a.cfg, status)
                     a.view = .Some(move v)
                 }
@@ -787,9 +891,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                     let _ = judge.take()
                     a.drop_view()
                     e.pause()
-                    let start = a.retry_start(reroll)
-                    start.decide = false
-                    a.start_play(move start)
+                    a.start_play(a.retry_start(reroll))
                 } else if s.snap.finished || a.ending.is_some() {
                     let played = judge.take() ?? move s
                     e.pause()
@@ -798,7 +900,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             },
         }
         a.end_scene(motion)
-        a.draw_notice()
+        if !a.shot_wanted { a.draw_notice() }
         if !a.launch.shot.is_empty() && age >= a.launch.after_ms {
             a.failed = !write_shot(a.g.present_shot(), a.launch.shot)
             a.running = false
@@ -808,30 +910,51 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             let saved = (try std.sys.Fs.make_dir_all(dir)).is_ok()
             let surface = a.g.present_shot()
             if !saved && surface != 0 { Surfaces.destroy(surface) }
-            let ok = saved && write_shot(surface, std.path.join(dir, "${Window.wall_seconds()}-${Ticks.ns()}.png"))
+            let t = [0i32; 7]
+            let name = if Window.local_time(mut t) { shot_name(t) } else { "actuon-${Ticks.ns()}.png" }
+            let ok = saved && write_shot(surface, std.path.join(dir, name))
             a.show_notice(a.g.tr(if ok { "Screenshot saved" } else { "Screenshot failed" }))
         } else { a.g.present() }
         a.apply_mouse()
         player.tick(e)
+        if menu.deciding && a.load.decide_at == 0 {
+            e.ui_stop(actuon_client.mixer.DECIDE_SLOT)
+            menu.deciding = false
+        }
+        if !(a.scene is .Result) && menu.result_slot is .Some(slot) {
+            e.ui_stop(slot)
+            menu.result_slot = .None
+        }
         for tone in a.tones {
-            if menu.effect(player, tone) is .Some(id) { e.ui_play(player.next_slot(), id, false, a.cfg.sfx_volume) }
+            if tone is .Start && (menu.decide.is_some() || menu.ready.is_some()) { continue }
+            if menu.effect(player, tone) is .Some(id) {
+                let slot = player.next_slot()
+                if tone is .Clear | .Fail { menu.result_slot = .Some(slot) }
+                e.ui_play(slot, id, false, a.cfg.sfx_volume)
+            }
         }
         a.tones.clear()
         let music: Option<u64> = .None
         if a.scene is .Select | .Settings | .Versus {
-            music = menu.music
-            if menu.select is .Some(path) && player.sound(path) is .Some(id) { music = .Some(id) }
+            music = if menu.select is .Some(path) { player.sound(path) } else { menu.music }
         }
         if a.scene is .Select && a.sel.preview is .Some(p) {
             preview.want(.Some(p.path.clone()), p.from_chart)
             if preview.ready() is .Some(r) {
-                if !r.graph.is_empty() { music = .Some(r.sound) }
+                if r.audible { music = .Some(r.sound) }
                 else if a.sel.graph_of != r.path { std.Log.warn("preview failed to load: ${r.path}") }
                 a.sel.graph_of = r.path
                 a.sel.graph = r.graph
-            }
-        } else { preview.want(.None, false) }
+            } else { music = menu.playing }
+        } else if a.scene is .Select { preview.want(.None, false) }
         menu.switch_music(e, music, a.cfg.bgm_volume)
+    }
+    if judge.take() is .Some(s) {
+        a.exit_after_play = true
+        a.finish_play(s, s.can_skip())
+    }
+    for wish in std.mem.take(mut a.wishes) {
+        if wish is .Upload(_) { a.dispatch(mut online, j, wish) }
     }
     online.close()
 }

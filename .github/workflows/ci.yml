@@ -10,6 +10,8 @@ env:
   BLOOD_VERSION: 0.0.26
 jobs:
   linux:
+    env:
+      BLOOD_CPU: x86-64
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
@@ -28,6 +30,7 @@ jobs:
         run: |
           [[ $KEY =~ ^[[:xdigit:]]{64}$ ]] || exit 1
           file=packages/client/src/ui/runtime.blood
+          grep -F "version: \"${GITHUB_REF_NAME#v}\"" "$file"
           bytes=$(echo "$KEY" | sed -E 's/(..)/0x\1, /g')
           sed -i "/^const BUILD:/s/key: .None/key: .Some([${bytes%, }])/" "$file"
           grep -F "key: .Some([${bytes%, }])" "$file"
@@ -64,6 +67,7 @@ jobs:
           curl -fsSLo /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /usr/local/bin/linuxdeploy /usr/local/bin/appimagetool
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 packaging/linux/build-appimage.sh out/actuon
+          APPIMAGE_EXTRACT_AND_RUN=1 XDG_DATA_HOME="$(mktemp -d)" ./actuon-x86_64.AppImage --version
           mkdir -p release-linux
           mv actuon-x86_64.AppImage release-linux/actuon-x86_64.AppImage
       - uses: actions/upload-artifact@v4
@@ -161,15 +165,18 @@ jobs:
           export LIBRARY_PATH="$DEPS_UNIX/lib:${LIBRARY_PATH:-}"
           blood pkg fetch
           rm -rf release-windows staging-windows
-          mkdir -p release-windows staging-windows/assets/fonts staging-windows/assets/brand
+          mkdir -p release-windows staging-windows
+          export BLOOD_CPU=x86-64
           blood build actuon_client.main --release -o staging-windows/actuon.exe
           cp LICENSE docs/licenses.md staging-windows/
           cp assets/fonts/SUITE-Medium.ttf assets/fonts/SUITE-ExtraBold.ttf \
             assets/fonts/NotoSansCJK-Medium.ttc assets/fonts/NotoSansCJK-Bold.ttc \
             assets/fonts/LICENSE-SUITE.txt assets/fonts/LICENSE-NotoCJK.txt \
-            staging-windows/assets/fonts/
-          cp assets/brand/logo.png assets/brand/icon.png staging-windows/assets/brand/
+            staging-windows/
+          cp assets/brand/logo.png assets/brand/icon.png staging-windows/
           python packaging/bundle.py staging-windows/actuon.exe "$DEPS_UNIX/bin" staging-windows
+          test -z "$(find staging-windows -mindepth 1 -type d -print -quit)"
+          staging-windows/actuon.exe --version
           mv staging-windows actuon-windows
           7z a -tzip release-windows/actuon-windows.zip actuon-windows
           7z l -slt release-windows/actuon-windows.zip | tr -d '\r' | tr '\\' '/' | grep -Fx 'Path = actuon-windows/actuon.exe'

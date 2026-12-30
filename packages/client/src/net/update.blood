@@ -142,6 +142,7 @@ fn replace_package(url: str, proof: Proof, dir: str, app: Option<str>, progress:
     actuon_client.fs.remove_tree(staged)
     fetch_verified(url, proof, archive, progress)?
     let _ = done(try actuon_client.download.extract(archive, staged))?
+    if progress.cancel.load(.Acquire) { fail UpdateError.Failed("update canceled") }
     if app is .Some(to) { swap_bundle(std.path.join(staged, MACOS_BUNDLE), to)? } else { swap_files(std.path.join(staged, WINDOWS_FOLDER), dir)? }
 }
 

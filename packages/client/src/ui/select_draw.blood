@@ -868,7 +868,7 @@ fn App.fill_skin_state(mut a: App) needs { actuon_client.db.Access, std.Log } {
         st.best_ex = song.ex
         st.mode = if song.mode.to_u64() < MODES.len() { MODES[song.mode.to_u64()] } else { .Beat7 }
         info.ex = song.ex
-        info.miss = .Some(song.miss)
+        if song.miss >= 0 { info.miss = .Some(song.miss) }
         info.played = song.played
     }
     st.select = .Some(info)
@@ -879,7 +879,7 @@ fn App.fill_skin_state(mut a: App) needs { actuon_client.db.Access, std.Log } {
 fn App.draw_skinned_select(mut a: App) needs { Ui } {
     let stage: Option<Artwork> = if a.sel.song() is .Some(song) && !song.stagefile.is_empty() { Artwork.of(song) } else { .None }
     a.tick_jacket(stage)
-    a.chart_art = [a.sel.jacket, .None, .None]
+    a.drop_chart_art()
     let now = Ticks.ms()
     // Back from another screen: the skin's opening runs again.
     if now - a.select_seen > 500 {
@@ -910,6 +910,7 @@ fn App.draw_skinned_select(mut a: App) needs { Ui } {
     }
     let drawn = actuon_client.skin.draw_select(sk.skin, mut a.select_state, list, shown, a.g.w, a.g.h, a.g.mouse())
     a.sel.board = std.mem.take(mut a.select_state.board)
+    a.chart_art[0] = a.sel.jacket
     a.paint(mut sk, drawn, shown)
     a.select_skin = .Some(move sk)
     a.chart_art = [.None, .None, .None]

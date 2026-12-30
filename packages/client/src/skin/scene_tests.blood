@@ -58,6 +58,11 @@ test "hits fold into the bin of their note, once each" {
 test "song select tells the skin about the IR, its panel and options" {
     let st = State { select: .Some(SelectInfo {}) }
     assert st.opt(50) && !st.opt(51)
+    st.board_loading = true
+    assert st.opt(51) && st.opt(601) && !st.opt(602) && st.text(1020) == "Actuon IR"
+    st.board_loading = false
+    st.board = .Some(actuon_client.ir.Board { ok: false })
+    assert st.opt(602) && st.opt(604) && !st.opt(601)
     st.board = .Some(actuon_client.ir.Board { ok: true, total: 7 })
     assert st.opt(51) && !st.opt(50) && st.opt(602)
     assert st.num(200) == .Some(7) && st.text(1020) == "Actuon IR"

@@ -116,7 +116,10 @@ pub fn set_ln_mode(db: Db, mode: u8) needs { Access } fails { DbError } {
 
 /// `dir` is the data folder.
 pub fn open_main(dir: str) -> Db needs { Access, std.sys.Stdio } fails { DbError } {
-    let db = Db.open(std.path.join(dir, "actuon.db"))?
+    let db = match try Db.open(std.path.join(dir, "actuon.db")) {
+        .Ok(db) => db,
+        .Err(err) => { std.sys.Stdio.eprintln("cannot open actuon.db: ${err.why}"); fail err },
+    }
     errdefer db.close()
     initialize(db)?
     db

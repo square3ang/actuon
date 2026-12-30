@@ -8,7 +8,7 @@ const IDLE_MS: i64 = 5
 pub struct Judge {
     /// One while a chart is played, else none.
     plays: std.sync.Mutex<Vec<actuon_client.session.Session>>
-    /// A play is open and not paused, so the keys are the judge's to take.
+    /// Paused sessions still consume releases.
     live: Atomic<bool>
     quit: Atomic<bool>
 }
@@ -46,7 +46,6 @@ pub fn Judge.pause(j: Judge, e: actuon_client.engine.Engine, on: bool) needs { s
                 s.resume()
                 e.start()
             }
-            j.live.store(!on, .Release)
         }
     }
 }

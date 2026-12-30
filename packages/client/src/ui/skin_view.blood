@@ -34,7 +34,7 @@ fn App.load_skin_art(mut a: App, skin: actuon_client.skin.Skin) needs { Ui } {
         let batch = paths[at..std.num.min(at + SKIN_BATCH, paths.len())].to_vec()
         let decoded = std.tasks.for_n_bounded(batch.len(), SKIN_BATCH) { i => read_skin_image(batch[i]) }
         for i in 0..batch.len() {
-            let tex = if decoded[i] is .Some(image) { a.g.texture_from(image.px, image.w, image.h) } else { Option<Texture>.None }
+            let tex = if decoded[i] is .Some(image) { a.g.texture_fitted(image) } else { Option<Texture>.None }
             a.skin_art.insert(batch[i].clone(), if tex is .Some(t) { .Image(t) } else { .None })
         }
         at += batch.len()

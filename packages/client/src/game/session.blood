@@ -137,7 +137,7 @@ fn SoundIndex.of(dir: str) -> SoundIndex needs { std.sys.Fs } fails { std.sys.Io
 
 /// In `actuon_client.fs.resolve_asset`'s order.
 fn SoundIndex.resolve(idx: SoundIndex, rel: str) -> Option<str> needs { std.sys.Fs } {
-    if rel.is_empty() || std.path.is_abs(rel) || actuon_client.fs.climbs(rel) { return .None }
+    if !actuon_client.fs.relative_asset(rel) { return .None }
     if rel.contains("/") || rel.contains("\\") { return actuon_client.fs.resolve_asset(idx.dir, rel, AUDIO_EXTS) }
     if idx.exact.contains(rel) { return .Some(std.path.join(idx.dir, rel)) }
     let stem = stem_of(rel)
@@ -175,7 +175,7 @@ pub fn load(move params: Params) -> Loaded needs { std.sys.Fs } fails { LoadErro
     let opts = actuon_core.ParseOptions { selected_random: random, seed: params.rec.seed, unlimited: true }
     let chart = try { actuon_core.parse_chart(actuon_core.Format.of(params.path), data, opts)? } catch { err => fail LoadError.BadChart(err) }
     apply_options(mut chart, mut params)
-    let dir = std.path.parent(params.path) ?? "."
+    let dir = std.path.parent_in(std.path.host_flavor(), params.path) ?? "."
     let index = try { SoundIndex.of(if dir.is_empty() { "." } else { dir })? } catch { err => fail LoadError.Unreadable("$err") }
     let used = referenced_wavs(chart)
     let wavs: Vec<WavFile> = []
@@ -354,7 +354,10 @@ fn Session.advance(mut s: Session, t: i64) {
 }
 
 /// Time stands still at `now_us` until `resume`.
-pub fn Session.pause(mut s: Session, now_us: i64) { s.paused_at = .Some(now_us) }
+pub fn Session.pause(mut s: Session, now_us: i64) {
+    s.paused_at = .Some(now_us)
+    s.snap.time_us = now_us
+}
 
 /// Resuming is what spoils the record: a pause that ends in quitting still counts.
 pub fn Session.resume(mut s: Session) {
@@ -365,6 +368,7 @@ pub fn Session.resume(mut s: Session) {
 /// Takes what is drawn of `live`, which this is a copy of.
 pub fn Session.follow(mut s: Session, live: Session) {
     s.snap = live.snap
+    s.was_paused = live.was_paused
     let _ = std.slice.copy_from(mut s.sim.state, live.sim.state)
 }
 

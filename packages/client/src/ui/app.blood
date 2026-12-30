@@ -208,6 +208,7 @@ fn App.can_reroll(a: App) -> bool {
 /// A reroll draws a new seed; otherwise the layout stays as it was.
 fn App.retry_start(mut a: App, reroll: bool) -> Start needs { Ui } {
     let start = a.load.start.clone()
+    start.decide = false
     if reroll && a.can_reroll() {
         let seed = Ticks.ns()
         start.params.rec.seed = if seed == start.params.rec.seed { seed ^ 1 } else { seed }
@@ -266,6 +267,7 @@ fn App.drop_chart_art(mut a: App) {
 
 /// The loader runs on until it sees the cancel; its answer is then thrown away.
 fn App.cancel_load(mut a: App) {
+    a.course = .None
     a.load.canceled = true
     a.load.decide_at = 0
     a.drop_chart_art()

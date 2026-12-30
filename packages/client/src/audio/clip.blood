@@ -9,7 +9,7 @@ const FADE_OUT_US: i64 = 1_500_000
 const MAX_SOUND_BYTES: u64 = 67_108_864
 
 @derive(Copy, Eq, Show)
-pub enum ClipError { Unreadable, BadChart, Canceled, Silent }
+pub enum ClipError { Unreadable, BadChart, Canceled }
 
 pub struct Clip { pub data: Vec<f32>, pub density: Vec<u32> }
 
@@ -30,7 +30,7 @@ pub fn render(path: str, rate: u32, cancel: Atomic<bool>) -> Clip needs { Access
     let start_us = std.num.max(chart.last_note_us, 0) / 3
     let hits = collect_hits(chart, start_us.saturating_add(CLIP_US))
     let groups = group_hits(hits)
-    let dir = std.path.parent(path) ?? "."
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
     let out: std.sync.Mutex<Vec<f32>> = std.sync.Mutex.new(Vec.filled(actuon_client.mixer.us_to_frames(CLIP_US, rate).to_u64() * 2, 0.0f32))
     let heard = Atomic.new(false)
     std.tasks.par_for(groups) { g =>
@@ -38,7 +38,7 @@ pub fn render(path: str, rate: u32, cancel: Atomic<bool>) -> Clip needs { Access
     }
     let data = std.sync.Mutex.into_inner(move out)
     if cancel.load(.Acquire) { fail ClipError.Canceled }
-    if !heard.load(.Acquire) { fail ClipError.Silent }
+    if !heard.load(.Acquire) { return Clip { data: [], density: actuon_client.session.note_density(chart) } }
     fade(mut data, rate)
     Clip { data: move data, density: actuon_client.session.note_density(chart) }
 }

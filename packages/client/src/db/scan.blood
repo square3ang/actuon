@@ -233,7 +233,7 @@ fn list_folder(dir: str, control: ScanControl) -> Listing needs { std.sys.Fs } {
         if e.is_dir {
             out.dirs.push(e.name.clone())
         } else if is_chart(e.name) {
-            let path = std.path.join(dir, e.name)
+            let path = std.path.join_in(std.path.host_flavor(), dir, e.name)
             let st = actuon_client.fs.stat(path)
             out.charts.push((path, st))
         }
@@ -253,14 +253,14 @@ fn Scan.merge(mut s: Scan, job: Walk, listing: Listing, mut watch: Watch) needs 
     if !job.deep {
         s.flat.push(dir.clone())
         for child in watch.children(dir) {
-            let name = std.path.file_name(child) ?? continue
+            let name = std.path.file_name_in(std.path.host_flavor(), child) ?? continue
             if listing.dirs.contains(name) { continue }
             watch.drop_tree(child)
             s.trees.push(child.clone())
         }
     }
     for name in listing.dirs {
-        let full = std.path.join(dir, name)
+        let full = std.path.join_in(std.path.host_flavor(), dir, name)
         if name.starts_with(".") || (!job.deep && watch.watched(full)) { continue }
         if !job.deep { s.trees.push(full.clone()) }
         s.stack.push(Walk { dir: full, deep: true })

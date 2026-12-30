@@ -180,6 +180,7 @@ fn App.draw_skinned_result(mut a: App) needs { Ui } {
         }
     }
     let drawn = actuon_client.skin.draw_static(sk.skin, mut a.skin_state, shown, a.g.w, a.g.h, a.g.mouse())
+    a.res.board = std.mem.take(mut a.skin_state.board)
     a.paint(mut sk, drawn, shown)
     // Skins have nowhere to put this, so it goes on top, in a corner they rarely fill.
     if a.res.ir_used {

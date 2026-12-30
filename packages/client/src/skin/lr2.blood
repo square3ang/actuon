@@ -323,7 +323,8 @@ fn Loader.source(mut l: Loader, cmd: str, v: [i32; 24]) {
     let judge = std.num.clamp(5 - v[1], 0, 5).to_u64()
     if cmd.starts_with("SRC_NOWJUDGE_1P") {
         // As LR2PlaySkinLoader, the judge always rides the lift.
-        l.judge_images[judge].o = actuon_client.skin.Object { src: src_of(v), lifted: true }
+        l.judge_images[judge].o.src = src_of(v)
+        l.judge_images[judge].o.lifted = true
         l.has_judge = true
         l.judge_shift = v[11] != 1
         return
@@ -332,7 +333,7 @@ fn Loader.source(mut l: Loader, cmd: str, v: [i32; 24]) {
         let src = src_of(v)
         let signed = src.divx * src.divy % 24 == 0
         // LR2PlaySkinLoader.setSrcNowCombo: align 1 means centred here.
-        l.judge_numbers[judge].o = actuon_client.skin.Object { kind: .Number, src, ref: 104, digits: actuon_client.skin.clamp_digits(v[13]), align: if v[12] == 1 { 2 } else { v[12] }, signed }
+        l.judge_numbers[judge].set_number(actuon_client.skin.Object { kind: .Number, src, ref: 104, digits: actuon_client.skin.clamp_digits(v[13]), align: if v[12] == 1 { 2 } else { v[12] }, signed })
         return
     }
     if cmd is "SRC_NOTE" | "SRC_MINE" | "SRC_LN_START" | "SRC_LN_END" | "SRC_LN_BODY" | "SRC_LN_BODY_ACTIVE" | "SRC_LN_BODY_INACTIVE" {
@@ -403,6 +404,16 @@ fn Loader.note_place(mut l: Loader, v: [i32; 24]) {
     }
 }
 
+fn Part.set_number(mut p: Part, move n: actuon_client.skin.Object) {
+    p.o.kind = .Number
+    p.o.ref = n.ref
+    p.o.digits = n.digits
+    p.o.align = n.align
+    p.o.signed = n.signed
+    p.o.zero_pad = n.zero_pad
+    p.o.src = move n.src
+}
+
 fn Loader.bar_source(mut l: Loader, cmd: str, v: [i32; 24]) {
     l.current = .None
     let bitmap = l.font(v[2])
@@ -410,9 +421,13 @@ fn Loader.bar_source(mut l: Loader, cmd: str, v: [i32; 24]) {
     let at = v[1].to_u64()
     match cmd {
         "SRC_BAR_BODY" => if at < l.bars.bodies.len() { l.bars.bodies[at] = src_of(v) },
-        "SRC_BAR_TITLE" => if at < l.bars.title.len() { l.bars.title[at].o = actuon_client.skin.Object { kind: .Text, align: v[4], bitmap } },
-        "SRC_BAR_LEVEL" => if at < l.bars.level.len() && number_of(v) is .Some(o) { l.bars.level[at].o = o },
-        "SRC_BAR_LAMP" => if at < l.bars.lamp.len() { l.bars.lamp[at].o = actuon_client.skin.Object { src: src_of(v) } },
+        "SRC_BAR_TITLE" => if at < l.bars.title.len() {
+            l.bars.title[at].o.kind = .Text
+            l.bars.title[at].o.align = v[4]
+            l.bars.title[at].o.bitmap = bitmap
+        },
+        "SRC_BAR_LEVEL" => if at < l.bars.level.len() && number_of(v) is .Some(o) { l.bars.level[at].set_number(move o) },
+        "SRC_BAR_LAMP" => if at < l.bars.lamp.len() { l.bars.lamp[at].o.src = src_of(v) },
         _ => {},
     }
 }

@@ -24,7 +24,7 @@ fn Artwork.key(image: Artwork) -> str { "${image.dir}\n${image.name}" }
 fn Artwork.of(song: actuon_client.db.Song) -> Option<Artwork> {
     let name = if song.stagefile.is_empty() { song.banner.clone() } else { song.stagefile.clone() }
     if name.is_empty() { return .None }
-    .Some(Artwork { dir: std.path.parent(song.path) ?? return .None, name })
+    .Some(Artwork { dir: std.path.parent_in(std.path.host_flavor(), song.path) ?? return .None, name })
 }
 
 fn Row.artwork(row: Row) -> Option<Artwork> {
@@ -365,7 +365,7 @@ fn bound_song(st: actuon_client.db.Stmt, hash: str) -> Option<actuon_client.db.S
     if st.next()? { .Some(actuon_client.db.read_song(st)) } else { .None }
 }
 
-fn root_name(root: str) -> str { std.path.file_name(root) ?? root }
+fn root_name(root: str) -> str { std.path.file_name_in(std.path.host_flavor(), root) ?? root }
 
 fn App.root_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
     let rows: Vec<Row> = []
@@ -818,7 +818,7 @@ fn App.tick_board(mut a: App, now_ms: u64) {
 }
 
 fn find_preview(song: actuon_client.db.Song) -> Option<str> needs { std.sys.Fs } {
-    let dir = std.path.parent(song.path) ?? return .None
+    let dir = std.path.parent_in(std.path.host_flavor(), song.path) ?? return .None
     if !song.preview.is_empty() && actuon_client.fs.resolve_asset(dir, song.preview, PREVIEW_EXTS) is .Some(p) { return .Some(p) }
     let entries = (try actuon_client.fs.list(dir)).ok()?
     for e in entries { if !e.is_dir && actuon_client.preview.is_preview_file(e.name, PREVIEW_EXTS) { return .Some(std.path.join(dir, e.name)) } }

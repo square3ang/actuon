@@ -211,7 +211,8 @@ fn Frame.assist_lines(mut f: Frame, s: Skin, chart: actuon_core.Chart, sc: actuo
         let y = judge_y - sc.share(tl.time_us, tl.y) * lane_h
         if y < 0.0 { break }
         f.fill(x, y * f.sy, w, 2.0, AMBER)
-        let size = 12.0 * f.sy * s.h / 720.0
+        let height = f.sy * s.h
+        let size = 12.0 * std.f32.min(height / 720.0, std.f32.max(0.9, height / 900.0))
         f.out.push(.Text { text: "${tl.bpm.round().to_i64()}", x: x + 4.0, y: y * f.sy - size - 4.0, size: font_size(size), color: AMBER, align: .Left, max_w: 0.0, font: .None })
     }
 }

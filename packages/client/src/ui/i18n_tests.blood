@@ -52,7 +52,7 @@ test "every literal the screens look up has a row" {
                     if from == source.len() { break }
                     let start = from + call.len()
                     let end = source.find_from("\"", start) ?? source.len()
-                    let key = source[start..end].clone()
+                    let key = source[start..end].clone().replace("$$$$", "$$")
                     if row(key).is_none() { std.sys.Stdio.eprintln("${file.name}: $key") }
                     assert row(key).is_some()
                     continue(end)

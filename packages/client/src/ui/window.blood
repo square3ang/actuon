@@ -34,10 +34,10 @@ extern service Window {
     fn picked_path() -> u64 = "actuon_picked_path";
     fn local_time(mut out: [i32]) -> bool = "actuon_local_time";
     fn wall_seconds() -> i64 = "actuon_wall_seconds";
-    fn exit_now(code: i32) = "actuon_exit_now";
 }
 
 shareable extern service Ticks {
+    fn exit_now(code: i32) = "actuon_exit_now";
     fn ms() -> u64 = "SDL_GetTicks";
     fn ns() -> u64 = "SDL_GetTicksNS";
     fn delay_precise(ns: u64) = "SDL_DelayPrecise";

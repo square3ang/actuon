@@ -14,6 +14,7 @@ blood --frozen pkg fetch
 
 # Blood expects the Debian musl sysroot layout; the host's glibc is older than the build machine's.
 export BLOOD_MUSL_SYSROOT="$stage"
+export BLOOD_CPU=x86-64
 (
 	cd "$stage"
 	curl -fsSL --retry 3 -o musl.deb https://deb.debian.org/debian/pool/main/m/musl/musl-dev_1.2.5-3.1~deb13u1_amd64.deb

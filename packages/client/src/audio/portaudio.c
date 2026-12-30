@@ -25,11 +25,13 @@ int32_t actuon_pa_default_of(int32_t api) {
     return info ? info->defaultOutputDevice : -1;
 }
 
+#define BLOCKS 64
 typedef struct {
     PaStream *stream;
     SDL_Semaphore *room;
     SDL_AtomicInt ready;
-    uint32_t frames;
+    uint32_t frames, read, write, offset, depth, burst;
+    uint64_t last, period;
     float samples[];
 } Output;
 
@@ -38,25 +40,46 @@ static int render(const void *in, void *out, unsigned long frames, const PaStrea
                   PaStreamCallbackFlags flags, void *data) {
     (void)in; (void)time; (void)flags;
     Output *o = data;
-    size_t bytes = frames * 2 * sizeof(float);
-    if (frames != o->frames || !SDL_GetAtomicInt(&o->ready)) {
-        memset(out, 0, bytes);
-        return frames == o->frames ? paContinue : paAbort;
+    float *dst = out;
+    // JACK and shared WASAPI may request a whole device period in one burst.
+    uint64_t now = SDL_GetTicksNS();
+    if (now - o->last >= o->period / 2) o->burst = 0;
+    o->last = now;
+    while (frames) {
+        if (!o->offset && o->burst < BLOCKS && ++o->burst > o->depth) {
+            o->depth++;
+            SDL_SignalSemaphore(o->room);
+        }
+        unsigned long n = o->frames - o->offset;
+        if (n > frames) n = frames;
+        if (!SDL_GetAtomicInt(&o->ready)) {
+            memset(dst, 0, n * 2 * sizeof(float));
+        } else {
+            memcpy(dst, o->samples + (o->read * o->frames + o->offset) * 2, n * 2 * sizeof(float));
+            o->offset += n;
+            if (o->offset == o->frames) {
+                o->offset = 0;
+                o->read = (o->read + 1) % BLOCKS;
+                SDL_AddAtomicInt(&o->ready, -1);
+                SDL_SignalSemaphore(o->room);
+            }
+        }
+        frames -= n;
+        dst += n * 2;
     }
-    memcpy(out, o->samples, bytes);
-    SDL_SetAtomicInt(&o->ready, 0);
-    SDL_SignalSemaphore(o->room);
     return paContinue;
 }
 
-bool actuon_pa_wait(Output *o) {
-    return SDL_WaitSemaphoreTimeout(o->room, 1000) && Pa_IsStreamActive(o->stream) == 1;
+int32_t actuon_pa_wait(Output *o) {
+    if (!SDL_WaitSemaphoreTimeout(o->room, 1000) || Pa_IsStreamActive(o->stream) != 1) return -1;
+    return SDL_GetAtomicInt(&o->ready) * o->period / 1000;
 }
 
 void actuon_pa_submit(Output *o, const float *samples, unsigned long frames) {
     if (frames != o->frames) return;
-    memcpy(o->samples, samples, frames * 2 * sizeof(float));
-    SDL_SetAtomicInt(&o->ready, 1);
+    memcpy(o->samples + o->write * frames * 2, samples, frames * 2 * sizeof(float));
+    o->write = (o->write + 1) % BLOCKS;
+    SDL_AddAtomicInt(&o->ready, 1);
 }
 
 void actuon_pa_close(Output *o) {
@@ -86,9 +109,12 @@ void *actuon_pa_open(int32_t dev, int32_t api, uint32_t rate, uint32_t frames, i
     (void)api;
     if (exclusive) return NULL;
 #endif
-    Output *o = calloc(1, sizeof *o + frames * 2ull * sizeof(float));
+    if (!frames || frames > 4096 || !rate) return NULL;
+    Output *o = calloc(1, sizeof *o + BLOCKS * frames * 2ull * sizeof(float));
     if (!o) return NULL;
     o->frames = frames;
+    o->depth = 1;
+    o->period = 1000000000ull * frames / rate;
     o->room = SDL_CreateSemaphore(1);
     PaStream *stream = NULL;
     if (!o->room || Pa_OpenStream(&stream, NULL, &out, rate, frames, paClipOff | paDitherOff, render, o) != paNoError) {

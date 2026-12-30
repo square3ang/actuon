@@ -25,6 +25,8 @@ test "leaving a chart cancels its decode, and what is ready is dropped" {
     assert !stale.load(.Acquire)
     s.ready = .Some(Ready { path: "a.bms", sound: 4, graph: [] })
     assert take_next(mut s, stale).job.is_none()
+    set_want(mut s, .Some("b.bms"), true, stale)
+    assert take_next(mut s, stale).drop.is_none() && s.ready.is_some()
     set_want(mut s, .None, false, stale)
     assert stale.load(.Acquire)
     let next = take_next(mut s, stale)

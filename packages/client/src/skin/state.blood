@@ -322,15 +322,15 @@ pub fn State.opt(st: State, id: i32) -> bool {
     if id >= 230 && id <= 239 { return (sn.gauge / 10.0).to_i32_sat() == id - 230 }
     if id >= 241 && id <= 246 { return sn.last_judge.to_i32() == id - 241 }
     if id >= 2241 && id <= 2246 { return sc.counts[(id - 2241).to_u64()][0] + sc.counts[(id - 2241).to_u64()][1] > 0 }
-    let has_board = st.board.is_some()
+    let has_board = st.board.is_some() || st.board_loading
     let (board_ok, board_total) = if st.board is .Some(b) { (b.ok, b.total) } else { (false, 0i64) }
     match id {
         5 => true,
         50 => !has_board,
         51 => has_board,
-        602 => board_ok,
-        603 => board_ok && board_total == 0,
-        601 | 606 | 607 => has_board && !board_ok,
+        602 => has_board && !st.board_loading,
+        603 => has_board && !st.board_loading && board_total == 0,
+        601 | 606 | 607 => st.board_loading,
         604 => has_board && !board_ok && !st.board_loading,
         COMBO_ON => sc.combo > 0,
         32 => !st.autoplay,
@@ -546,7 +546,7 @@ pub fn State.text(st: State, id: i32) -> str {
         1001 => st.table_name.clone(),
         1002 => st.table_level.clone(),
         1003 => "${st.table_name} ${st.table_level}",
-        1020 => if st.board.is_some() { "Actuon IR" } else { "" },
+        1020 => if st.board.is_some() || st.board_loading { "Actuon IR" } else { "" },
         _ => "",
     }
 }

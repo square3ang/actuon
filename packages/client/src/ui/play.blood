@@ -454,6 +454,7 @@ fn PlayView.stage(mut v: PlayView, mut g: Gfx, snap: actuon_client.session.Snaps
     let u = g.unit()
     let radius = 10.0 * u
     if std.mem.take(mut v.bga) is .Some(b) {
+        g.rect(x, y, w, w, actuon_client.skin.Color { r: 0, g: 0, b: 0 })
         b.draw(mut g, v.chart.bga, t, snap, actuon_client.skin.Rect { x, y, w, h: w }, 1)
         v.bga = .Some(move b)
         return g.corners(x, y, w, w, radius, CANVAS)

@@ -12,7 +12,7 @@ void *actuon_tree_open(const char *path) {
     HANDLE h = INVALID_HANDLE_VALUE;
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, n))
         h = FindFirstChangeNotificationW(wide, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME |
-            FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+            FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES);
     free(wide);
     return h == INVALID_HANDLE_VALUE ? NULL : h;
 }
@@ -23,6 +23,7 @@ void actuon_tree_close(void *h) { FindCloseChangeNotification(h); }
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
+#include <sys/mount.h>
 
 typedef struct {
     FSEventStreamRef stream;
@@ -50,6 +51,8 @@ void actuon_tree_close(Tree *tree) {
 }
 
 Tree *actuon_tree_open(const char *path) {
+    struct statfs fs;
+    if (statfs(path, &fs) || !(fs.f_flags & MNT_LOCAL)) return NULL;
     CFStringRef name = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
     if (!name) return NULL;
     CFArrayRef paths = CFArrayCreate(NULL, (const void **)&name, 1, &kCFTypeArrayCallBacks);

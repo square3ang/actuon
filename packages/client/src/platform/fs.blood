@@ -162,14 +162,18 @@ pub fn climbs(path: str) -> bool {
     path.replace("\\", "/").split("/").contains("..")
 }
 
+pub fn relative_asset(path: str) -> bool {
+    !path.is_empty() && !std.path.is_abs_in(std.path.host_flavor(), path) && !climbs(path) && !(std.os.windows() && path.contains(":"))
+}
+
 /// Exact, then case-insensitive, then other extensions: charts often say .wav where the package ships .ogg.
 pub fn resolve_asset(dir: str, rel: str, exts: [str]) -> Option<str> needs { std.sys.Fs } {
     // Reject escapes: chart files are untrusted and must not read outside their folder.
-    if rel.is_empty() || std.path.is_abs(rel) || climbs(rel) { return .None }
+    if !relative_asset(rel) { return .None }
     let exact = std.path.join(dir, rel)
     if exists(exact) { return .Some(exact) }
-    let folder = std.path.parent(exact) ?? dir.clone()
-    let base = std.path.file_name(rel) ?? return .None
+    let folder = std.path.parent_in(std.path.host_flavor(), exact) ?? dir.clone()
+    let base = std.path.file_name_in(std.path.host_flavor(), rel) ?? return .None
     let (stem, own_ext) = split_ext(base)
     // The usual case, .wav in the chart and .ogg on disk, needs no listing of a folder that may hold thousands.
     for ext in exts {

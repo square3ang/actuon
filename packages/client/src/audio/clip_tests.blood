@@ -35,14 +35,15 @@ priv fn blip() -> Vec<u8> {
     out
 }
 
-test "a chart's sounds become a faded clip, and a soundless, broken or canceled one is refused" {
+test "a silent chart keeps its graph, an audible one fades, and broken or canceled charts fail" {
     provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("clip")?
         defer std.test.TempDir.close_quiet(move tmp)
         let chart = tmp.join("a.bms")?
         let go = Atomic.new(false)
         std.sys.Fs.write(chart, b"#BPM 120\n#WAV01 a.wav\n#00111:01\n")?
-        assert (try render(chart, 1000, go)) is .Err(.Silent)
+        let silent = render(chart, 1000, go)?
+        assert silent.data.is_empty() && silent.density.any({ n => n > 0 })
 
         std.sys.Fs.write(tmp.join("a.wav")?, blip())?
         // A tenth of a second, from 2 s.

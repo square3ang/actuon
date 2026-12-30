@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 static CURLcode initialized;
@@ -135,6 +136,18 @@ uint64_t actuon_http_new(const char *url, int32_t allow, int32_t (*private_ip)(u
     SET(DISALLOW_USERNAME_IN_URL, 1L);
     SET(URL, url);
     SET(USERAGENT, "Actuon");
+#ifdef __linux__
+    static const char *const bundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"
+    };
+    for (size_t i = 0; i < sizeof bundles / sizeof *bundles; i++) {
+        if (access(bundles[i], R_OK) == 0) {
+            SET(CAINFO, bundles[i]);
+            break;
+        }
+    }
+#endif
     SET(CONNECTTIMEOUT_MS, 10000L);
     SET(WRITEFUNCTION, collect);
     SET(WRITEDATA, t);

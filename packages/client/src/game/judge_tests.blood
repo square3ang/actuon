@@ -13,7 +13,7 @@ fn wait_until(ready: () -> bool) -> bool needs { std.sys.Clock } {
     false
 }
 
-test "a key is judged with no frame drawn, and a paused play leaves the keys alone" {
+test "a key is judged with no frame drawn and can be released during pause" {
     provide { std.sys.Host, actuon_client.engine.Live, std.Log.Null, std.tasks.PoolTasks } {
         let e = actuon_client.engine.Engine.new(48000, "", actuon_client.engine.Device { silent: true })
         let input = actuon_client.input.Input.new()
@@ -33,14 +33,11 @@ test "a key is judged with no frame drawn, and a paused play leaves the keys alo
                 shown.snap.held[lane]
             })
             j.pause(e, true)
-            // A step already waiting for keys may take one more.
-            std.sys.Clock.sleep(std.time.millis(50))
             input.push(actuon_client.input.Raw { mono_ns: std.sys.Clock.now(), code, down: false })
-            std.sys.Clock.sleep(std.time.millis(50))
-            j.show(mut shown)
-            let left: Vec<actuon_client.input.Raw> = []
-            input.take(mut left, 0)
-            let paused = shown.snap.held[lane] && left.len() == 1
+            let paused = wait_until({ =>
+                j.show(mut shown)
+                !shown.snap.held[lane]
+            })
             let ended = j.take() is .Some(s) && !s.was_paused && j.take().is_none()
             j.stop()
             std.tasks.Task.join_ok(move judging)

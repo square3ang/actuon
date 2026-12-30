@@ -25,12 +25,12 @@
 
 #ifdef _WIN32
 static const char *const asset_paths[6] = {
-    "assets/fonts/SUITE-Medium.ttf",
-    "assets/fonts/SUITE-ExtraBold.ttf",
-    "assets/fonts/NotoSansCJK-Medium.ttc",
-    "assets/fonts/NotoSansCJK-Bold.ttc",
-    "assets/brand/logo.png",
-    "assets/brand/icon.png",
+    "SUITE-Medium.ttf",
+    "SUITE-ExtraBold.ttf",
+    "NotoSansCJK-Medium.ttc",
+    "NotoSansCJK-Bold.ttc",
+    "logo.png",
+    "icon.png",
 };
 static struct { uint8_t *data; size_t len; } win_assets[6];
 static bool load_win_asset(uint32_t which, const uint8_t **data, size_t *len) {

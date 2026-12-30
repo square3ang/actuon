@@ -31,6 +31,7 @@ pub struct Watch {
     paths: Map<i32, str>
     roots: Vec<str>
     trees: Vec<u64> = []
+    tree_paths: Vec<str> = []
     lost: bool
     /// Set once the system runs out of watches: retrying would cost a full pass every time.
     off: bool
@@ -65,9 +66,11 @@ fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs 
 fn Watch.start(mut w: Watch) -> bool needs { std.sys.Fs, Mounts } {
     if !std.os.linux() {
         for root in w.roots {
-            let h = Mounts.open_tree(actuon_client.fs.c_bytes(root))
+            let real = std.path.resolve(root) ?? root.clone()
+            let h = Mounts.open_tree(actuon_client.fs.c_bytes(real))
             if h == 0 { w.clear(); return false }
             w.trees.push(h)
+            w.tree_paths.push(real)
         }
         return true
     }
@@ -81,7 +84,15 @@ fn Watch.ep(w: Watch) -> i32 { if w.handles is .Some(h) { h.ep } else { -1 } }
 
 /// Before the folder is listed, so a change made during the listing still shows next time.
 fn Watch.add(mut w: Watch, path: str, real: str) needs { std.sys.Fs, std.sys.Stdio, Mounts } {
-    if w.lost || !std.os.linux() { return }
+    if w.lost { return }
+    if !std.os.linux() {
+        if w.tree_paths.any({ root => holds(root, real) }) { return }
+        let h = Mounts.open_tree(actuon_client.fs.c_bytes(real))
+        if h == 0 { w.lost = true; return }
+        w.trees.push(h)
+        w.tree_paths.push(real.clone())
+        return
+    }
     // A folder nobody watches could change unnoticed, as on a network drive or an unplugged one.
     if on_remote_fs(path) {
         w.lost = true
@@ -128,6 +139,7 @@ fn Watch.drop_tree(mut w: Watch, path: str) needs { std.sys.Fs } {
 fn Watch.clear(mut w: Watch) needs { std.sys.Fs, Mounts } {
     for h in w.trees { Mounts.close_tree(h) }
     w.trees.clear()
+    w.tree_paths.clear()
     for folder in w.dirs.values_view() { std.sys.pal_watch_linux_rm_watch(w.fd(), folder.wd) }
     w.dirs.clear()
     w.paths.clear()

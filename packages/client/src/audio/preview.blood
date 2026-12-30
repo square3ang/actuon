@@ -10,7 +10,7 @@ struct Want { path: str, from_chart: bool }
 
 /// `sound` is the engine's id for it.
 @derive(Eq, Show)
-pub struct Ready { pub path: str, pub sound: u64, pub graph: Vec<u32> }
+pub struct Ready { pub path: str, pub sound: u64, pub graph: Vec<u32>, pub audible: bool = true }
 
 struct State { want: Option<Want> = .None, ready: Option<Ready> = .None }
 
@@ -61,6 +61,11 @@ fn take_next(mut s: State, stale: Atomic<bool>) -> Next {
     let next = Next {}
     if s.ready is .Some(r) {
         if s.want is .Some(w) && w.path == r.path { return next }
+        if s.want.is_some() {
+            next.job = s.want.clone()
+            stale.store(false, .Release)
+            return next
+        }
         next.drop = .Some(r.sound)
     }
     s.ready = .None
@@ -84,8 +89,10 @@ fn Preview.make(p: Preview, e: actuon_client.engine.Engine, job: Want) needs { A
     let made = (if job.from_chart { (try actuon_client.clip.render(job.path, e.rate, p.stale)).ok() } else { decode_file(job.path, e.rate, p.stale) }) ?? actuon_client.clip.Clip { data: [], density: [] }
     if p.stale.load(.Acquire) { return }
     let graph = made.density.clone()
+    let audible = !made.data.is_empty()
     let sound = e.add_sound(made.data) ?? return std.sys.Clock.sleep(std.time.millis(POLL_MS))
-    p.state.with({ mut s => s.ready = .Some(Ready { path: job.path.clone(), sound, graph }) })
+    let old = p.state.with({ mut s => std.mem.replace(mut s.ready, .Some(Ready { path: job.path.clone(), sound, graph, audible })) })
+    if old is .Some(r) { e.drop_sound(r.sound) }
 }
 
 fn decode_file(path: str, rate: u32, stale: Atomic<bool>) -> Option<actuon_client.clip.Clip> needs { std.sys.Fs, actuon_client.decode.Decoders } {

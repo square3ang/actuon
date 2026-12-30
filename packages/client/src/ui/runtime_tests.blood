@@ -1,5 +1,28 @@
 namespace actuon_client.ui
 
+test "SDL event age survives the change of clock origin" {
+    assert event_time(84, 100, 10100) == 10084
+    assert event_time(0, 100, 10100) == 10100
+    assert event_time(101, 100, 10100) == 10100
+}
+
+test "screenshot names sort in local time" {
+    assert shot_name([2026, 3, 4, 5, 12, 1, 9]) == "actuon-20260304-051201-009.png"
+}
+
+test "auto BGA is for autoplay and replay only" {
+    let cfg = actuon_client.config.Config { bga: true, bga_auto: true }
+    let p = actuon_client.session.Params { path: "" }
+    assert !show_bga(cfg, p)
+    p.autoplay = true
+    assert show_bga(cfg, p)
+    p.autoplay = false
+    p.replay = .Some(actuon_core.Replay {})
+    assert show_bga(cfg, p)
+    cfg.bga = false
+    assert !show_bga(cfg, p)
+}
+
 test "a newer release is visible outside settings and installation prompts a restart" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let db = actuon_client.db.Db.open(":memory:")?
@@ -20,6 +43,17 @@ test "a newer release is visible outside settings and installation prompts a res
     }
 }
 
+test "canceling a stage ends the course before the next play" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db, scene: .Loading }
+        a.course = .Some(CourseRun { id: 1, name: "", paths: ["a", "b"], limits: actuon_client.table.CourseLimits {}, random: .Off })
+        a.cancel_load()
+        assert a.course.is_none() && a.load.canceled && a.scene is .Select
+    }
+}
+
 test "editor preview does not record and stop returns to select" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let db = actuon_client.db.Db.open(":memory:")?
@@ -28,6 +62,7 @@ test "editor preview does not record and stop returns to select" {
         a.editor_command = .Some(actuon_client.editor.Command { file: "test.bms", measure: 3 })
         a.launch_editor()
         assert a.load.start.measure == .Some(3) && a.load.start.params.autoplay && !a.load.start.record
+        assert a.load.can_start(a.load.at, 5000)
         a.editor_command = .Some(actuon_client.editor.Command { stop: true })
         a.launch_editor()
         assert a.scene is .Select && a.load.start.measure.is_none()

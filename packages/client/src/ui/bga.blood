@@ -188,7 +188,6 @@ fn Bga.draw(mut b: Bga, mut g: Gfx, events: [actuon_core.BgaEvent], t: i64, snap
         if id != b.cur.id[i] && id >= 0 && id.to_u64() < b.media.len() && b.media[id.to_u64()] is .Video(v) { Videos.clock(v.id, -1) }
     }
     b.shown = b.cur.id
-    g.rect(dst.x, dst.y, dst.w, dst.h, actuon_client.skin.Color { r: 0, g: 0, b: 0 })
     let poor = snap.last_judge >= 3 && snap.last_judge != 255 && t - snap.judge_at_us < POOR_SHOW_US && b.cur.id[2] >= 0
     if poor { return b.draw_slot(mut g, 2, t, dst, stretch, alpha) }
     b.draw_slot(mut g, 0, t, dst, stretch, alpha)

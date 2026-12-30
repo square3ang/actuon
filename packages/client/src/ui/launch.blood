@@ -1,5 +1,19 @@
 namespace actuon_client.ui
 
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: actuon [chart] [--auto] [--replay FILE] [--from-ms N] [--version] [--null-audio] [--shot FILE] [--shot-after-ms N] [--shot-keys F10,Down] [--decide]\n       actuon -P [-N<measure>] FILE | -S\n       actuon fetch-chart MD5 | fetch-table URL | ir-register URL NAME | ir-login URL NAME | ir-rival NAME")
+    2
+}
+
+fn fetch_table(db: actuon_client.db.Db, url: str) -> Option<actuon_client.table.Stored> needs { actuon_client.db.Access, actuon_client.web.Net, std.sys.Stdio } {
+    try { Option.Some(actuon_client.table.fetch(db, url)?) } catch {
+        actuon_client.table.BadTable { why } | actuon_client.db.DbError { why, .. } => {
+            std.sys.Stdio.eprintln("table fetch failed: $url: $why")
+            .None
+        },
+    }
+}
+
 fn network_command(args: [str], data: str) -> u8 needs { Runtime } {
     let cmd = args[0]
     let login = cmd is "ir-register" | "ir-login"
@@ -7,23 +21,26 @@ fn network_command(args: [str], data: str) -> u8 needs { Runtime } {
     if cmd == "fetch-table" {
         let db = actuon_client.db.open_main(data) ?? return 1
         defer db.close()
-        let result = actuon_client.table.fetch(db, args[1]) ?? return 1
+        let result = fetch_table(db, args[1]) ?? return 1
         std.sys.Stdio.write_out("${result.songs} songs, ${result.courses} courses\n") ?? return 1
         return 0
     }
     let loaded = actuon_client.config.load(data)
     if cmd == "fetch-chart" {
-        if loaded.cfg.roots.is_empty() { return 1 }
+        if loaded.cfg.roots.is_empty() { std.sys.Stdio.eprintln("Add a song folder first."); return 1 }
         let url = actuon_client.download.expand(loaded.cfg.download_url, args[1])
         let job = actuon_client.download.Job.new(url, url, loaded.cfg.roots[0], args[1]) ?? return 2
         job.run()
         return if job.state.load(.Acquire) == actuon_client.download.DONE { 0 } else { 1 }
     }
     if cmd == "ir-rival" {
-        if loaded.cfg.ir_token.is_empty() || args[1] is "." | ".." { return 1 }
+        if loaded.cfg.ir_token.is_empty() { std.sys.Stdio.eprintln("Sign in first."); return 1 }
+        if args[1] is "." | ".." { return 2 }
         let server = actuon_client.ir.Server { base: loaded.cfg.ir_url, token: loaded.cfg.ir_token }
         let status = actuon_client.ir.add_rival(server, args[1]) ?? return 1
-        return if status / 100 == 2 { 0 } else { 1 }
+        if status / 100 == 2 { return 0 }
+        std.sys.Stdio.eprintln("server said $status")
+        return 1
     }
     let url = args[1].clone()
     while url.ends_with("/") { url = url[..url.len() - 1].clone() }
@@ -44,7 +61,7 @@ fn network_command(args: [str], data: str) -> u8 needs { Runtime } {
     let password = if text.ends_with("\r\n") { text[..text.len() - 2].clone() } else if text.ends_with("\n") { text[..text.len() - 1].clone() } else { return 2 }
     if password.is_empty() || password.contains("\n") { return 2 }
     let reply = actuon_client.ir.account(url, args[2], password, if cmd == "ir-login" { .Login } else { .Register }) ?? return 1
-    loaded.cfg.ir_token = reply.token ?? return 1
+    loaded.cfg.ir_token = reply.token ?? { std.sys.Stdio.eprintln("server said ${reply.status}"); return 1 }
     loaded.cfg.ir_url = url
     actuon_client.config.save(data, loaded.file, loaded.cfg) ?? return 1
     std.sys.Stdio.write_out("logged in as ${args[2]}; token saved\n") ?? ()

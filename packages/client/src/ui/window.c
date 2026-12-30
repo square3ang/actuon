@@ -122,11 +122,11 @@ static void SDLCALL on_picked(void *ud, const char *const *files, int filter) {
     (void)ud;
     (void)filter;
     SDL_free(picked);
-    picked = SDL_strdup(files && files[0] ? files[0] : "");
+    picked = SDL_strdup(!files ? "\n" : files[0] ? files[0] : "");
     SDL_SetAtomicInt(&picked_ready, 1);
 }
 
-static const SDL_DialogFileFilter db_files[] = {{"Database", "db"}, {"All files", "*"}};
+static const SDL_DialogFileFilter db_files[] = {{"Database", "db;sqlite;sqlite3"}, {"All files", "*"}};
 
 void actuon_pick_path(SDL_Window *win, bool folder) {
     SDL_SetAtomicInt(&picked_ready, 0);
