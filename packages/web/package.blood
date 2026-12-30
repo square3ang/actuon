@@ -3,6 +3,7 @@ Package {
     entry: "actuon_web.main"
     deps: [
         Dep { name: "html", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
