@@ -154,7 +154,7 @@ fn megabytes(n: u64) -> str {
 }
 
 pub fn progress_text(done: u64, total: u64) -> str {
-    if total > 0 { "Downloading ${megabytes(done)} / ${megabytes(total)} MB" } else { "Downloading ${megabytes(done)} MB" }
+    if total > 0 { "${megabytes(done)} / ${megabytes(total)} MB" } else { "${megabytes(done)} MB" }
 }
 
 pub const RUNNING: u8 = 0

@@ -215,9 +215,16 @@ fn App.draw_search(mut a: App, left: f32, right: f32) needs { Ui } {
     }
 }
 
+fn App.transfer_status(a: App) -> str {
+    if !a.sel.status.is_empty() || a.sel.queue.is_empty() { return a.sel.status.clone() }
+    let .Some(d) = a.sel.download else { return "" }
+    let progress = if d.extracting { a.g.tr("Extracting...") } else { a.g.tr("Downloading...") }
+    "$progress  ${a.sel.queue[0].title}  ·  ${actuon_client.download.progress_text(d.done, d.total)}"
+}
+
 fn App.draw_status_pill(mut a: App) needs { Ui } {
     if a.sel.searching { return }
-    let msg = if a.sel.scanning is .Some(n) { a.g.fill("Scanning... {d}", ["$n"]) } else { a.sel.status.clone() }
+    let msg = if a.sel.scanning is .Some(n) { a.g.fill("Scanning... {d}", ["$n"]) } else { a.transfer_status() }
     if msg.is_empty() { return }
     let u = a.g.unit()
     let size = a.g.scaled(13.0)
@@ -327,6 +334,10 @@ fn App.draw_wheel(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
     a.g.unclip()
 }
 
+fn Row.shown_level(row: Row) -> str {
+    if row.song is .Some(song) { song.shown_level() } else { row.table_level.clone() }
+}
+
 fn App.draw_wheel_row(mut a: App, i: u64, wheel_x: f32, width: f32, cy: f32, row_h: f32, in_view: bool) needs { Ui } {
     let u = a.g.unit()
     a.load_row(i)
@@ -352,27 +363,40 @@ fn App.draw_wheel_row(mut a: App, i: u64, wheel_x: f32, width: f32, cy: f32, row
     if on || hover { a.g.outline(x, y, rw, h, r, if on { 3.0 * u } else { 2.0 * u }, if on { ACCENT } else { SKY.alpha(155) }) }
     let size = a.g.scaled(20.0)
     let right = wheel_x + width * 0.96
-    let .Some(song) = row.song else {
-        let col = if row.kind is .Missing { DIM } else { WHITE }
+    if row.song.is_none() && !(row.kind is .Missing) {
+        let col = WHITE
         a.g.text_clip(row.label, wheel_x + 26.0 * u, centered_y(cy, 0.0, size), std.f32.max(width - 90.0 * u, 0.0), size, col)
         a.g.stroke(right - 8.0 * u, cy - 6.0 * u, right - 2.0 * u, cy, 2.0 * u, col)
         a.g.stroke(right - 2.0 * u, cy, right - 8.0 * u, cy + 6.0 * u, 2.0 * u, col)
         return
     }
-    let level = song.shown_level()
+    let level = row.shown_level()
     let ls = a.g.scaled(if level.len() > 3 { 17.0f32 } else { 24.0f32 })
     let level_w = std.f32.min(width * 0.12, a.g.measure(level, ls))
     let lx = wheel_x + width * 0.073
-    a.g.text_clip(level, lx - level_w / 2.0, centered_y(cy, 0.0, ls), level_w, ls, if on { WHITE } else { diff_color(song.difficulty) })
+    let color = if on { WHITE } else if row.song is .Some(song) { diff_color(song.difficulty) } else { DIM }
+    a.g.text_clip(level, lx - level_w / 2.0, centered_y(cy, 0.0, ls), level_w, ls, color)
     let tx = std.f32.max(lx + level_w / 2.0 + 10.0 * u, wheel_x + width * 0.135)
-    let tw = std.f32.max(0.0, right - tx - 110.0 * u)
     let small = a.g.scaled(14.0)
     let sub = if on { WHITE } else { rgb(0xd1def1) }
     let sy = centered_y(cy + 13.0 * u, 0.0, small)
-    a.g.text_clip(row.label, tx, centered_y(cy - 11.0 * u, 0.0, size), tw, size, WHITE)
-    let diff = difficulty_name(song.difficulty)
-    let detail = if diff.is_empty() { song.artist.clone() } else { diff }
-    let text = if detail.is_empty() { mode_name(song.mode) } else { "${mode_name(song.mode)}  ·  $detail" }
+    let reserve = 110.0 * u
+    if row.kind is .Missing {
+        let pos = a.sel.queue_position(row.download_id())
+        let badge = a.download_label(row, false)
+        let bw = std.f32.max(92.0 * u, a.g.measure(badge, small) + 26.0 * u)
+        reserve = bw + 16.0 * u
+        let active = pos is .Some(0)
+        let ink = if active { ACCENT } else if pos.is_some() { SKY } else { DIM }
+        a.g.round(right - bw, cy - 15.0 * u, bw, 30.0 * u, 15.0 * u, if pos.is_some() { ink.alpha(32) } else { WELL })
+        a.g.text_centered(badge, right - bw / 2.0, centered_y(cy, 0.0, small), small, ink)
+        if active && a.sel.download is .Some(d) { a.g.download_bar(d, tx, y + h - 5.0 * u, right - tx) }
+    }
+    let tw = std.f32.max(0.0, right - tx - reserve)
+    a.g.text_clip(row.label, tx, centered_y(cy - 11.0 * u, 0.0, size), tw, size, if on || row.song.is_some() { WHITE } else { DIM })
+    let .Some(song) = row.song else { return a.g.text_clip(row.detail, tx, sy, tw, small, if on { WHITE } else { DIM }) }
+    let parts: Vec<str> = [mode_name(song.mode), difficulty_name(song.difficulty), song.artist.clone()]
+    let text = std.text.join(parts.filter({ s => !s.is_empty() }), "  ·  ")
     let inset = if song.favorite { 19.0 * u } else { 0.0f32 }
     if song.favorite { a.g.heart(tx + 7.0 * u, cy + 13.0 * u, 7.0 * u, SKY) }
     a.g.text_clip(text, tx + inset, sy, std.f32.max(0.0, tw - inset), small, sub)
@@ -459,7 +483,7 @@ fn App.draw_cover(mut a: App, row: Row, x: f32, y: f32, w: f32, h: f32, favorite
     let title_size = a.g.scaled(std.f32.min(56.0, h / u * 0.18))
     while title_size > a.g.scaled(24.0) && a.g.measure(row.label, title_size) > tw { title_size = title_size.saturating_sub(std.num.max(1, a.g.scaled(8.0))) }
     let title_h = a.g.measure_size(row.label, title_size).1
-    let sub = if row.song is .Some(song) { song.artist.clone() } else if row.kind is .Missing { a.g.tr("download this chart") } else { a.g.tr("open") }
+    let sub = if row.song is .Some(song) { song.artist.clone() } else if row.kind is .Missing { row.detail.clone() } else { a.g.tr("open") }
     let sub_size = a.g.scaled(16.0)
     let sub_h = a.g.measure_size(sub, sub_size).1
     let sub_y = y + h - inset - 12.0 * u - sub_h / 2.0
@@ -482,9 +506,9 @@ fn App.draw_cover(mut a: App, row: Row, x: f32, y: f32, w: f32, h: f32, favorite
 fn App.draw_no_cover(mut a: App, row: Row, cx: f32, cy: f32, w: f32, strength: f32) needs { Ui } {
     let alpha = 135.0 * strength
     let col = SKY.alpha(alpha.to_u8())
-    if row.song is .Some(song) {
+    if row.song.is_some() || !row.table_level.is_empty() {
         let size = a.g.scaled(72.0)
-        let level = song.shown_level()
+        let level = row.shown_level()
         let tw = std.f32.min(w * 0.85, a.g.measure(level, size))
         a.g.text_clip(level, cx - tw / 2.0, centered_y(cy, 0.0, size), tw, size, col)
     } else if row.kind is .Group && row.id == 2 {
@@ -497,15 +521,54 @@ fn App.draw_no_cover(mut a: App, row: Row, cx: f32, cy: f32, w: f32, strength: f
     }
 }
 
+fn App.download_label(a: App, row: Row, button: bool) -> str {
+    let id = row.download_id()
+    if a.sel.downloaded.contains(id) { return a.g.tr("Download finished") }
+    if a.sel.queue_position(id) is .Some(i) {
+        if i > 0 { return a.g.fill("Queued {d}", ["$i"]) }
+        if a.sel.download is .Some(d) {
+            if d.extracting { return a.g.tr("Extracting...") }
+            if d.total > 0 { return a.g.fill("Downloading {d}%", ["${std.num.min(d.done, d.total) * 100 / d.total}"]) }
+        }
+        return a.g.tr("Downloading...")
+    }
+    if !button { a.g.tr("Download") } else if a.sel.queue.is_empty() { a.g.tr("download this chart") } else { a.g.tr("Add to queue") }
+}
+
+fn Gfx.download_bar(mut g: Gfx, d: DownloadView, x: f32, y: f32, w: f32) {
+    let h = 3.0 * g.unit()
+    g.rect(x, y, w, h, RULE)
+    if d.total > 0 { g.rect(x, y, w * std.num.min(d.done, d.total).to_f32() / d.total.to_f32(), h, ACCENT) }
+}
+
+fn App.draw_queue(mut a: App, x: f32, y: f32, w: f32) needs { Ui } {
+    let .Some(d) = a.sel.download else { return }
+    let n = a.sel.queue.len()
+    if n == 0 { return }
+    let u = a.g.unit()
+    let small = a.g.scaled(15.0)
+    let progress = if d.extracting { a.g.tr("Extracting...") } else { actuon_client.download.progress_text(d.done, d.total) }
+    a.g.text("${a.g.tr("Download queue")}  ·  $n", x, y, small, SKY)
+    a.g.text_right(progress, x + w, y, small, DIM)
+    a.g.text_clip(a.sel.queue[0].title, x, y + 28.0 * u, w, a.g.scaled(21.0), WHITE)
+    a.g.download_bar(d, x, y + 64.0 * u, w)
+    for i in 1..std.num.min(n, 3) {
+        let ty = y + (52.0 + 30.0 * i.to_f32()) * u
+        a.g.text("0$i", x, ty, small, SKY)
+        a.g.text_clip(a.sel.queue[i].title, x + 36.0 * u, ty, w - 36.0 * u, small, DIM)
+    }
+}
+
 fn App.draw_chart_info(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
-    if a.sel.cursor >= a.sel.rows.len() { return }
-    let row = a.sel.rows[a.sel.cursor].clone()
     let u = a.g.unit()
     let x = a.g.w * 0.04
     let w = wheel_x - x * 2.0
     let extra = a.g.body_inset()
     let top = 94.0 * u + extra * 0.45
     let bottom = dock_y - 180.0 * u - extra * 0.6
+    if !a.sel.on_song() { a.draw_queue(x, bottom + 20.0 * u, w) }
+    if a.sel.cursor >= a.sel.rows.len() { return }
+    let row = a.sel.rows[a.sel.cursor].clone()
     a.draw_cover(row, x, top, w, bottom - top, true)
     // A click on the cover's heart reloads the rows.
     let .Some(song) = a.sel.song() else { return }
@@ -612,7 +675,7 @@ fn App.draw_dock(mut a: App, dock_y: f32) needs { Ui } {
 fn App.draw_play_button(mut a: App, cy: f32, size: u32) -> f32 needs { Ui } {
     let u = a.g.unit()
     let has_row = a.sel.cursor < a.sel.rows.len()
-    let label = if a.sel.on_song() && !a.versus.picking { if a.sel.autoplay { a.g.tr("Autoplay") } else { a.g.tr("Play") } } else if has_row && a.sel.rows[a.sel.cursor].kind is .Missing { a.g.tr("download this chart") } else { a.g.tr("open") }
+    let label = if a.sel.on_song() && !a.versus.picking { if a.sel.autoplay { a.g.tr("Autoplay") } else { a.g.tr("Play") } } else if has_row && a.sel.rows[a.sel.cursor].kind is .Missing { a.download_label(a.sel.rows[a.sel.cursor], true) } else { a.g.tr("open") }
     let pw = a.g.measure(label, size)
     let w = std.f32.max(pw + 134.0 * u, 216.0 * u)
     let x = a.g.w * 0.96 - w
@@ -755,7 +818,6 @@ fn App.draw_select(mut a: App) needs { Ui } {
     let drop_click = a.sel.drop.capture(mut a.g)
     a.tick_scan()
     a.sel.status_fade.tick(mut a.sel.status, Ticks.ms())
-    a.tick_download()
     if a.sel.searching && a.sel.search != a.text {
         a.sel.search = a.text.clone()
         a.sel.cursor = 0
@@ -946,9 +1008,9 @@ fn App.draw_over_skin(mut a: App) needs { Ui } {
         a.g.text(a.g.fill("SEARCH: {s}_", [a.text.clone()]), 26.0 * u, 18.0 * u, a.g.scaled(16.0), CYAN)
     } else if a.sel.scanning is .Some(n) {
         a.g.text(a.g.fill("Scanning... {d}", ["$n"]), 26.0 * u, 8.0 * u, a.g.scaled(14.0), DIM)
-    } else if !a.sel.status.is_empty() {
+    } else if !a.transfer_status().is_empty() {
         a.g.panel(10.0 * u, 8.0 * u, a.g.w - 20.0 * u, 40.0 * u, "")
-        a.g.text_clip(a.sel.status, 26.0 * u, 19.0 * u, a.g.w - 52.0 * u, a.g.scaled(14.0), SKY)
+        a.g.text_clip(a.transfer_status(), 26.0 * u, 19.0 * u, a.g.w - 52.0 * u, a.g.scaled(14.0), SKY)
     }
     if a.sel.rows.is_empty() { a.g.text_centered(a.empty_text(), a.g.w * 0.72, a.g.h * 0.48, a.g.scaled(16.0), WHITE) }
 }

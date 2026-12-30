@@ -169,7 +169,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.3.1", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.3.2", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -1022,8 +1022,7 @@ fn App.dispatch(mut a: App, mut o: Online, j: Jobs, wish: Wish) needs { Ui, std.
                 }
                 Shared.release(move job)
             }
-            a.sel.download = .None
-            a.sel.status = a.g.tr("Could not start download")
+            a.finish_download(false, a.g.tr("Could not start download"))
         },
         .DropDownload => drop_download(std.mem.take(mut o.download)),
         .CheckUpdate | .InstallUpdate => if !o.updating && !o.installed {
@@ -1059,6 +1058,7 @@ fn App.poll_online(mut a: App, mut o: Online, j: Jobs) needs { Ui } {
         a.sel.download = .Some(view)
         if view.state != actuon_client.download.RUNNING { drop_download(std.mem.take(mut o.download)) }
     }
+    a.tick_download()
     if o.sync is .Some(upload) {
         if upload { a.say("Uploading {d} of {d}...", ["${j.sync.done.load(.Acquire)}", "${j.sync.total.load(.Acquire)}"]) }
         else { a.say("Downloading...") }

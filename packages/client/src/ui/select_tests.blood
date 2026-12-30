@@ -1,5 +1,46 @@
 namespace actuon_client.ui
 
+test "search includes missing table charts once and queues their own links in order" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("actuon-queue")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = actuon_client.db.open_main(dir.path())?
+        defer db.close()
+        db.exec(r#"
+INSERT INTO song(path,folder,sha256,md5,title,artist) VALUES('p','f','sha','md','Blue local','Sky');
+INSERT INTO bms_table(url,name,symbol) VALUES('u','Table','★'),('v','Other','☆');
+INSERT INTO table_song(url,level,ord,md5,sha256,title,artist,zip_url) VALUES
+ ('u','3',1,'md','','Blue local','Sky',''),
+ ('u','3',2,'','sha','Blue local','Sky',''),
+ ('u','3',3,'a','','Blue A','Sky','first'),
+ ('v','4',4,'a','','Blue A','Sky','first'),
+ ('v','4',5,'','b','Blue B','Sky','second'),
+ ('u','5',6,'c','','Blue C','Else','third');
+"#)?
+        let a = App { data: "", db }
+        a.cfg.roots = ["library"]
+        a.cfg.download_url = ""
+        a.sel.search = "blue SKY"
+        a.reload()
+        assert a.sel.rows.len() == 3 && a.sel.on_song()
+        let first = a.sel.rows[1].clone()
+        let second = a.sel.rows[2].clone()
+        assert second.kind is .Missing && second.table_level == "☆4" && second.detail == "Sky  ·  Other"
+        a.start_download(first)
+        a.start_download(first)
+        a.start_download(second)
+        assert a.sel.queue.len() == 2 && a.wishes.len() == 1
+        assert a.sel.queue[1].own_url == "v" && a.sel.queue[1].id == "b"
+        a.sel.download = .Some(DownloadView { state: actuon_client.download.FAILED })
+        a.tick_download()
+        assert a.sel.queue.len() == 1 && a.sel.queue[0].url == "second" && a.wishes.len() == 2
+        a.sel.download = .Some(DownloadView { state: actuon_client.download.DONE })
+        a.tick_download()
+        a.start_download(second)
+        assert a.sel.queue.is_empty() && a.sel.scanning.is_some()
+    }
+}
+
 test "song rows are listed in order and read when the cursor or the wheel reaches them" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let dir = std.test.TempDir.with_prefix("actuon-select")?

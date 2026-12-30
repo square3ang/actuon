@@ -13,6 +13,10 @@ struct Row {
     target: str = ""
     /// Folder rows: their picture. Missing rows: the table's download link.
     extra: str = ""
+    source: str = ""
+    table_level: str = ""
+    detail: str = ""
+    sha: str = ""
     id: i64 = 0
 }
 
@@ -41,6 +45,10 @@ enum SelectDrop { None, Sort, Mode, Replay }
 /// What the main loop last saw of the running download.
 @derive(Copy)
 struct DownloadView { state: u8 = actuon_client.download.RUNNING, extracting: bool = false, done: u64 = 0, total: u64 = 0 }
+
+struct ChartDownload { id: str, title: str, url: str, own_url: str }
+
+fn Row.download_id(row: Row) -> str { if row.target.is_empty() { row.sha.clone() } else { row.target.clone() } }
 
 /// `lines` is `.None` until the server answers.
 struct Query { title: str, rivals: bool = false, lines: Option<Vec<str>> = .None, failed: bool = false }
@@ -90,6 +98,8 @@ struct SelectState {
     scan_again: bool = false
     last_scan_ms: u64 = 0
     download: Option<DownloadView> = .None
+    queue: Vec<ChartDownload> = []
+    downloaded: Vec<str> = []
     download_seen: u64 = 0
     download_moved_ms: u64 = 0
     tables_busy: bool = false
@@ -229,7 +239,7 @@ fn App.scan_done(mut a: App, changed: bool) needs { Ticks, actuon_client.db.Acce
     a.sel.scanning = .None
     a.sel.last_scan_ms = Ticks.ms()
     if changed { a.reload() }
-    if a.sel.scan_again { a.start_scan() }
+    if a.sel.scan_again { a.start_scan() } else { a.sel.downloaded = [] }
 }
 
 fn App.tick_scan(mut a: App) needs { Ticks } { if a.sel.scanning.is_none() && Ticks.ms() - a.sel.last_scan_ms > SCAN_INTERVAL_MS { a.start_scan() } }
@@ -309,16 +319,27 @@ fn like_pattern(word: str, anywhere: bool) -> str {
 struct Search { sql: str, args: Vec<actuon_client.db.Arg> }
 
 /// `mode` -1 finds every mode.
-fn search_of(text: str, sort: u8, mode: i64) -> Search {
-    let words = words_of(text)
+fn search_of(words: Vec<str>, sort: u8, mode: i64, missing: bool) -> Search {
     let args: Vec<actuon_client.db.Arg> = []
     let tests: Vec<str> = []
+    let fields: Vec<str> = if missing { ["title", "artist"] } else { ["title", "artist", "subtitle", "subartist", "genre"] }
     for w in words {
         args.push(.Text(like_pattern(w, true)))
         let n = args.len()
         let columns: Vec<str> = []
-        for col in ["title", "subtitle", "artist", "subartist", "genre"] { columns.push("(s.$col<>'' AND fold(s.$col) LIKE (SELECT fold(?$n)) ESCAPE '\\')") }
+        for col in fields {
+            columns.push("(s.$col<>'' AND fold(s.$col) LIKE (SELECT fold(?$n)) ESCAPE '\\')")
+        }
         tests.push("(${std.text.join(columns, " OR ")})")
+    }
+    if missing {
+        let filter = std.text.join(tests, " AND ")
+        // SQLite takes the other columns from the row with MAX, keeping the link and its table together.
+        return Search { sql: "SELECT $MISSING_COLUMNS, MAX(s.zip_url<>'') FROM table_song s JOIN bms_table b ON b.url=s.url WHERE $filter
+            AND NOT EXISTS (SELECT 1 FROM song WHERE s.md5<>'' AND md5=s.md5)
+            AND NOT EXISTS (SELECT 1 FROM song WHERE s.sha256<>'' AND sha256=s.sha256)
+            GROUP BY COALESCE(NULLIF(s.md5,''), NULLIF(s.sha256,''), s.rowid)
+            ORDER BY ${if sort == 1 { "s.artist," } else if sort == 4 { "CAST(s.level AS INTEGER)," } else { "" }} s.title, s.ord LIMIT 2000", args }
     }
     if mode >= 0 {
         args.push(.Int(mode))
@@ -423,10 +444,17 @@ SELECT t.level, COUNT(*) FROM table_song t WHERE t.url=?1 AND (?2<0 OR COALESCE(
     rows
 }
 
+const MISSING_COLUMNS: str = "s.md5,s.sha256,s.title,s.zip_url,s.url,COALESCE(b.symbol,'') || s.level,s.artist,b.name"
+
+fn missing_row(st: actuon_client.db.Stmt) -> Row needs { actuon_client.db.Access } {
+    let parts: Vec<str> = [st.text(6), st.text(7)]
+    let detail = std.text.join(parts.filter({ s => !s.is_empty() }), "  ·  ")
+    Row { label: st.text(2), kind: .Missing, target: st.text(0), sha: st.text(1), extra: st.text(3), source: st.text(4), table_level: st.text(5), detail }
+}
+
 fn App.level_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
-    let symbol = a.db.find_text("SELECT COALESCE(symbol,'') FROM bms_table WHERE url=?1", [.Text(a.sel.table_url.clone())])? ?? ""
     let want = a.sel.filtered_mode()
-    let st = a.db.prepare("SELECT md5,sha256,title,zip_url FROM table_song WHERE url=?1 AND level=?2 ORDER BY ord", [.Text(a.sel.table_url.clone()), .Text(a.sel.level.clone())])?
+    let st = a.db.prepare("SELECT $MISSING_COLUMNS FROM table_song s JOIN bms_table b ON b.url=s.url WHERE s.url=?1 AND s.level=?2 ORDER BY s.ord", [.Text(a.sel.table_url.clone()), .Text(a.sel.level.clone())])?
     defer st.finalize()
     let by_md5 = a.db.prepare("${actuon_client.db.SONG_SELECT} WHERE s.md5=?1 LIMIT 1")?
     defer by_md5.finalize()
@@ -437,12 +465,12 @@ fn App.level_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { 
         let found = bound_song(by_md5, st.text(0))?
         if found is .None { found = bound_song(by_sha, st.text(1))? }
         let .Some(song) = found else {
-            rows.push(Row { label: st.text(2), kind: .Missing, target: st.text(0), extra: st.text(3) })
+            rows.push(missing_row(st))
             continue
         }
         if want >= 0 && song.mode.to_i64() != want { continue }
         // Inside a table, show that table's level even when another table lists the chart too.
-        rows.push(Row { label: song.title.clone(), song: .Some(actuon_client.db.Song { table_level: "$symbol${a.sel.level}", ..song }) })
+        rows.push(Row { label: song.title.clone(), song: .Some(actuon_client.db.Song { table_level: st.text(5), ..song }) })
     }
     rows
 }
@@ -456,9 +484,15 @@ fn App.course_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails {
 }
 
 fn App.build_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
-    if !words_of(a.sel.search).is_empty() {
-        let q = search_of(a.sel.search, a.sel.sort, a.sel.filtered_mode())
-        return list_rows(a.db, q.sql, q.args)?
+    let words = words_of(a.sel.search)
+    if !words.is_empty() {
+        let q = search_of(words, a.sel.sort, a.sel.filtered_mode(), false)
+        let rows = list_rows(a.db, q.sql, q.args)?
+        let missing = search_of(words, a.sel.sort, a.sel.filtered_mode(), true)
+        let st = a.db.prepare(missing.sql, missing.args)?
+        defer st.finalize()
+        while st.next()? { rows.push(missing_row(st)) }
+        return rows
     }
     match a.sel.shelf {
         .Root => a.root_rows()?,
@@ -573,13 +607,15 @@ fn App.go_back(mut a: App) needs { Ticks, actuon_client.db.Access, std.Log } {
     }
 }
 
+fn SelectState.queue_position(s: SelectState, id: str) -> Option<u64> {
+    for i in 0..s.queue.len() { if s.queue[i].id == id { return .Some(i) } }
+    .None
+}
+
 fn App.start_download(mut a: App, row: Row) needs { Ticks } {
-    if a.sel.download.is_some() {
-        a.sel.status = a.g.tr("A download is already running")
-        return
-    }
-    // A finished download stays a missing row until the scan lists it; this would fetch it again.
-    if a.sel.scanning.is_some() {
+    let id = row.download_id()
+    if a.sel.queue_position(id).is_some() { return }
+    if a.sel.downloaded.contains(id) {
         a.sel.status = a.g.tr("Wait for the library scan to finish")
         return
     }
@@ -589,44 +625,53 @@ fn App.start_download(mut a: App, row: Row) needs { Ticks } {
     }
     let from_config = !a.cfg.download_url.is_empty() && !row.target.is_empty()
     let url = if from_config { actuon_client.download.expand(a.cfg.download_url, row.target) } else { row.extra.clone() }
-    if url.is_empty() {
+    if url.is_empty() || id.is_empty() {
         a.sel.status = a.g.tr("No download source for this chart")
         return
     }
-    a.sel.status = a.g.tr("Downloading...")
+    // A table's song link counts as chosen only on the host of the table the player added.
+    a.sel.queue.push(ChartDownload { own_url: if from_config { url.clone() } else { row.source.clone() }, url, id, title: row.label.clone() })
+    if a.sel.queue.len() == 1 { a.next_download() }
+}
+
+fn App.next_download(mut a: App) needs { Ticks } {
+    if a.sel.queue.is_empty() { return }
+    let item = a.sel.queue[0]
     a.sel.download = .Some(DownloadView {})
     a.sel.download_seen = 0
     a.sel.download_moved_ms = Ticks.ms()
-    // A table's song link counts as chosen only on the host of the table the player added.
-    a.wishes.push(.Download { own_url: if from_config { url.clone() } else { a.sel.table_url.clone() }, url, id: row.target.clone() })
+    a.wishes.push(.Download { own_url: item.own_url.clone(), url: item.url.clone(), id: item.id.clone() })
 }
 
 const DOWNLOAD_STALL_MS: u64 = 30_000
 
+fn App.finish_download(mut a: App, done: bool, msg: str) needs { Ticks } {
+    a.sel.download = .None
+    if a.sel.queue.is_empty() { return }
+    a.sel.status = "$msg  ·  ${a.sel.queue[0].title}"
+    if done {
+        a.sel.downloaded.push(a.sel.queue[0].id.clone())
+        a.start_scan()
+    }
+    let _ = try a.sel.queue.remove(0)
+    a.next_download()
+}
+
 fn App.tick_download(mut a: App) needs { Ticks } {
     let .Some(d) = a.sel.download else { return }
     if d.state != actuon_client.download.RUNNING {
-        a.sel.download = .None
         let done = d.state == actuon_client.download.DONE
-        a.sel.status = if done { a.g.tr("Download finished") } else { a.g.tr("Download failed") }
-        if done { a.start_scan() }
-        return
+        return a.finish_download(done, if done { a.g.tr("Download finished") } else { a.g.tr("Download failed") })
     }
-    if d.extracting {
-        a.sel.status = a.g.tr("Extracting...")
-        return
-    }
+    if d.extracting { return }
     let now = Ticks.ms()
     if d.done != a.sel.download_seen {
         a.sel.download_seen = d.done
         a.sel.download_moved_ms = now
     } else if now - a.sel.download_moved_ms > DOWNLOAD_STALL_MS {
-        a.sel.status = a.g.tr("Download stalled: the server stopped sending")
-        a.sel.download = .None
         a.wishes.push(.DropDownload)
-        return
+        a.finish_download(false, a.g.tr("Download stalled: the server stopped sending"))
     }
-    a.sel.status = actuon_client.download.progress_text(d.done, d.total)
 }
 
 /// The table a level row was opened from, as `level_rows` gives its level; otherwise the first, as `SONG_SELECT` does.

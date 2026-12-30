@@ -72,8 +72,8 @@ test "lookup answers name the archive" {
 }
 
 test "progress text" {
-    assert progress_text(1572864, 3145728) == "Downloading 1.5 / 3.0 MB"
-    assert progress_text(1572864, 0) == "Downloading 1.5 MB"
+    assert progress_text(1572864, 3145728) == "1.5 / 3.0 MB"
+    assert progress_text(1572864, 0) == "1.5 MB"
 }
 
 test "a job follows a lookup answer to its archive and unpacks it under the chart's hash" {
