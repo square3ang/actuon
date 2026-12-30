@@ -286,6 +286,8 @@ bool actuon_gpu_prepare_upscaler(void) {
 
 // A texture of `src`'s nominal size, so source rects still fit, holding its doubled picture.
 void *actuon_upscale_new(const Texture *src) {
+    // The decoder may still be preparing the first frame; an unwritten render target cannot be sampled.
+    if (!src->view.id) return NULL;
     Texture *t = actuon_texture_new(src->w, src->h);
     Passes *p = t ? calloc(1, sizeof *p) : NULL;
     if (!p) {
@@ -366,7 +368,8 @@ bool actuon_gpu_draw(const Vertex *verts, uint64_t vert_count, const uint32_t *i
             last_view = 0;
         }
         const Texture *t = c->tex ? (const Texture *)(uintptr_t)c->tex : white;
-        sg_view view = t->view.id ? t->view : white->view;
+        if (!t->view.id) continue;
+        sg_view view = t->view;
         sg_sampler sampler = samplers[c->nearest & 1];
         if (view.id != last_view || sampler.id != last_sampler) {
             bind.views[0] = view;

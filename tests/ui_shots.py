@@ -40,6 +40,7 @@ SCREENS = {
     "settings_controls": (tab(10, "Return"), [], EXACT),
     "settings_capture": (tab(10, "Return", "Down", "Return"), [], EXACT),
     "play": ([], [chart, "--auto"], MOVING),
+    "play_video": ([], [], MOVING),
     "play_double": ([], [os.path.join(root, "tests/charts/double.bme"), "--auto"], MOVING),
     "result": ([], [chart, "--auto"], EXACT),
     "versus_lounge": (["Return", "Return", "Down", "V"], [], EXACT),
@@ -58,6 +59,16 @@ def render(name):
     with tempfile.TemporaryDirectory() as data:
         cfg = os.path.join(data, "actuon", "actuon")
         os.makedirs(cfg)
+        if name == "play_video":
+            # A small movie forces upscaling before the decoder has delivered its first frame.
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "color=magenta:s=128x128:r=25:d=8", "-c:v", "mpeg1video", "video.mpg"],
+                           cwd=data, check=True)
+            song = os.path.join(data, "video.bms")
+            with open(song, "w") as f:
+                f.write("#TITLE Video\n#BPM 120\n#BMP01 video.mpg\n#00004:01\n#00111:01\n#00411:01\n")
+            args = [song, "--auto"]
+            wait = 6500
         with open(os.path.join(cfg, "config.json"), "w") as f:
             json.dump({"roots": [os.path.join(root, "tests/charts")], "tables": [], "ir_url": SIGNED_IN["ir_url"], **(SIGNED_IN if name.startswith("versus") else {})}, f)
         # xvfb-run -a races when several start at once, so each screen gets its own display.
@@ -91,6 +102,9 @@ failed = 0
 for name, (_, _, allowed) in SCREENS.items():
     new = pixels(os.path.join(out, name + ".bmp"))
     assert any(new), f"{name}: empty image"
+    if name == "play_video":
+        assert sum(new[i] > 180 and new[i+1] < 60 and new[i+2] > 180
+                   for i in range(0, len(new), 4)) > 10000, "missing magenta video frame"
     if baseline and not os.path.exists(os.path.join(baseline, name + ".bmp")):
         print(f"new  {name}")
     elif baseline:
