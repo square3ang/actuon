@@ -9,6 +9,7 @@ shareable extern service Pa {
     fn default_of(api: i32) -> i32 = "actuon_pa_default_of";
     fn open(dev: i32, api: i32, rate: u32, frames: u32, exclusive: i32, mut latency: f64) -> u64 = "actuon_pa_open";
     fn wait(stream: u64) -> i32 = "actuon_pa_wait";
+    fn active(stream: u64) -> bool = "actuon_pa_started";
     fn submit(stream: u64, @ptr buf: [f32], frames: std.ffi.CULong) = "actuon_pa_submit";
     fn close(stream: u64) = "actuon_pa_close";
     fn loopback(@ptr mut ms: [f64], @ptr mut reported: [f64]) -> i32 = "actuon_pa_loopback";
@@ -80,6 +81,7 @@ pub fn Out.wait(o: Out) -> Option<i64> needs { Pa } {
 
 pub fn Out.write(o: Out, buf: [f32]) needs { Pa } { Pa.submit(o.stream, buf, std.ffi.CULong.from_u64(buf.len() / 2)) }
 
+pub fn Out.active(o: Out) -> bool needs { Pa } { Pa.active(o.stream) }
 pub fn Out.close(o: Out) needs { Pa } { Pa.close(o.stream) }
 
 test "a device's name tells one API from another only on Windows" {

@@ -32,6 +32,7 @@ typedef struct {
     SDL_AtomicInt ready;
     uint32_t frames, read, write, offset, depth, burst;
     uint64_t last, period;
+    int started;
     float samples[];
 } Output;
 
@@ -70,7 +71,14 @@ static int render(const void *in, void *out, unsigned long frames, const PaStrea
     return paContinue;
 }
 
+bool actuon_pa_started(Output *o) { return o->started; }
+
 int32_t actuon_pa_wait(Output *o) {
+    if (!o->started) {
+        if (SDL_TryWaitSemaphore(o->room)) return SDL_GetAtomicInt(&o->ready) * o->period / 1000;
+        if (Pa_StartStream(o->stream) != paNoError) return -1;
+        o->started = 1;
+    }
     if (!SDL_WaitSemaphoreTimeout(o->room, 1000) || Pa_IsStreamActive(o->stream) != 1) return -1;
     return SDL_GetAtomicInt(&o->ready) * o->period / 1000;
 }
@@ -115,16 +123,26 @@ void *actuon_pa_open(int32_t dev, int32_t api, uint32_t rate, uint32_t frames, i
     o->frames = frames;
     o->depth = 1;
     o->period = 1000000000ull * frames / rate;
-    o->room = SDL_CreateSemaphore(1);
     PaStream *stream = NULL;
-    if (!o->room || Pa_OpenStream(&stream, NULL, &out, rate, frames, paClipOff | paDitherOff, render, o) != paNoError) {
+    if (Pa_OpenStream(&stream, NULL, &out, rate, frames, paClipOff | paDitherOff, render, o) != paNoError) {
         actuon_pa_close(o);
         return NULL;
     }
     o->stream = stream;
     const PaStreamInfo *opened = Pa_GetStreamInfo(stream);
     *latency = (opened ? opened->outputLatency : 0) + (double)frames / rate;
-    if (Pa_StartStream(stream) != paNoError) {
+    // Fill the first host period before the driver can ask for samples.
+    unsigned host = 0;
+#ifdef _WIN32
+    if (api == paWASAPI) PaWasapi_GetFramesPerHostBuffer(stream, NULL, &host);
+#elif defined(__linux__)
+    const char *quantum = SDL_getenv("PIPEWIRE_QUANTUM");
+    if (api == paJACK && quantum) host = (unsigned)strtoul(quantum, NULL, 10);
+#endif
+    if (host > frames) o->depth = 1 + (host - 1) / frames;
+    if (o->depth > BLOCKS) o->depth = BLOCKS;
+    o->room = SDL_CreateSemaphore(o->depth);
+    if (!o->room) {
         actuon_pa_close(o);
         return NULL;
     }

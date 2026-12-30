@@ -27,7 +27,7 @@ struct Batch { got: Vec<(u64, actuon_client.decode.Sample)> = [], failed: u32 = 
 
 fn read_one(path: Option<str>, rate: u32, cancel: Atomic<bool>, mut buf: Vec<f32>) -> Option<actuon_client.decode.Sample> needs { actuon_client.decode.Decoders, std.sys.Fs } {
     let file = path.clone()?
-    let bytes = (try std.sys.Fs.read_regular_bounded(file, MAX_FILE)).ok()?
+    let bytes = (try actuon_client.fs.song_file(file, MAX_FILE)).ok()?
     (try actuon_client.decode.decode_with(mut buf, bytes, file, rate, cancel)).ok()
 }
 

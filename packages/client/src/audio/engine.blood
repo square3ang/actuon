@@ -2,16 +2,13 @@
 namespace actuon_client.engine
 
 shareable extern service Thread {
-    fn id() -> i32 = "gettid";
-    fn set_realtime(tid: i64, priority: i32, policy: i32) -> bool = "SDL_SetLinuxThreadPriorityAndPolicy";
-    fn set_priority(priority: i32) -> bool = "SDL_SetCurrentThreadPriority";
+    fn raise() -> u64 = "actuon_priority_begin";
+    fn restore(saved: u64) = "actuon_priority_end";
 }
 
 pub bundle Access = { Thread, actuon_client.alsa.Snd, actuon_client.alsa.Pcm, actuon_client.portaudio.Pa, actuon_client.fs.Libc, std.sys.Clock, std.sys.Fs, std.Log }
 pub bundle Live = { Thread, actuon_client.alsa.Snd, actuon_client.alsa.Pcm.Live, actuon_client.portaudio.Pa, actuon_client.fs.Libc }
 
-const TIME_CRITICAL: i32 = 3
-const SCHED_RR: i32 = 2
 const NULL_FRAMES: u64 = 512
 /// More commands than this waiting means nothing is mixing.
 const MAX_WAITING: u64 = 65536
@@ -183,7 +180,9 @@ struct Feed { m: actuon_client.mixer.Mixer, taken: Vec<actuon_client.mixer.Cmd>,
 pub fn Engine.run(e: Engine) needs { Access } {
     let f = Feed { m: actuon_client.mixer.Mixer.new(e.rate), taken: Vec.with_capacity(4096), buf: Vec.filled(actuon_client.mixer.FEED_MAX * 2, 0.0f32) }
     let pa_ready = false
-    raise_priority()
+    let priority = Thread.raise()
+    defer Thread.restore(priority)
+    if priority == 0 { std.Log.warn("audio thread stays non-realtime") }
     while !e.quit.load(.Acquire) {
         f.seq = e.device_seq.load(.Acquire)
         let device = e.inbox.with({ mut b => b.device.clone() })
@@ -200,7 +199,12 @@ pub fn Engine.run(e: Engine) needs { Access } {
                     e.block(mut f, frames, lead)
                     out.write(f.buf.view_of()[0..frames * 2])
                 }
+                let started = out.active()
                 out.close()
+                if !started && e.goes_on(f) {
+                    std.Log.warn("PortAudio failed to start, using silent playback")
+                    e.play_silent(mut f)
+                }
             },
             .Silent => e.play_silent(mut f),
         }
@@ -252,15 +256,6 @@ fn Engine.block(e: Engine, mut f: Feed, frames: u64, lead_us: i64) needs { std.s
     e.song_frame.store(f.m.frame, .Release)
     e.clock_offset_us.store(f.m.clock_offset_us, .Release)
     e.clock_epoch.store(if f.m.clock_valid { f.m.epoch } else { 0 }, .Release)
-}
-
-/// SDL's time-critical is only a nice level on Linux, so realtime comes via rtkit.
-fn raise_priority() needs { Thread, std.Log } {
-    if std.os.target() is .Linux {
-        if Thread.set_realtime(Thread.id().to_i64(), TIME_CRITICAL, SCHED_RR) { return }
-        std.Log.warn("audio thread stays non-realtime")
-    }
-    let _ = Thread.set_priority(TIME_CRITICAL)
 }
 
 fn Engine.open(e: Engine, d: Device, pa_ready: bool) -> Out needs { Access } {

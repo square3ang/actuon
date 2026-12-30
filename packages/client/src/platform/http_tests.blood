@@ -1,5 +1,11 @@
 namespace actuon_client.web
 
+test "NAT64 accepts only public IPv4 destinations" {
+    assert !is_private_host("[64:ff9b::808:808]")
+    assert is_private_host("[64:ff9b::127.0.0.1]")
+    assert is_private_host("[64:ff9b::a00:1]")
+}
+
 fn read_head(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let head = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(head.view_of()).contains("\r\n\r\n") {

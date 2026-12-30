@@ -1,6 +1,6 @@
 namespace actuon_server
 
-/// Connections served at once; more wait in the accept queue. Each is a thread, and `Tasks.carrier_limit` can be as low as 254.
+/// Only active requests need a thread; `Tasks.carrier_limit` can be as low as 254.
 const HTTP_WORKERS: u64 = 128
 /// A 32 MiB upload at 2 Mbit/s still makes it.
 const BODY_TIMEOUT_NS: u64 = 150_000_000_000
@@ -31,8 +31,8 @@ fn error_reply(e: ApiError) -> Reply {
     Reply { code: e.code, body: std.json.encode(ErrorResp { error: e.msg.clone() }) }
 }
 
-fn log_db_error(code: i32) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("db error: sqlite code $code")
+fn log_db_error(code: i32) needs { std.sys.Stdio, Sqlite } {
+    std.sys.Stdio.eprintln("db error: ${sqlite_reason(code)}")
 }
 
 fn header_text(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
@@ -205,16 +205,60 @@ fn serve_request(fd: std.os.Fd, mut rx: std.bytes.Bytes, peer: Option<std.sys.Ip
     if sent && !close { .KeepAlive } else { .Close }
 }
 
-fn serve_connection(move fd: std.os.Fd, ctx: Ctx) needs { Sqlite, SocketOptions, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
-    let _ = set_timeouts(fd, SOCKET_TIMEOUT_SECS)
+fn serve_connection(move fd: std.os.Fd, ctx: Ctx, idle: std.sync.Channel<i32>, wake: std.sys.Waker) needs { Sqlite, SocketOptions, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    if !set_timeouts(fd, SOCKET_TIMEOUT_SECS) { return std.sys.Net.close_quiet(move fd) }
     let peer = try { Option.Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd)?))) } catch { std.os.Errno { .. } => Option<std.sys.IpAddr>.None }
     let rx = std.bytes.Bytes.new()
     let after = After.KeepAlive
-    while after == .KeepAlive { after = serve_request(fd, mut rx, peer, ctx) }
-    if after == .HandedOver { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
+    loop {
+        after = serve_request(fd, mut rx, peer, ctx)
+        if after != .KeepAlive || rx.is_empty() { break }
+    }
+    if after == .KeepAlive { park(std.os.into_raw(move fd), idle, wake) }
+    else if after == .HandedOver { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
 }
 
-fn accept_connections(listener: std.os.Fd, ctx: Ctx) needs { Sqlite, SocketOptions, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+fn park(fd: i32, idle: std.sync.Channel<i32>, wake: std.sys.Waker) needs { std.sys.Net } {
+    if idle.try_send(fd).is_err() { raw_close(fd) } else { wake.wake() }
+}
+
+fn wait_readable(mut poll: std.sys.Poller, idle: std.sync.Channel<i32>, active: std.sync.Channel<i32>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let waiting = Map.new<i32, u64>()
+    let ready: Vec<std.sys.PollEvent> = []
+    let sweep = std.sys.Clock.now()
+    while true {
+        try { let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(1000000000))? } catch {
+            e => {
+                if !would_wait(e) { std.sys.Stdio.eprintln("HTTP poll: $e"); std.sys.Clock.sleep(std.time.millis(100)) }
+                ready.clear()
+            },
+        }
+        for event in ready {
+            if event.token.raw == JOINED_TOKEN { continue }
+            let fd = event.token.raw.to_i32()
+            if waiting.remove(fd).is_none() { continue }
+            std.sys.Poll.deregister(mut poll, fd) ?? { raw_close(fd); continue }
+            if active.try_send(fd).is_err() { raw_close(fd) }
+        }
+        let now = std.sys.Clock.now()
+        if now >= sweep {
+            sweep = now + 1000000000
+            for (fd, until) in waiting.entries() {
+                if now < until { continue }
+                let _ = waiting.remove(fd)
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                raw_close(fd)
+            }
+        }
+        while idle.try_recv() is .Ok(fd) {
+            if waiting.len() >= 8192 { raw_close(fd); continue }
+            std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable)) ?? { raw_close(fd); continue }
+            waiting.insert(fd, now + SOCKET_TIMEOUT_SECS.to_u64() * 1000000000)
+        }
+    }
+}
+
+fn accept_connections(listener: std.os.Fd, idle: std.sync.Channel<i32>, wake: std.sys.Waker) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     while true {
         let fd = try { std.sys.Net.accept(listener)? } catch {
             e => {
@@ -224,6 +268,6 @@ fn accept_connections(listener: std.os.Fd, ctx: Ctx) needs { Sqlite, SocketOptio
                 continue
             },
         }
-        serve_connection(move fd, ctx)
+        park(std.os.into_raw(move fd), idle, wake)
     }
 }

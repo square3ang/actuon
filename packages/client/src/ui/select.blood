@@ -820,8 +820,8 @@ fn App.tick_board(mut a: App, now_ms: u64) {
 fn find_preview(song: actuon_client.db.Song) -> Option<str> needs { std.sys.Fs } {
     let dir = std.path.parent_in(std.path.host_flavor(), song.path) ?? return .None
     if !song.preview.is_empty() && actuon_client.fs.resolve_asset(dir, song.preview, PREVIEW_EXTS) is .Some(p) { return .Some(p) }
-    let entries = (try actuon_client.fs.list(dir)).ok()?
-    for e in entries { if !e.is_dir && actuon_client.preview.is_preview_file(e.name, PREVIEW_EXTS) { return .Some(std.path.join(dir, e.name)) } }
+    let entries = (try actuon_client.fs.song_list(dir)).ok()?
+    for e in entries { if !e.is_dir && actuon_client.preview.is_preview_file(actuon_client.fs.song_name(e.name), PREVIEW_EXTS) { return .Some(std.path.join(dir, e.name)) } }
     .None
 }
 

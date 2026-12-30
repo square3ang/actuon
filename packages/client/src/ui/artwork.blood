@@ -14,7 +14,7 @@ const MAX_PICTURE_FILE: u64 = 33_554_432
 /// Runs on a task, so changing songs never stalls a frame. `max_w` 0 keeps the picture whole.
 fn read_picture(dir: str, name: str, max_w: i32) -> Option<Pixels> needs { Surfaces, std.sys.Fs } {
     let path = actuon_client.fs.resolve_asset(dir, name, PICTURE_EXTS)?
-    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_PICTURE_FILE)).ok()?
+    let bytes = (try actuon_client.fs.song_file(path, MAX_PICTURE_FILE)).ok()?
     let image = decode(bytes, MAX_CHART_IMAGE_PX)?
     if max_w > 0 { shrink(mut image, max_w) }
     .Some(image)

@@ -44,6 +44,13 @@ def score(sha, token, replay=replay, chart=chart_bytes, query="format=1"):
 
 proc = start_server()
 try:
+    idle = [socket.create_connection(("127.0.0.1", 18731), timeout=3) for _ in range(160)]
+    try:
+        with urllib.request.urlopen(base + "/health", timeout=3) as response:
+            assert response.status == 200
+    finally:
+        for connection in idle:
+            connection.close()
     assert call("POST", "/register", {"name": "a", "password": "short"})[0] == 400
     status, r = call("POST", "/register", {"name": "alice", "password": "correct horse"})
     assert status == 200, r

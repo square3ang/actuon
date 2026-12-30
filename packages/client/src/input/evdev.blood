@@ -74,7 +74,8 @@ fn Input.open_keyboards(i: Input) needs { Evdev } {
 fn nodes_changed_at() -> Option<i64> needs { std.sys.Fs } { .Some(actuon_client.fs.stat("/dev/input")?.mtime) }
 
 fn Input.run_evdev(i: Input) needs { Access } {
-    let _ = actuon_client.engine.Thread.set_priority(TIME_CRITICAL)
+    let priority = actuon_client.engine.Thread.raise()
+    defer actuon_client.engine.Thread.restore(priority)
     let buf = Vec.zeroed_u8(EVENT_LEN * EVENTS)
     let looked_at = std.sys.Clock.now()
     let nodes_at = nodes_changed_at()

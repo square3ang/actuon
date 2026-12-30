@@ -1,5 +1,17 @@
 namespace actuon_client.skins
 
+test "an image appearing without a skin edit triggers reload" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skinimage")?
+        defer tmp.close()?
+        let path = std.path.join(tmp.path(), "sheet.png")
+        let skin = actuon_client.skin.Skin { images: [actuon_client.skin.Image { path: .Some(path.clone()) }] }
+        assert !changed(skin, 1.0)
+        std.sys.Fs.write(path, b"sheet")?
+        assert changed(skin, 1.0)
+    }
+}
+
 test "the choices files players already have keep their names" {
     // From Zig's std.hash.Wyhash.hash(0, ..).
     assert wyhash("") == 0x409638ee2bde459

@@ -186,8 +186,10 @@ test "get_path picks a wildcard file after the load too" {
         let head = actuon_client.skin_json.parse("{\"filepath\":[{\"name\":\"Font\",\"path\":\"f/*.ttf\",\"def\":\"b.ttf\"}]}")?
         let h = new_state(std.path.join(dir, "s.luaskin"))?
         defer Lua.close(h)
-        set_config(h, dir, head, actuon_client.skin_files.Conf {})?
+        set_config(h, head, actuon_client.skin_files.Conf {})
         assert call_text(h, ref_of(h, "return skin_config.get_path('f/*.ttf')")) == "$dir/f/b.ttf"
+        std.sys.Fs.remove("$dir/f/b.ttf")?
+        assert call_text(h, ref_of(h, "return skin_config.get_path('f/*.ttf')")) == "$dir/f/a.ttf"
         assert call_text(h, ref_of(h, "return skin_config.get_path('g/*.png')")) == "$dir/g/A.png"
         assert call_text(h, ref_of(h, "return skin_config.get_path('../*.png')")) == "$dir/../*.png"
         assert call_text(h, ref_of(h, "return skin_config.get_path('plain.png')")) == "$dir/plain.png"
@@ -201,7 +203,7 @@ test "a name in the header cannot run as code, and picks reach skin_config" {
         let head = actuon_client.skin_json.parse("{\"property\":[{\"name\":\"a\\\"]=1} os=nil --\\\\\",\"item\":[{\"name\":\"on\",\"op\":901}]}]}")?
         let conf = actuon_client.skin_files.Conf {}
         conf.offset.insert("O", actuon_client.skin_files.Offset { x: -4, a: 7 })
-        set_config(h, ".", head, conf)?
+        set_config(h, head, conf)
         assert runs(h, "assert(os and skin_config.option['a\"]=1} os=nil --\\\\'] == 901 and skin_config.enabled_options[1] == 901)")
         assert runs(h, "assert(skin_config.offset.O.x == -4 and skin_config.offset.O.a == 7 and skin_config.offset.other.x == 0)")
     }

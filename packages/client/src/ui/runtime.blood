@@ -169,7 +169,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.2.55", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.2.56", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -189,6 +189,7 @@ enum Reply {
     Upload(str, u64, actuon_client.ir.Board),
     Query(u64, Option<Vec<str>>),
     Account(actuon_client.ir.Server, str, actuon_client.ir.AccountAction, Option<actuon_client.ir.AccountReply>),
+    AccountFailed(actuon_client.ir.Server, str),
     Pushed(actuon_client.ir.Synced),
     Pulled(u32),
     SyncFailed(str),
@@ -233,8 +234,10 @@ fn Jobs.request(j: Jobs, move req: Request, data: str) -> Reply needs { actuon_c
         },
         .Query(s, id, path, body) => .Query(id, (try actuon_client.ir.query(s, path, body)).ok()),
         .Account(s, name, secret, action) => {
-            let got = (try actuon_client.ir.account(s.base, name, secret, action)).ok()
-            .Account(s, name, action, got)
+            match try actuon_client.ir.account(s.base, name, secret, action) {
+                .Ok(reply) => .Account(s, name, action, .Some(reply)),
+                .Err(err) => .AccountFailed(s, "$err"),
+            }
         },
         .Sync(s, upload, failed) => {
             let db = actuon_client.db.Db.open(std.path.join(data, "actuon.db")) ?? return .SyncFailed("SQLite")
@@ -321,6 +324,7 @@ struct LoadJob { params: actuon_client.session.Params, cfg: actuon_client.config
 struct Prepared { loaded: actuon_client.session.Loaded, sounds: actuon_client.keysounds.Sounds, videos: Vec<BgaFile> }
 struct PictureJob { key: str, dir: str, name: str, max_w: i32, card: bool }
 enum Answer {
+    Screenshot(bool),
     Online(Reply),
     Parsed(actuon_client.skin.State, Vec<Option<Pixels>>),
     Loaded(Option<Prepared>),
@@ -333,6 +337,7 @@ enum Answer {
 
 struct Jobs {
     ranks: std.sync.Channel<Request>
+    uploads: std.sync.Channel<Request>
     transfers: std.sync.Channel<Request>
     updates: std.sync.Channel<Request>
     rooms: std.sync.Channel<Shared<actuon_client.room.Room>>
@@ -342,6 +347,7 @@ struct Jobs {
     loads: std.sync.Channel<LoadJob>
     scans: std.sync.Channel<Vec<str>>
     pictures: std.sync.Channel<PictureJob>
+    shots: std.sync.Channel<(u64, str)>
     listings: std.sync.Channel<str>
     /// Bounded: a chart's decoded pictures can outgrow memory if the uploads fall behind.
     bga: std.sync.Channel<BgaImage>
@@ -358,11 +364,11 @@ const BGA_UPLOAD_MS: u64 = 8
 
 fn Jobs.new() -> Jobs {
     Jobs {
-        ranks: std.sync.Channel.new(0), transfers: std.sync.Channel.new(0), updates: std.sync.Channel.new(0),
+        ranks: std.sync.Channel.new(0), uploads: std.sync.Channel.new(0), transfers: std.sync.Channel.new(0), updates: std.sync.Channel.new(0),
         rooms: std.sync.Channel.new(0), downloads: std.sync.Channel.new(0),
         sync: actuon_client.ir.SyncProgress.new(), install: actuon_client.web.Progress.new(),
         loads: std.sync.Channel.new(0), scans: std.sync.Channel.new(0),
-        pictures: std.sync.Channel.new(0), listings: std.sync.Channel.new(0), bga: std.sync.Channel.new(BGA_WAITING),
+        pictures: std.sync.Channel.new(0), shots: std.sync.Channel.new(1), listings: std.sync.Channel.new(0), bga: std.sync.Channel.new(BGA_WAITING),
         answers: std.sync.Channel.new(0), progress: actuon_client.keysounds.Progress.new(),
         scan: actuon_client.db.ScanControl.new(), stop_listing: Atomic.new(false),
     }
@@ -543,14 +549,23 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
         let menu_sounds = fork { j.load_menu_sounds(e) }
         let scanner = fork { j.scan_library(data) }
         let art = fork { j.read_pictures() }
+        let shots = fork {
+            while (try j.shots.recv()) is .Ok((surface, path)) {
+                let ok = write_shot(surface, path)
+                if !ok { std.Log.warn("cannot save screenshot: $path") }
+                let _ = j.answers.try_send(.Screenshot(ok))
+            }
+        }
         let skins = fork { j.list_skins() }
-        let ranks = fork { j.requests(j.ranks, data) }
-        let queries = fork { j.requests(j.ranks, data) }
-        let transfers = fork { j.requests(j.transfers, data) }
-        let tables = fork { j.requests(j.transfers, data) }
+        let network: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..8 { network.push(fork { j.requests(j.ranks, data) }) }
+        for _ in 0..2 {
+            network.push(fork { j.requests(j.uploads, data) })
+            network.push(fork { j.requests(j.transfers, data) })
+            network.push(fork { j.run_rooms() })
+            network.push(fork { j.run_downloads() })
+        }
         let updates = fork { j.requests(j.updates, data) }
-        let rooms = fork { j.run_rooms() }
-        let downloads = fork { j.run_downloads() }
         a.frames(e, preview, player, mut menu, j, input, judge)
         a.save_config()
         judge.stop()
@@ -559,6 +574,7 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
         std.tasks.Task.join_ok(move events)
         std.tasks.Task.join_ok(move sampler)
         j.ranks.close()
+        j.uploads.close()
         j.transfers.close()
         j.updates.close()
         j.rooms.close()
@@ -570,12 +586,14 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
         j.loads.close()
         j.scans.close()
         j.pictures.close()
+        j.shots.close()
         j.listings.close()
         j.bga.close()
         std.tasks.Task.join_ok(move loader)
         std.tasks.Task.join_ok(move menu_sounds)
         std.tasks.Task.join_ok(move scanner)
         std.tasks.Task.join_ok(move art)
+        std.tasks.Task.join_ok(move shots)
         std.tasks.Task.join_ok(move skins)
         let done = Atomic.new(false)
         let update_done = Atomic.new(false)
@@ -590,12 +608,7 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
         }
         std.tasks.Task.join_ok(move updates)
         update_done.store(true, .Release)
-        std.tasks.Task.join_ok(move ranks)
-        std.tasks.Task.join_ok(move queries)
-        std.tasks.Task.join_ok(move transfers)
-        std.tasks.Task.join_ok(move tables)
-        std.tasks.Task.join_ok(move rooms)
-        std.tasks.Task.join_ok(move downloads)
+        network.drain_with({ move task => std.tasks.Task.join_ok(move task) })
         done.store(true, .Release)
         std.tasks.Task.join_ok(move timeout)
     }
@@ -603,7 +616,9 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
 }
 
 fn Jobs.close(move j: Jobs) {
-    let Jobs { loads, scans, pictures, listings, bga, answers, ranks, transfers, updates, rooms, downloads, .. } = move j
+    let Jobs { loads, scans, pictures, shots, listings, bga, answers, ranks, uploads, transfers, updates, rooms, downloads, .. } = move j
+    std.sync.Channel.release(move uploads)
+    std.sync.Channel.release(move shots)
     std.sync.Channel.release(move ranks)
     std.sync.Channel.release(move transfers)
     std.sync.Channel.release(move updates)
@@ -787,6 +802,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 },
                 .MenuSound(i, id) => menu.effects[i] = id,
                 .MenuMusic(id) => menu.music = id,
+                .Screenshot(ok) => a.show_notice(a.g.tr(if ok { "Screenshot saved" } else { "Screenshot failed" })),
                 .Picture { key, card, image } => a.take_picture(key, card, image),
                 .Parsed(state, art) => if !a.load.canceled {
                     a.skin_state = move state
@@ -857,6 +873,10 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 if Ticks.ms() >= next_skin {
                     next_skin = Ticks.ms() + 1000
                     if a.play_skin is .Some(sk) && actuon_client.skins.changed(sk.skin, a.g.w / a.g.h) {
+                        // The select skin and preview can hold the same texture.
+                        close_skin(mut a.select_skin)
+                        a.select_skin_root = .None
+                        a.close_skin_preview()
                         a.drop_skins()
                         a.prune_skin_art()
                         a.reload_skins(s.chart.mode)
@@ -909,11 +929,12 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             let dir = std.path.join(a.data, "screenshots")
             let saved = (try std.sys.Fs.make_dir_all(dir)).is_ok()
             let surface = a.g.present_shot()
-            if !saved && surface != 0 { Surfaces.destroy(surface) }
             let t = [0i32; 7]
             let name = if Window.local_time(mut t) { shot_name(t) } else { "actuon-${Ticks.ns()}.png" }
-            let ok = saved && write_shot(surface, std.path.join(dir, name))
-            a.show_notice(a.g.tr(if ok { "Screenshot saved" } else { "Screenshot failed" }))
+            if !saved || surface == 0 || j.shots.try_send((surface, std.path.join(dir, name))).is_err() {
+                if surface != 0 { Surfaces.destroy(surface) }
+                a.show_notice(a.g.tr("Screenshot failed"))
+            }
         } else { a.g.present() }
         a.apply_mouse()
         player.tick(e)
@@ -969,7 +990,7 @@ fn App.dispatch(mut a: App, mut o: Online, j: Jobs, wish: Wish) needs { Ui, std.
     match wish {
         .Board(sha) => { let _ = j.ranks.try_send(.Board(a.ir(), sha.clone())) },
         .BoardPage { sha256, offset, result } => { let _ = j.ranks.try_send(.Page(a.ir(), sha256.clone(), offset, result, a.res.shown_at)) },
-        .Upload(play) => { let _ = j.ranks.try_send(.Upload(a.ir(), play.clone(), a.res.shown_at)) },
+        .Upload(play) => { let _ = j.uploads.try_send(.Upload(a.ir(), play.clone(), a.res.shown_at)) },
         .Query { id, path, body } => { let _ = j.ranks.try_send(.Query(a.ir(), id, path.clone(), body.clone())) },
         .Account { name, secret, action } => if !o.account {
             o.account = true
@@ -1070,6 +1091,10 @@ fn App.apply_reply(mut a: App, mut o: Online, move reply: Reply) needs { Ui } {
             q.failed = lines.is_none()
             q.lines = move lines
             a.sel.query = .Some(move q)
+        },
+        .AccountFailed(s, why) => {
+            o.account = false
+            if s.base == a.cfg.ir_url && s.token == a.cfg.ir_token { a.say("Could not reach the IR server: {t}", [why]) }
         },
         .Account(s, name, action, got) => {
             o.account = false

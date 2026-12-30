@@ -235,7 +235,7 @@ fn prev_rank_in(body: [u8]) -> i64 {
 /// A kept connection the server has closed fails once, and a busy server says 503: both pass on another try.
 fn submit_patiently(s: Server, p: Play) -> Submitted needs { actuon_client.web.Curl, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     // Without the file nothing says how the chart should be parsed.
-    let chart = std.sys.Fs.read_regular_bounded(p.chart_path, MAX_CHART_BYTES) ?? return Submitted {}
+    let chart = actuon_client.fs.song_file(p.chart_path, MAX_CHART_BYTES) ?? return Submitted {}
     let last = Submitted {}
     let failed: u32 = 0
     let busy: u32 = 0

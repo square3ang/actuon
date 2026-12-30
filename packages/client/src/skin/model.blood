@@ -198,7 +198,7 @@ fn no_lanes() -> Vec<LaneArt> {
 }
 
 /// The UI loads the files and fills in `size`; an image without one is not drawn.
-pub struct Image { pub path: Option<str>, pub size: Option<(f32, f32)> = .None }
+pub struct Image { pub path: Option<str>, pub size: Option<(f32, f32)> = .None, pub mtime: Option<i64> = .None }
 
 pub const NO_SCENE_LIMIT: i32 = 2147483647
 

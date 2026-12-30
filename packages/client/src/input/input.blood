@@ -21,7 +21,6 @@ pub const JOY_AXIS_BASE: u16 = 640
 
 const QUEUE: u64 = 4096
 const MAX_POLL_HZ: u32 = 8000
-const TIME_CRITICAL: i32 = 3
 /// How long a stopped task may take to notice.
 const STOP_MS: i32 = 250
 
@@ -210,7 +209,8 @@ fn Input.sample(i: Input) -> [u64; 2] needs { Native, Evdev } {
 /// Blocks until `stop`. Reads the whole keyboard at the poll rate while one is set.
 pub fn Input.run_sampler(i: Input) needs { Access } {
     let mac = std.os.target() is .MacOs
-    let _ = actuon_client.engine.Thread.set_priority(TIME_CRITICAL)
+    let priority = actuon_client.engine.Thread.raise()
+    defer actuon_client.engine.Thread.restore(priority)
     let prev: Option<[u64; 2]> = .None
     let next: u64 = 0
     let misses: u32 = 0

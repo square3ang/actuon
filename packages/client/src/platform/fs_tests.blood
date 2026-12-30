@@ -1,5 +1,23 @@
 namespace actuon_client.fs
 
+test "raw song paths keep invalid bytes and never decode traversal" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("songbytes")?
+        defer tmp.close()?
+        let dir = std.path.join(tmp.path(), packed(b"\x82\xa0"))
+        std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(song_bytes(dir)))?
+        let path = std.path.join(dir, packed(b"\x82\xa2.bms"))
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(song_bytes(path)), b"test")?
+        assert song_list(tmp.path())?[0].is_dir
+        assert song_list(dir)?[0].name == packed(b"\x82\xa2.bms")
+        assert song_read(path)? == b"test"
+        assert song_file(path, 4)?.len() == 4 && (try song_file(path, 3)).is_err()
+        assert song_bytes("~bytes~2e2e~..") == b"~bytes~2e2e~.."
+        assert song_bytes("~bytes~2f~_") == b"~bytes~2f~_"
+    }
+}
+
 test "a folder opens as an escaped file URL, and as a plain path on Windows" {
     assert folder_url("/Users/a b/Library/Application Support/아/", false) == "file:///Users/a%20b/Library/Application%20Support/%EC%95%84/"
     assert folder_url("C:\\Users\\아\\", true) == "C:\\Users\\아\\"

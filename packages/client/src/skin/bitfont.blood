@@ -217,7 +217,7 @@ pub fn load(path: str, cache: str) -> Option<BitmapFont> needs { std.sys.Fs, std
     let dir = std.path.parent(path) ?? "."
     if actuon_client.skin_files.ends_with_ci(path, ".lr2font") { return parse_lr2(actuon_client.dxa.legacy_text(bytes), dir) }
     if bytes.len() > 3 && bytes[0..3] == b"BMF" { return parse_bm_binary(bytes, dir) }
-    parse_bm(std.text.from_utf8_lossy(bytes), dir)
+    parse_bm(actuon_client.dxa.legacy_text(bytes), dir)
 }
 
 /// Pages load by path, so the archive is unpacked to disk, once per content.

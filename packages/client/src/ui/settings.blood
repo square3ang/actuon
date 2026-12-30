@@ -444,9 +444,9 @@ fn App.skin_paths(a: App) -> Vec<str> needs { std.sys.Fs } {
 }
 
 fn App.cycle_skin(mut a: App, dir: i32) needs { Ui } {
-    a.wishes.push(.FindSounds)
-    a.cfg.skin = step_in(a.skin_paths(), a.cfg.skin, dir)
-    a.save_config()
+    let paths = a.skin_paths()
+    if paths.len() == 1 && a.cfg.skin.is_empty() { return a.say("No skins yet: put skin folders in {s}", [actuon_client.skins.skins_dir(a.data)]) }
+    a.apply_path(.Skin, step_in(paths, a.cfg.skin, dir))
 }
 
 fn App.settings_adjust(mut a: App, dir: i32) needs { Ui } {
@@ -542,6 +542,12 @@ fn App.setting_flag(a: App, it: SettingsItem) -> Option<bool> {
     }
 }
 
+fn device_label(name: str) -> str {
+    let at = name.len().saturating_sub(48)
+    while at < name.len() && name.byte(at) & 0xc0 == 0x80 { at += 1 }
+    name[at..].clone()
+}
+
 fn App.setting_value(a: App, it: SettingsItem) -> str {
     if it.slider() { return "${percent(a.setting_volume(it))}%" }
     if a.setting_flag(it) is .Some(flag) { return on_off(flag) }
@@ -565,7 +571,7 @@ fn App.setting_value(a: App, it: SettingsItem) -> str {
         .Resolution => "${a.cfg.width}x${a.cfg.height}",
         .FpsLimit => if a.cfg.fps_limit == 0 { a.g.tr("Off") } else { "${FPS_LIMITS[fps_index(a.cfg.fps_limit)]}" },
         .AudioFrames => a.g.fill("{d} frames", ["${a.cfg.audio_frames}"]),
-        .AudioDevice => if a.cfg.audio_device.is_empty() { a.g.tr("Default") } else { a.cfg.audio_device.clone() },
+        .AudioDevice => if a.cfg.audio_device.is_empty() { a.g.tr("Default") } else { device_label(a.cfg.audio_device) },
         .BgmSet | .SoundSet => {
             let path = if it is .BgmSet { a.cfg.bgm_path.clone() } else { a.cfg.sound_path.clone() }
             if path.is_empty() { a.g.tr("From the skin") } else { folder_and_name(path) }
@@ -711,7 +717,7 @@ fn App.open_setting_drop(mut a: App, it: SettingsItem) needs { Ui } {
         labels.push(match it {
             .Skin => if v.is_empty() { a.g.tr("Built-in") } else { base_name(v) },
             .AudioFrames => a.g.fill("{d} frames", [v.clone()]),
-            .AudioDevice => if v.is_empty() { a.g.tr("Default") } else { v.clone() },
+            .AudioDevice => if v.is_empty() { a.g.tr("Default") } else { device_label(v) },
             .RemoveRoot => if v.is_empty() { a.g.tr("Remove all folders") } else { v.clone() },
             _ => if v.is_empty() { a.g.tr("From the skin") } else { folder_and_name(v) },
         })
@@ -738,6 +744,9 @@ fn App.apply_path(mut a: App, it: SettingsItem, v: str) needs { Ui } {
     }
     if it is .AudioFrames | .AudioDevice { a.wishes.push(.ReopenAudio) }
     if it is .BgmSet | .SoundSet | .Skin { a.wishes.push(.FindSounds) }
+    if it is .AudioDevice | .BgmSet | .SoundSet | .Skin {
+        a.set.message = "${a.g.tr(it.name())}: ${a.setting_value(it)}"
+    }
     a.save_config()
 }
 

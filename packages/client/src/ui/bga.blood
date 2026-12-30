@@ -50,10 +50,12 @@ struct Video {
     uploaded_frame: u64 = 0
 }
 
-fn Video.open(g: Gfx, path: str) -> Option<Video> needs { Gpu, Videos } {
+fn Video.open(g: Gfx, path: str, chart: bool) -> Option<Video> needs { Gpu, Videos } {
     let w: i32 = 0
     let h: i32 = 0
-    let id = Videos.open(actuon_client.fs.c_bytes(path), g.upscale_on, mut w, mut h)
+    let file = if chart { actuon_client.fs.song_bytes(path) } else { std.bytes.of_str(path) }
+    file.push(0)
+    let id = Videos.open(file, g.upscale_on, mut w, mut h)
     if id == 0 { return .None }
     if g.texture(w, h) is .Some(tex) { return .Some(Video { id, tex }) }
     Videos.close(id)
@@ -113,7 +115,7 @@ fn clear_black(mut px: Vec<u8>) {
 }
 
 fn read_bga_image(path: str) -> Option<Pixels> needs { Surfaces, std.sys.Fs } {
-    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE)).ok()?
+    let bytes = (try actuon_client.fs.song_file(path, MAX_IMAGE_FILE)).ok()?
     let image = decode(bytes, MAX_CHART_IMAGE_PX)?
     clear_black(mut image.px)
     .Some(image)
@@ -133,9 +135,9 @@ fn bga_files(chart: actuon_core.Chart, dir: str) -> Vec<BgaFile> needs { std.sys
     files
 }
 
-fn load_video(mut g: Gfx, path: str) -> Media needs { Access, Videos, std.Log } {
+fn load_video(mut g: Gfx, path: str, chart: bool = false) -> Media needs { Access, Videos, std.Log } {
     g.prepare_upscaler()
-    if Video.open(g, path) is .Some(v) { return .Video(v) }
+    if Video.open(g, path, chart) is .Some(v) { return .Video(v) }
     std.Log.warn("bga $path did not open")
     .None
 }
@@ -144,7 +146,7 @@ fn Bga.load(mut g: Gfx, chart: actuon_core.Chart, p: actuon_client.session.Param
     if chart.bga.is_empty() || chart.bmps.is_empty() { return .None }
     let media: Vec<Media> = Vec.filled(chart.bmps.len(), Media.None)
     for (id, tex) in images { media[id] = .Image(tex) }
-    for v in videos { media[v.id] = load_video(mut g, v.path) }
+    for v in videos { media[v.id] = load_video(mut g, v.path, true) }
     .Some(Bga { media, freq: if p.practice is .Some(section) { section.freq } else { 100 } })
 }
 

@@ -113,6 +113,84 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 @derive(Eq, Show)
 pub struct Entry { pub name: str, pub is_dir: bool }
 
+// SQLite and the UI need UTF-8, but two different byte names can decode to the same title.
+const RAW: str = "~bytes~"
+
+fn packed(bytes: [u8]) -> str {
+    let title = actuon_core.decode_text(bytes, actuon_core.detect_encoding(bytes)).replace("/", "_").replace("\\", "_").replace("\x00", "_")
+    "$RAW${std.text.to_hex(bytes.to_vec())}~$title"
+}
+
+pub fn song_name(name: str) -> str {
+    if !std.os.linux() || !name.starts_with(RAW) { return name.clone() }
+    let at = name.find_from("~", RAW.len()) ?? return name.clone()
+    name[at + 1..].clone()
+}
+
+pub fn song_bytes(path: str) -> Vec<u8> {
+    if !std.os.linux() || !path.contains(RAW) { return std.bytes.of_str(path) }
+    let out: Vec<u8> = []
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i > 0 { out.push(47) }
+        if part.starts_with(RAW) && (try part.find_from("~", RAW.len())) is .Ok(at) {
+            let raw = std.text.from_hex(part[RAW.len()..at]) ?? []
+            if !raw.is_empty() && !raw.contains(0u8) && !raw.contains(47u8) && raw != b"." && raw != b".." && packed(raw) == part {
+                out.append_copy(raw)
+                continue
+            }
+        }
+        out.append_copy(std.bytes.of_str(part))
+    }
+    out
+}
+
+pub fn song_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.os.linux() || !path.contains(RAW) { return std.sys.Fs.read(path)? }
+    std.sys.Fs.read_os(std.path.OsPath.from_bytes(song_bytes(path)))?
+}
+
+pub fn song_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.os.linux() || !path.contains(RAW) { return std.sys.Fs.read_regular_bounded(path, limit)? }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(song_bytes(path)), .ReadNonBlock)?
+    defer std.sys.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len > limit { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, st.len + 1, mut buf)? != st.len { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    buf
+}
+
+pub fn song_stat(path: str) -> Option<Stat> needs { std.sys.Fs } {
+    if !std.os.linux() || !path.contains(RAW) { return stat(path) }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(song_bytes(path)), .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok()?
+    .Some(Stat { mtime: std.i64.div_floor(st.modified.ns, 1_000_000_000), size: st.len, is_dir: st.kind is .Dir })
+}
+
+pub fn song_list(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.os.linux() { return list(dir)? }
+    let listing = if dir.contains(RAW) {
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_bytes(song_bytes(dir)), .ReadNonBlock)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.list_lossless("/proc/self/fd/${fd.borrow().raw_fd()}")?
+    } else { std.sys.Fs.list_lossless(dir)? }
+    let out: Vec<Entry> = []
+    for e in listing.entries {
+        let name = if e.name.starts_with(RAW) { packed(std.bytes.of_str(e.name)) } else { e.name.clone() }
+        let folder = e.kind is .Dir || (e.kind is .Symlink && is_dir(std.path.join(dir, e.name)))
+        out.push(Entry { name, is_dir: folder })
+    }
+    for raw in listing.invalid {
+        let name = packed(raw)
+        let st = song_stat(std.path.join(dir, name)) ?? fail std.sys.IoError { path: dir.clone(), kind: .Invalid }
+        out.push(Entry { name, is_dir: st.is_dir })
+    }
+    out
+}
+
 /// A link to a folder counts as a folder.
 pub fn list(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<Entry> = []
@@ -181,13 +259,15 @@ pub fn resolve_asset(dir: str, rel: str, exts: [str]) -> Option<str> needs { std
         let direct = std.path.join(folder, "$stem.$ext")
         if exists(direct) { return .Some(direct) }
     }
-    let entries = (try std.sys.Fs.list(folder)).ok()?
+    let entries = (try song_list(folder)).ok()?
     let fallback: Option<str> = .None
     for e in entries {
-        let same = std.text.eq_ignore_ascii_case(e.name, base)
+        if e.is_dir { continue }
+        let display = song_name(e.name)
+        let same = std.text.eq_ignore_ascii_case(display, base)
         if !same {
             if fallback.is_some() { continue }
-            let (name, ext) = split_ext(e.name)
+            let (name, ext) = split_ext(display)
             if !std.text.eq_ignore_ascii_case(name, stem) || !exts.any({ x => std.text.eq_ignore_ascii_case(x, ext) }) { continue }
         }
         let found = std.path.join(folder, e.name)

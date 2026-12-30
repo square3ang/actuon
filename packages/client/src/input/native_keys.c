@@ -1,5 +1,15 @@
 // The OS keyboard hooks run on threads Blood does not know, so they leave keys here for input.blood to fetch.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <SDL3/SDL.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #ifdef _WIN32
 #include "rawinput_win.c"
@@ -9,6 +19,42 @@
 #endif
 
 #define RING 1024
+
+// Blood reuses worker threads. SDL's normal priority does not undo Linux SCHED_RR.
+uint64_t actuon_priority_begin(void) {
+#ifdef __linux__
+    if ((sched_getscheduler(0) & ~SCHED_RESET_ON_FORK) != SCHED_OTHER) return 0;
+    static pthread_mutex_t policy_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&policy_lock);
+    bool set = !SDL_GetHint(SDL_HINT_THREAD_PRIORITY_POLICY) && SDL_SetHint(SDL_HINT_THREAD_PRIORITY_POLICY, "rr");
+    SDL_SetLinuxThreadPriorityAndPolicy(gettid(), SDL_THREAD_PRIORITY_TIME_CRITICAL, SCHED_RR);
+    if (set) SDL_ResetHint(SDL_HINT_THREAD_PRIORITY_POLICY);
+    pthread_mutex_unlock(&policy_lock);
+    return (sched_getscheduler(0) & ~SCHED_RESET_ON_FORK) != SCHED_OTHER;
+#elif defined(_WIN32)
+    int old = GetThreadPriority(GetCurrentThread());
+    if (old == THREAD_PRIORITY_ERROR_RETURN || !SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) return 0;
+    return (uint64_t)(old + 32);
+#elif defined(__APPLE__)
+    return (uintptr_t)pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+#else
+    return 0;
+#endif
+}
+
+void actuon_priority_end(uint64_t saved) {
+    if (!saved) return;
+#ifdef __linux__
+    struct sched_param normal = {0};
+    // Unprivileged threads cannot clear the reset-on-fork bit set by RealtimeKit.
+    int policy = SCHED_OTHER | (sched_getscheduler(0) & SCHED_RESET_ON_FORK);
+    if (sched_setscheduler(0, policy, &normal)) SDL_LogError(SDL_LOG_CATEGORY_SYSTEM, "Cannot restore scheduler");
+#elif defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), (int)saved - 32);
+#elif defined(__APPLE__)
+    pthread_override_qos_class_end_np((pthread_override_t)(uintptr_t)saved);
+#endif
+}
 static struct { uint32_t code; int32_t down; uint64_t ns; } ring[RING];
 static uint32_t head, tail;
 static SDL_SpinLock lock;

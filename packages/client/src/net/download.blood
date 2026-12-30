@@ -212,6 +212,10 @@ fn Job.fetch(job: Job) needs { Access, actuon_client.web.Net } fails { actuon_cl
         let real = package_url(head) ?? fail actuon_client.web.Error.Failed("the server names no package")
         actuon_client.web.download(real, job.own_url, archive, job.progress)?
     }
+    if job.progress.cancel.load(.Acquire) { fail actuon_client.web.Error.Canceled }
+    let lock = try { actuon_client.fs.lock(std.path.join(job.root, ".actuon-${job.id}.lock"))? } catch { err => fail actuon_client.web.Error.Failed("$err") }
+    let held = move lock ?? fail actuon_client.web.Error.Failed("extraction already in progress")
+    defer std.sys.close_quiet(move held)
     job.extracting.store(true, .Release)
     try { unpack(archive, dest, Limits {})? } catch { err => fail actuon_client.web.Error.Failed("$err") }
 }

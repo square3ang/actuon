@@ -96,7 +96,7 @@ fn Preview.make(p: Preview, e: actuon_client.engine.Engine, job: Want) needs { A
 }
 
 fn decode_file(path: str, rate: u32, stale: Atomic<bool>) -> Option<actuon_client.clip.Clip> needs { std.sys.Fs, actuon_client.decode.Decoders } {
-    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_FILE)).ok()?
+    let bytes = (try actuon_client.fs.song_file(path, MAX_FILE)).ok()?
     let data = (try actuon_client.decode.decode(bytes, path, rate, stale)).ok()?.data
     // A dedicated preview has no parsed chart, so its waveform stands in.
     .Some(actuon_client.clip.Clip { density: waveform(data), data })

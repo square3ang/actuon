@@ -1,6 +1,7 @@
 namespace actuon_server
 
 shareable extern service Sqlite {
+    fn reason(code: i32) -> u64 = "sqlite3_errstr";
     fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
     fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
     fn exec(db: u64, @ptr sql: [u8], callback: u64, ctx: u64, message: u64) -> i32 = "sqlite3_exec";
@@ -90,6 +91,16 @@ END;
 
 @derive(Copy, std.Eq, std.Show)
 struct DbError { code: i32 }
+
+fn sqlite_reason(code: i32) -> str needs { Sqlite } {
+    let addr = Sqlite.reason(code)
+    let bytes = Vec.zeroed_u8(128)
+    for i in 0..bytes.len() {
+        let _ = Sqlite.copy(mut bytes[i..i + 1], addr + i, std.ffi.CSize.from_u64(1))
+        if bytes[i] == 0 { return "sqlite code $code: ${std.text.from_utf8_lossy(bytes[..i])}" }
+    }
+    "sqlite code $code"
+}
 
 enum Arg { Int(i64), Text(str) }
 

@@ -18,7 +18,7 @@ fn backup_main(args: Vec<str>) -> u8 needs { Sqlite, std.sys.Stdio } {
     }
     try { backup(args[1], args[2])?; 0 } catch {
         DbError { code } => {
-            std.sys.Stdio.eprintln("backup ${args[1]}: sqlite code $code")
+            std.sys.Stdio.eprintln("backup ${args[1]}: ${sqlite_reason(code)}")
             1
         },
     }
@@ -44,7 +44,7 @@ fn run_server(addr: str, data: str) -> u8 needs { Sqlite, SocketOptions, std.os.
             return 1
         },
         DbError { code } => {
-            std.sys.Stdio.eprintln("open database: sqlite code $code")
+            std.sys.Stdio.eprintln("open database: ${sqlite_reason(code)}")
             return 1
         },
         std.Malformed { .. } => {
@@ -53,16 +53,33 @@ fn run_server(addr: str, data: str) -> u8 needs { Sqlite, SocketOptions, std.os.
         },
     }
     defer std.sys.Net.close_quiet(move listener)
+    let poll = std.sys.Poll.open() ?? { std.sys.Stdio.eprintln("cannot open HTTP poller"); return 1 }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let wake = poll.waker(std.sys.Token { raw: JOINED_TOKEN }) ?? { std.sys.Stdio.eprintln("cannot wake HTTP poller"); return 1 }
+    defer wake.release()
+    let idle = std.sync.Channel.new<i32>(1024)
+    let active = std.sync.Channel.new<i32>(1024)
+    defer std.sync.Channel.release(move idle)
+    defer std.sync.Channel.release(move active)
     std.sys.Stdio.eprintln("actuon IR on http://$addr")
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
         tasks.push(fork { run_plays(ctx) })
-        for _ in 0..HTTP_WORKERS { tasks.push(fork { accept_connections(listener, ctx) }) }
+        tasks.push(fork { accept_connections(listener, idle, wake) })
+        for _ in 0..HTTP_WORKERS {
+            tasks.push(fork {
+                while (try active.recv()) is .Ok(fd) { serve_connection(std.os.from_raw(fd), ctx, idle, wake) }
+            })
+        }
+        wait_readable(mut poll, idle, active)
         tasks.drain_with({ move task => std.tasks.Task.join_ok(move task) })
     }
     0
 }
 
 fn run_plays(ctx: Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    try { serve_plays(ctx)? } catch { e => std.sys.Stdio.eprintln("rooms stopped: $e") }
+    while true {
+        try { serve_plays(ctx)? } catch { e => std.sys.Stdio.eprintln("restarting rooms: $e") }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
 }

@@ -125,9 +125,9 @@ fn stem_of(name: str) -> str { name[..name.rfind(".") ?? name.len()].clone() }
 
 fn SoundIndex.of(dir: str) -> SoundIndex needs { std.sys.Fs } fails { std.sys.IoError } {
     let idx = SoundIndex { dir: dir.clone(), exact: Set.new(), by_name: Map.new(), by_stem: Map.new() }
-    for e in actuon_client.fs.list(dir)? {
+    for e in actuon_client.fs.song_list(dir)? {
         if e.is_dir { continue }
-        let lower = std.text.lower(e.name)
+        let lower = std.text.lower(actuon_client.fs.song_name(e.name))
         let _ = idx.exact.insert(e.name.clone())
         let _ = idx.by_name.ensure(lower.clone(), e.name.clone())
         if AUDIO_EXTS.any({ x => lower.ends_with(".$x") }) { let _ = idx.by_stem.ensure(stem_of(lower), e.name.clone()) }
@@ -170,7 +170,7 @@ pub struct Loaded { pub chart: actuon_core.Chart, pub params: Params, pub wavs: 
 
 /// Blocking: call it from a loader task.
 pub fn load(move params: Params) -> Loaded needs { std.sys.Fs } fails { LoadError } {
-    let data = try { std.sys.Fs.read(params.path)? } catch { err => fail LoadError.Unreadable("$err") }
+    let data = try { actuon_client.fs.song_read(params.path)? } catch { err => fail LoadError.Unreadable("$err") }
     let random = if params.selected_random is .Some(r) { r.clone() } else if params.replay is .Some(r) { r.bms_random.clone() } else { [] }
     let opts = actuon_core.ParseOptions { selected_random: random, seed: params.rec.seed, unlimited: true }
     let chart = try { actuon_core.parse_chart(actuon_core.Format.of(params.path), data, opts)? } catch { err => fail LoadError.BadChart(err) }

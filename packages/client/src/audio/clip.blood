@@ -25,7 +25,7 @@ struct Group { from: u64, to: u64 }
 
 /// Blocking: call it from a forked task.
 pub fn render(path: str, rate: u32, cancel: Atomic<bool>) -> Clip needs { Access } fails { ClipError } {
-    let bytes = (try std.sys.Fs.read(path)).ok() ?? fail ClipError.Unreadable
+    let bytes = (try actuon_client.fs.song_read(path)).ok() ?? fail ClipError.Unreadable
     let chart = (try actuon_core.parse_chart(actuon_core.Format.of(path), bytes, actuon_core.ParseOptions {})).ok() ?? fail ClipError.BadChart
     let start_us = std.num.max(chart.last_note_us, 0) / 3
     let hits = collect_hits(chart, start_us.saturating_add(CLIP_US))
@@ -54,7 +54,7 @@ fn mix_group(out: std.sync.Mutex<Vec<f32>>, all: [Hit], wavs: Vec<str>, dir: str
 
 fn load_sound(dir: str, name: str, rate: u32, span: Span) -> Option<actuon_client.decode.Sample> needs { std.sys.Fs, actuon_client.decode.Decoders } {
     let path = actuon_client.fs.resolve_asset(if dir.is_empty() { "." } else { dir }, name, actuon_client.session.AUDIO_EXTS)?
-    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_SOUND_BYTES)).ok()?
+    let bytes = (try actuon_client.fs.song_file(path, MAX_SOUND_BYTES)).ok()?
     if actuon_client.decode.length_us(bytes) is .Some(len) && len <= span.from_us { return .None }
     (try actuon_client.decode.decode_span(bytes, path, rate, span.from_us, span.len_us)).ok()
 }

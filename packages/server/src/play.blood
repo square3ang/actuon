@@ -249,8 +249,9 @@ fn serve_plays(ctx: Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.s
     })
     defer waker.release()
     let plays = Map.new<i32, Play>()
+    defer for (fd, p) in plays.entries() { raw_close(fd); ctx.close_play(p.session.user) }
     let ready: Vec<std.sys.PollEvent> = []
-    let wait: Option<u64> = .None
+    let wait: Option<u64> = .Some(0)
     while true {
         try { let _ = std.sys.Poll.wait(mut poll, mut ready, wait)? } catch {
             e => {
@@ -301,6 +302,7 @@ fn turn_plays(ctx: Ctx, mut poll: std.sys.Poller, mut plays: Map<i32, Play>) -> 
     plays.for_each_mut({ fd, mut p =>
         let waiting = p.work(ctx, now)
         p.flush()
+        if p.outbox.is_empty() && next_frame(p.inbox) is .Whole { .. } { waiting = true }
         if now >= p.last_message + IDLE_TIMEOUT_NS { p.open = false }
         // Reading on while a frame waits its turn would only fill the inbox.
         let want = if !p.outbox.is_empty() { std.sys.Interest.of(.Writable) } else if waiting { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }

@@ -313,16 +313,23 @@ pub fn load(from: actuon_client.skin.Load, song: actuon_client.lua.Song) -> actu
     }
     skin.path = path.clone()
     skin.mtime = mtime_of(path) ?? 0
+    for i in 0..skin.images.len() {
+        if skin.images[i].path is .Some(file) { skin.images[i].mtime = mtime_of(file) }
+    }
     skin
 }
 
 pub fn close(move s: actuon_client.skin.Skin) needs { actuon_client.lua.Lua } { if s.lua != 0 { actuon_client.lua.Lua.close(s.lua) } }
 
-fn mtime_of(path: str) -> Option<i64> needs { std.sys.Fs } { .Some(actuon_client.fs.stat(path)?.mtime) }
+fn mtime_of(path: str) -> Option<i64> needs { std.sys.Fs } { .Some((try std.sys.Fs.stat(path)).ok()?.modified.ns) }
 
 /// True when the skin must load again.
 pub fn changed(s: actuon_client.skin.Skin, aspect: f32) -> bool needs { std.sys.Fs } {
     // An osu! skin is laid out for one window shape.
     if actuon_client.skin_osu.is_ini(s.path) && (s.w - actuon_client.skin_osu.canvas_width(aspect)).abs() / s.h > 0.01 { return true }
-    if mtime_of(s.path) is .Some(m) { m != s.mtime } else { false }
+    if mtime_of(s.path) is .Some(m) && m != s.mtime { return true }
+    for image in s.images {
+        if image.path is .Some(file) && mtime_of(file) != image.mtime { return true }
+    }
+    false
 }

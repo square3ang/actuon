@@ -173,7 +173,7 @@ static int real_inside(lua_State *l) {
     return 1;
 }
 
-typedef struct { const char *pre, *ext; size_t pre_n, ext_n; int folders, found; char *best; } Listing;
+typedef struct { const char *pre, *ext; size_t pre_n, ext_n; int folders, found; char *best; const char *def; size_t score; } Listing;
 
 static SDL_EnumerationResult SDLCALL list_one(void *ud, const char *dir, const char *name) {
     Listing *w = ud;
@@ -184,12 +184,18 @@ static SDL_EnumerationResult SDLCALL list_one(void *ud, const char *dir, const c
     SDL_snprintf(full, sizeof full, "%s%s", dir, name);
     int folder = SDL_GetPathInfo(full, &info) && info.type == SDL_PATHTYPE_DIRECTORY;
     if ((w->folders && !folder) || (w->ext_n > 0 && folder)) return SDL_ENUM_CONTINUE;
-    if (!w->found || strcmp(name, w->best) < 0) strcpy(w->best, name);
+    size_t score = 0;
+    while (name[score] && name[score] == w->def[score]) score++;
+    if (!name[score] && !w->def[score]) score = SIZE_MAX;
+    if (!w->found || score > w->score || (score == w->score && strcmp(name, w->best) < 0)) {
+        strcpy(w->best, name);
+        w->score = score;
+    }
     w->found = 1;
     return SDL_ENUM_CONTINUE;
 }
 
-// The first name in order that a wildcard no header entry names stands for, as actuon_client.skin_files.resolve_wild.
+// Match skin_files.closest even when files change after the header loads.
 static int first_match(Host *h, const char *rel, size_t base, size_t star, size_t end, char *best) {
     char folder[PATH_CAP * 2], real[PATH_CAP], ext[PATH_CAP];
     if (rel[0] == '/' || rel[0] == '\\' || strchr(rel, ':')) return 0;
@@ -201,7 +207,10 @@ static int first_match(Host *h, const char *rel, size_t base, size_t star, size_
     while (star + 1 + ext_n < end && rel[star + 1 + ext_n] != '|') ext_n++;
     memcpy(ext, rel + star + 1, ext_n);
     ext[ext_n] = 0;
-    Listing w = {rel + base, ext, star - base, ext_n, rel[end] != 0, 0, best};
+    Listing w = {rel + base, ext, star - base, ext_n, rel[end] != 0, 0, best, "", 0};
+    for (Pick *p = h->picks; p; p = p->next) {
+        if (strlen(p->path) == end && !strncmp(p->path, rel, end)) { w.def = p->name; break; }
+    }
     SDL_EnumerateDirectory(real, list_one, &w);
     return w.found;
 }
@@ -216,11 +225,6 @@ static int get_path(lua_State *l) {
     if (star_p) {
         size_t star = star_p - rel, base = star, end = star + strcspn(star_p, "/");
         while (base > 0 && rel[base - 1] != '/') base--;
-        for (Pick *p = h->picks; p; p = p->next)
-            if (strlen(p->path) == end && !strncmp(p->path, rel, end)) {
-                lua_pushfstring(l, "%s/%s%s", h->dir, p->name, rel + end);
-                return 1;
-            }
         char best[PATH_CAP];
         if (first_match(h, rel, base, star, end, best)) {
             lua_pushfstring(l, "%s/", h->dir);

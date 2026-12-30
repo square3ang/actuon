@@ -1,5 +1,15 @@
 namespace actuon_client.bitfont
 
+test "Shift-JIS BMFont page names resolve" {
+    provide { std.sys.Host } {
+        let tmp = with_page("あ.png")?
+        defer tmp.close()?
+        let path = std.path.join(tmp.path(), "legacy.fnt")
+        std.sys.Fs.write(path, b"info size=9\npage id=0 file=\"\x82\xa0.png\"\nchar id=65 page=0\n")?
+        assert load(path, "").is_some()
+    }
+}
+
 priv fn with_page(name: str) -> std.test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let tmp = std.test.TempDir.with_prefix("bitfont")?
     std.sys.Fs.write(std.path.join(tmp.path(), name), b"") ?? ()

@@ -8,6 +8,12 @@ int main(void) {
     o->depth = 1;
     o->room = SDL_CreateSemaphore(1);
     float out[64], block[8];
+    assert(actuon_pa_wait(o) == 0);
+    for (int i = 0; i < 8; i++) block[i] = i + 1;
+    actuon_pa_submit(o, block, 4);
+    render(NULL, out, 4, NULL, 0, o);
+    assert(!memcmp(out, block, sizeof block));
+    o->burst = 0;
     assert(render(NULL, out, 32, NULL, 0, o) == paContinue);
     for (int round = 0; round < 16; round++) {
         for (int i = 0; i < 8; i++) {

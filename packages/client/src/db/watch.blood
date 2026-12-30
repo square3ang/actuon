@@ -98,7 +98,7 @@ fn Watch.add(mut w: Watch, path: str, real: str) needs { std.sys.Fs, std.sys.Std
         w.lost = true
         return
     }
-    let wd = std.sys.pal_watch_linux_add_watch(w.fd(), std.bytes.of_str(path), WATCHED)
+    let wd = std.sys.pal_watch_linux_add_watch(w.fd(), actuon_client.fs.song_bytes(path), WATCHED)
     if wd < 0 {
         w.lost = true
         // The call does not say why, but a folder that can be listed can be watched unless watches ran out.

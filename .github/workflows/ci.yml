@@ -53,13 +53,17 @@ jobs:
           CPATH: /usr/include/lua5.4
         run: |
           mkdir -p out
+          cc tests/priority.c -o out/priority $(pkg-config --cflags --libs sdl3)
+          out/priority
+          cc tests/pa_burst.c -o out/pa_burst $(pkg-config --cflags --libs sdl3 portaudio-2.0)
+          out/pa_burst
           blood build actuon_tools.chartdump.main --release -o out/chartdump
           blood build actuon_tools.mkreplay.main --release -o out/mkreplay
           blood build actuon_tools.fuzz_parser.main --release -o out/fuzz_parser
           blood build actuon_tools.release_sign.main --release -o out/release_sign
           blood build actuon_server.main --release -o out/actuon-ir
           blood build actuon_web.main --release -o out/actuon-web
-          blood build actuon_client.main --release -o out/actuon
+          blood build actuon_client.main --release --symbols -o out/actuon
       - name: Package AppImage
         run: |
           curl -fsSLo /usr/local/bin/linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
@@ -102,7 +106,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/cc-macos.sh"
           export SDKROOT="$DEPS/sdk"
           export BLOOD_CC="$RUNNER_TEMP/cc-macos.sh"
-          blood build actuon_client.main --release --target aarch64-apple-darwin -o "$RUNNER_TEMP/actuon"
+          blood build actuon_client.main --release --symbols --target aarch64-apple-darwin -o "$RUNNER_TEMP/actuon"
           packaging/macos/package.sh "$DEPS" "$RUNNER_TEMP/actuon" "$RUNNER_TEMP/actuon-macos.zip"
       - uses: actions/upload-artifact@v4
         with: { name: macos, path: '${{ runner.temp }}/actuon-macos.zip', if-no-files-found: error }
@@ -167,7 +171,7 @@ jobs:
           rm -rf release-windows staging-windows
           mkdir -p release-windows staging-windows
           export BLOOD_CPU=x86-64
-          blood build actuon_client.main --release -o staging-windows/actuon.exe
+          blood build actuon_client.main --release --symbols -o staging-windows/actuon.exe
           cp LICENSE docs/licenses.md staging-windows/
           cp assets/fonts/SUITE-Medium.ttf assets/fonts/SUITE-ExtraBold.ttf \
             assets/fonts/NotoSansCJK-Medium.ttc assets/fonts/NotoSansCJK-Bold.ttc \

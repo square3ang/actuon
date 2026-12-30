@@ -1,5 +1,11 @@
 namespace actuon_client.ui
 
+test "long output names keep the device number and a valid UTF-8 boundary" {
+    let prefix = "헤드폰".repeat(12)
+    let label = device_label("$prefix hw:12,3")
+    assert label.len() <= 48 && label.ends_with("hw:12,3")
+}
+
 test "settings rail and rows follow the original order" {
     let titles = ["Library", "Tables", "Play", "Assist", "Audio", "Display", "Skin", "Timing", "Scores", "Online", "Controls"]
     let counts = [3u64,3,13,8,10,8,1,9,2,9,10]

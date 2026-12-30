@@ -219,7 +219,14 @@ pub fn is_private_host(written: str) -> bool {
     number && is_private_ip(host)
 }
 
-fn is_private_ip(text: str) -> bool { http.parse_ip(text) is .None || http.is_private(text) }
+fn is_private_ip(text: str) -> bool {
+    let ip = http.parse_ip(text) ?? return true
+    // RFC 6052's well-known prefix inherits the embedded IPv4 destination's restrictions.
+    if ip is .V6 { hi, lo } && hi == 0x0064ff9b00000000 && lo <= 0xffffffff {
+        return http.is_private("${lo >> 24}.${(lo >> 16) & 255}.${(lo >> 8) & 255}.${lo & 255}")
+    }
+    http.is_private(text)
+}
 
 pub fn join(base: str, ref: str) -> str fails { Error } {
     if ref.contains("://") { return ref.clone() }

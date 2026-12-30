@@ -37,7 +37,7 @@ pub fn set_facts(h: u64, f: Facts, timers: [i64], now_ms: i64) needs { Lua } {
     Lua.facts(h, now_ms, f.num_ids, f.nums, f.float_ids, f.floats, f.option_ids, f.text_ids, f.text_ends, f.text, timers)
 }
 
-fn output(h: u64) -> str needs { Access } { std.text.from_utf8_lossy(actuon_client.fs.copy_bytes(Lua.out(h), Lua.out_len(h))) }
+fn output(h: u64) -> str needs { Access } { actuon_client.dxa.legacy_text(actuon_client.fs.copy_bytes(Lua.out(h), Lua.out_len(h))) }
 
 pub fn call_text(h: u64, ref: i32) -> str needs { Access } {
     Lua.string(h, ref)
@@ -112,12 +112,11 @@ fn config_text(head: std.json.Value, conf: actuon_client.skin_files.Conf) -> str
     "return{option={$option},enabled_options={$enabled},offset=setmetatable({$offset},{__index=function()return{x=0,y=0,w=0,h=0,r=0,a=0}end})}"
 }
 
-fn set_config(h: u64, dir: str, head: std.json.Value, conf: actuon_client.skin_files.Conf) needs { Access, std.sys.Fs } fails { actuon_client.skin_files.SkinError } {
+fn set_config(h: u64, head: std.json.Value, conf: actuon_client.skin_files.Conf) needs { Access, std.sys.Stdio } {
     for f in actuon_client.skin_json.file_rules(head) {
-        let picked = actuon_client.skin_files.resolve_wild(dir, [f.clone()], f.path)
-        Lua.pick(h, actuon_client.fs.c_bytes(f.path), actuon_client.fs.c_bytes(picked))
+        Lua.pick(h, actuon_client.fs.c_bytes(f.path), actuon_client.fs.c_bytes(f.def))
     }
-    if Lua.config(h, actuon_client.fs.c_bytes(config_text(head, conf))) != 0 { fail .Script }
+    if Lua.config(h, actuon_client.fs.c_bytes(config_text(head, conf))) != 0 { std.sys.Stdio.eprintln("skin_config: ${output(h)}") }
 }
 
 /// `quiet` for a load ahead of the scene: audio_play only decodes.
@@ -129,7 +128,7 @@ pub fn load(l: actuon_client.skin.Load, song: Song) -> actuon_client.skin.Skin n
     errdefer Lua.close(h)
     set_facts(h, song.facts, song.timers, 0)
     Lua.loading(h, 1, if song.quiet { 1 } else { 0 })
-    set_config(h, std.path.parent(l.path) ?? ".", head, l.conf)?
+    set_config(h, head, l.conf)
     let root = run_file(h, l.path)?
     Lua.loading(h, 0, 0)
     let skin = actuon_client.skin_json.build(l, root, head)?

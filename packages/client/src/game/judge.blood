@@ -64,7 +64,9 @@ pub fn Judge.show(j: Judge, mut shown: actuon_client.session.Session) {
 }
 
 /// Blocks until `stop`.
-pub fn Judge.run(j: Judge, e: actuon_client.engine.Engine, input: actuon_client.input.Input) needs { std.sys.Clock } {
+pub fn Judge.run(j: Judge, e: actuon_client.engine.Engine, input: actuon_client.input.Input) needs { std.sys.Clock, actuon_client.engine.Thread } {
+    let priority = actuon_client.engine.Thread.raise()
+    defer actuon_client.engine.Thread.restore(priority)
     let raw: Vec<actuon_client.input.Raw> = []
     while !j.quit.load(.Acquire) {
         // Keys pressed before the song's time is known wait in the queue.
