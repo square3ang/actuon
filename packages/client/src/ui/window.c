@@ -6,7 +6,6 @@
 
 #include <SDL3/SDL.h>
 
-#include "../../../../third_party/sokol_gfx.h"
 #include "render_backend.h"
 
 const uint8_t *actuon_ui_asset(uint32_t which, uint64_t *len);

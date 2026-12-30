@@ -275,11 +275,47 @@ fn header_choices(mut out: Vec<actuon_client.skin_files.Choice>, dir: str, head:
 /// lane_order moves the scratch only on the single play screens.
 fn offers_scratch_side(want: i32) -> bool { want == play_type(.Beat7) || want == play_type(.Beat5) }
 
+pub const HEIGHTS: [(str, i32, i32); 6] = [
+    ("Judgment height", -400, 120), ("Combo height", -400, 400),
+    ("FAST/SLOW height", -400, 400), ("Timing meter height", -400, 400),
+    ("Judgment counts height", -250, 10), ("Timer height", -250, 15),
+]
+
+pub fn builtin_choices() -> Vec<actuon_client.skin_files.Choice> {
+    let rows: Vec<actuon_client.skin_files.Choice> = []
+    let settings: Vec<(str, Vec<str>)> = [
+        ("Note height", ["14", "16", "18", "20", "8", "10", "12", "13"]),
+        ("Lane background", ["Default", "Black"]),
+        ("Judge line color", ["Red", "Blue", "White", "Yellow"]),
+        ("Key beams", ["On", "Off"]),
+        ("Hit flash", ["On", "Off"]),
+        ("Bar lines", ["On", "Off"]),
+        ("Judgment size", ["100%", "110%", "125%", "75%", "90%"]),
+        ("Combo display", ["On", "Off"]),
+        ("FAST/SLOW", ["On", "Off"]),
+        ("Timing meter", ["Default", "Wide", "Compact", "Off"]),
+        ("Timing range", ["±120 ms", "±150 ms", "±30 ms", "±60 ms", "±90 ms"]),
+        ("Timing history", ["24", "1", "4", "8", "12", "16"]),
+        ("Judgment counts", ["Default", "Compact", "Off"]),
+        ("Song timer", ["Remaining", "Elapsed"]),
+        ("Note density", ["On", "Off"])
+    ]
+    for (name, values) in settings {
+        rows.push(actuon_client.skin_files.Choice { kind: .Property, name: name.clone(), def: values[0].clone(), choices: values.clone() })
+    }
+    for (name, _, _) in HEIGHTS {
+        rows.push(actuon_client.skin_files.Choice { kind: .Offset, name: name.clone(), field: 1 })
+    }
+    for o in actuon_client.skin_osu.choices() { rows.push(o.clone()) }
+    rows
+}
+
 /// What the skin at `root` lets the player choose for one screen. An empty root is the built-in look.
 pub fn options(root: str, want: i32) -> Vec<actuon_client.skin_files.Choice> needs { Access } {
     let out: Vec<actuon_client.skin_files.Choice> = []
     if root.is_empty() {
         if offers_scratch_side(want) { out.push(actuon_client.skin_osu.scratch_side_choice()) }
+        if is_play(want) { for o in builtin_choices() { out.push(o.clone()) } }
         return out
     }
     let .Some(path) = find(root, want) else { return out }

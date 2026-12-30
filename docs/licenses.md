@@ -10,7 +10,6 @@ actuon is GPLv3 (`LICENSE`). Everything it links or bundles is compatible with t
 | Lua 5.4 | MIT | skin scripts |
 | libarchive | BSD 2-clause | chart packages |
 | FFmpeg | LGPL 2.1+, or GPL by build options | video BGA |
-| sokol_gfx | zlib | rendering, bundled in `third_party/` |
 | stb_vorbis, stb_image, dr_wav, dr_flac, dr_mp3 | public domain or MIT | decoding, bundled in `third_party/` |
 | argon2, getrandom, rusqlite, serde, serde_json, sha2, tiny_http | MIT or Apache-2.0 (Apache-2.0 is GPLv3 compatible) | IR server |
 | serde, tiny_http, ureq | MIT or Apache-2.0 | IR web page |

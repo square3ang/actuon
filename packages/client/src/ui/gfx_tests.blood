@@ -51,8 +51,8 @@ test "nested slides move drawing, hits and clip together without moving adjacent
     assert g.hit(20.0, 10.0, 1.0, 1.0)
     g.end_slide(scene)
     assert g.hit(28.0, 10.0, 1.0, 1.0)
-    assert g.batch.cmds[1].clip_x == 28
-    assert g.batch.cmds[1].clip_y == 10
+    assert g.batch.cmds[1].clip.x == 28
+    assert g.batch.cmds[1].clip.y == 10
     assert g.batch.verts[0].x == 0.0
     assert g.batch.verts[4].x == 28.0
     assert g.batch.verts[4].y == 10.0

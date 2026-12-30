@@ -403,10 +403,10 @@ pub fn choices() -> Vec<actuon_client.skin_files.Choice> {
 
 pub fn scratch_right(conf: actuon_client.skin_files.Conf) -> bool { (conf.property.lookup(SCRATCH_SIDE) ?? "") == "Right" }
 
-fn gauge_color_on(conf: actuon_client.skin_files.Conf) -> bool { (conf.property.lookup(GAUGE_COLOR) ?? "") != "Off" }
+pub fn gauge_color_on(conf: actuon_client.skin_files.Conf) -> bool { (conf.property.lookup(GAUGE_COLOR) ?? "") != "Off" }
 
 /// The types of actuon_client.skin.fit: keep the shape and fit inside, keep it and crop, or fill the screen out of shape.
-fn stretch_of(conf: actuon_client.skin_files.Conf) -> i32 {
+pub fn stretch_of(conf: actuon_client.skin_files.Conf) -> i32 {
     match conf.property.lookup(BGA_STRETCH) ?? "" {
         "Fill" => 3,
         "Stretch" => 0,
@@ -414,7 +414,7 @@ fn stretch_of(conf: actuon_client.skin_files.Conf) -> i32 {
     }
 }
 
-fn dim_alpha(conf: actuon_client.skin_files.Conf) -> f32 {
+pub fn dim_alpha(conf: actuon_client.skin_files.Conf) -> f32 {
     let pick = conf.property.lookup(BGA_DIM) ?? ""
     let all = dims()
     for i in 0..all.len() { if all[i] == pick { return i.to_f32() * 25.5 } }

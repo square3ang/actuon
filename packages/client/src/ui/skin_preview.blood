@@ -53,6 +53,9 @@ fn App.open_skin_preview(mut a: App, slot: actuon_client.config.SkinSlot, root: 
     }
     let shown = a.load_skin(slot, mode, state.song(slot != .Result), .Some(root.clone()))
     let view = PlayView.new(play)
+    if root.is_empty() {
+        view.style = PlayStyle.from_conf(actuon_client.skins.load_conf(a.data, "", actuon_client.skins.play_type(mode)))
+    }
     a.skin_preview = .Some(SkinPreview { slot, root: root.clone(), shown, play, view, state, since: Ticks.ms() })
     a.prune_skin_art()
 }
@@ -103,12 +106,12 @@ fn App.draw_skin_preview(mut a: App, x: f32, w: f32, bottom: f32) needs { Ui } {
         // The song wheel sets its own scissor in full-screen coordinates.
         for i in first_cmd..a.g.batch.cmds.len() {
             let c = a.g.batch.cmds[i]
-            let dx = if c.clip_w < 0 { 0.0f32 } else { c.clip_x.to_f32() - a.g.offset_x }
-            let dy = if c.clip_h < 0 { 0.0f32 } else { c.clip_y.to_f32() - a.g.offset_y }
-            a.g.batch.cmds[i].clip_x = (left + a.g.offset_x + dx * scale).to_i32()
-            a.g.batch.cmds[i].clip_y = (y + a.g.offset_y + dy * scale).to_i32()
-            a.g.batch.cmds[i].clip_w = if c.clip_w < 0 { width.to_i32() } else { (c.clip_w.to_f32() * scale).to_i32() }
-            a.g.batch.cmds[i].clip_h = if c.clip_h < 0 { h.to_i32() } else { (c.clip_h.to_f32() * scale).to_i32() }
+            let dx = if c.clip.w < 0 { 0.0f32 } else { c.clip.x.to_f32() - a.g.offset_x }
+            let dy = if c.clip.h < 0 { 0.0f32 } else { c.clip.y.to_f32() - a.g.offset_y }
+            a.g.batch.cmds[i].clip.x = (left + a.g.offset_x + dx * scale).to_i32()
+            a.g.batch.cmds[i].clip.y = (y + a.g.offset_y + dy * scale).to_i32()
+            a.g.batch.cmds[i].clip.w = if c.clip.w < 0 { width.to_i32() } else { (c.clip.w.to_f32() * scale).to_i32() }
+            a.g.batch.cmds[i].clip.h = if c.clip.h < 0 { h.to_i32() } else { (c.clip.h.to_f32() * scale).to_i32() }
         }
         a.g.unclip()
     }
@@ -168,6 +171,11 @@ fn App.paint_preview(mut a: App, mut p: SkinPreview) needs { Ui } {
         a.g = move demo.g
     } else {
         let now = Moment { snap: p.play.snap.clone(), states: p.play.note_states().to_vec() }
+        // Perfect autoplay never shows FAST/SLOW or moves the timing marks.
+        if a.skinconf.is_open() && now.snap.last_judge == 0 {
+            now.snap.last_judge = 1
+            now.snap.last_fast_us = if now.snap.score.combo % 2 == 0 { 24_000 } else { -18_000 }
+        }
         p.view.draw(mut a.g, now, a.cfg, "")
     }
 }

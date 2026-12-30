@@ -45,7 +45,7 @@ fn Cursor.advance(mut c: Cursor, events: [actuon_core.BgaEvent], t: i64) {
 struct Video {
     id: u64
     tex: Texture
-    scaled: Option<Texture> = .None
+    scaled: Option<Upscale> = .None
     stale: bool = false
     uploaded_frame: u64 = 0
 }
@@ -64,7 +64,7 @@ fn Video.open(g: Gfx, path: str, chart: bool) -> Option<Video> needs { Gpu, Vide
 
 fn Video.close(v: Video, mut g: Gfx) needs { Videos } {
     Videos.close(v.id)
-    if v.scaled is .Some(t) { g.destroy(t) }
+    if v.scaled is .Some(out) { for id in out.images { g.dead.push(id) } }
     g.destroy(v.tex)
 }
 
@@ -73,9 +73,10 @@ fn Video.upload(mut v: Video, g: Gfx) needs { Gpu, Videos } {
     if v.uploaded_frame == g.frame { return }
     let px = Videos.lock(v.id)
     if px == 0 { return }
-    v.uploaded_frame = g.frame
-    g.stream(v.tex, px)
+    let ok = Gpu.upload_raw(v.tex.id, px, v.tex.w.to_i32(), 0, v.tex.h.to_i32())
     Videos.unlock(v.id)
+    if !ok { return }
+    v.uploaded_frame = g.frame
     v.stale = true
 }
 
@@ -87,13 +88,24 @@ fn Video.tick_loop(mut v: Video, g: Gfx, now_ms: i64) needs { Gpu, Videos } {
     v.upload(g)
 }
 
+fn Video.draw(mut v: Video, mut g: Gfx, from: actuon_client.skin.Rect, at: actuon_client.skin.Rect, look: actuon_client.skin.Look) needs { Gpu } {
+    if v.uploaded_frame == 0 { return }
+    g.sprite(v.shown(g, from, at), from, at, look)
+}
+
 fn Video.shown(mut v: Video, g: Gfx, from: actuon_client.skin.Rect, at: actuon_client.skin.Rect) -> Texture needs { Gpu } {
-    let scaled = v.scaled
-    let stale = v.stale
-    let out = g.upscaled(v.tex, mut scaled, mut stale, from, at)
-    v.scaled = scaled
-    v.stale = stale
-    out
+    if !g.upscale_on || !g.upscale_ready || from.w <= 0.0 || from.h <= 0.0 { return v.tex }
+    if at.w / from.w < MIN_ENLARGEMENT || at.h / from.h < MIN_ENLARGEMENT { return v.tex }
+    if v.scaled.is_none() {
+        v.scaled = Upscale.create(v.tex, g.max_texture)
+        v.stale = true
+    }
+    let .Some(out) = v.scaled else { return v.tex }
+    if v.stale {
+        out.run(v.tex)
+        v.stale = false
+    }
+    Texture { id: out.images[14], w: v.tex.w, h: v.tex.h }
 }
 
 @derive(Copy)
@@ -176,7 +188,7 @@ fn Bga.draw_slot(mut b: Bga, mut g: Gfx, layer: u64, t: i64, dst: actuon_client.
             Videos.clock(v.id, clip_us(t - b.cur.since[layer], b.freq))
             v.upload(g)
             let (from, at) = actuon_client.skin.fit(stretch, v.tex.w, v.tex.h, dst)
-            g.sprite(v.shown(g, from, at), from, at, look)
+            v.draw(mut g, from, at, look)
             b.media[id.to_u64()] = .Video(v)
         },
     }

@@ -88,8 +88,15 @@ test "a skin.ini stands for every play screen only" {
         let rows = options(tmp.path(), play_type(.Beat7))
         assert rows.len() == 4 && rows[3].name == actuon_client.skin_osu.SCRATCH_SIDE
         assert options(tmp.path(), play_type(.Beat14)).len() == 3
-        assert options("", play_type(.Beat5)).len() == 1
-        assert options("", play_type(.Beat14)).is_empty() && options("", TYPE_SELECT).is_empty()
+        assert options("", play_type(.Beat5)).len() == builtin_choices().len() + 1
+        for t in OSU_TYPES {
+            let builtin = options("", t)
+            assert builtin.len() >= 19
+            for o in builtin {
+                if o.kind is .Offset { assert o.field == 1 } else { assert o.choices.contains(o.def) }
+            }
+        }
+        assert options("", TYPE_SELECT).is_empty()
     }
 }
 

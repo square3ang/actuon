@@ -157,7 +157,7 @@ fn App.paint_sprite(mut a: App, mut sk: ShownSkin, image: u64, from: actuon_clie
         .Video(shown) => {
             let v = shown
             v.tick_loop(a.g, now_ms)
-            a.g.sprite(v.shown(a.g, from, at), from, at, look)
+            v.draw(mut a.g, from, at, look)
             sk.media[image] = .Video(v)
             // The scaled texture belongs to the movie, wherever the skin loads it from next.
             if sk.skin.images[image].path is .Some(p) { a.skin_art.insert(p.clone(), .Video(v)) }

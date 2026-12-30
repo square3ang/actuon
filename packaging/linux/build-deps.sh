@@ -14,7 +14,7 @@ fetch() {
   echo "$2  $src/archive" | sha256sum -c -
   tar -xf "$src/archive" -C "$src"
 }
-# Over libvulkan-dev's headers, which sokol_gfx finds first even with these in /usr/local.
+# The distro Vulkan headers predate the Reflex extension.
 fetch https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz 4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e
 cmake -S "$src/Vulkan-Headers-vulkan-sdk-1.4.363.0" -B "$src/vulkan-headers" -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build "$src/vulkan-headers" --target install

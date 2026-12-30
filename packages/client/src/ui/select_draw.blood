@@ -338,6 +338,14 @@ fn Row.shown_level(row: Row) -> str {
     if row.song is .Some(song) { song.shown_level() } else { row.table_level.clone() }
 }
 
+fn Gfx.draw_level(mut g: Gfx, row: Row, cx: f32, cy: f32, max_w: f32, size: u32, color: actuon_client.skin.Color) needs { Access } {
+    let .Some(e) = g.text_entry(row.shown_level(), size) else { return }
+    let w = std.f32.min(e.w, max_w)
+    let x = std.f32.round(cx - w / 2.0)
+    let y = std.f32.round(centered_y(cy, 0.0, size))
+    g.draw_entry(e, e.w, actuon_client.skin.Rect { x, y, w, h: e.h }, color)
+}
+
 fn App.draw_wheel_row(mut a: App, i: u64, wheel_x: f32, width: f32, cy: f32, row_h: f32, in_view: bool) needs { Ui } {
     let u = a.g.unit()
     a.load_row(i)
@@ -370,13 +378,10 @@ fn App.draw_wheel_row(mut a: App, i: u64, wheel_x: f32, width: f32, cy: f32, row
         a.g.stroke(right - 2.0 * u, cy, right - 8.0 * u, cy + 6.0 * u, 2.0 * u, col)
         return
     }
-    let level = row.shown_level()
-    let ls = a.g.scaled(if level.len() > 3 { 17.0f32 } else { 24.0f32 })
-    let level_w = std.f32.min(width * 0.12, a.g.measure(level, ls))
     let lx = wheel_x + width * 0.073
+    let tx = wheel_x + width * 0.135
     let color = if on { WHITE } else if row.song is .Some(song) { diff_color(song.difficulty) } else { DIM }
-    a.g.text_clip(level, lx - level_w / 2.0, centered_y(cy, 0.0, ls), level_w, ls, color)
-    let tx = std.f32.max(lx + level_w / 2.0 + 10.0 * u, wheel_x + width * 0.135)
+    a.g.draw_level(row, lx, cy, std.f32.max(1.0, (tx - lx - 10.0 * u) * 2.0), a.g.scaled(24.0), color)
     let small = a.g.scaled(14.0)
     let sub = if on { WHITE } else { rgb(0xd1def1) }
     let sy = centered_y(cy + 13.0 * u, 0.0, small)
@@ -507,10 +512,7 @@ fn App.draw_no_cover(mut a: App, row: Row, cx: f32, cy: f32, w: f32, strength: f
     let alpha = 135.0 * strength
     let col = SKY.alpha(alpha.to_u8())
     if row.song.is_some() || !row.table_level.is_empty() {
-        let size = a.g.scaled(72.0)
-        let level = row.shown_level()
-        let tw = std.f32.min(w * 0.85, a.g.measure(level, size))
-        a.g.text_clip(level, cx - tw / 2.0, centered_y(cy, 0.0, size), tw, size, col)
+        a.g.draw_level(row, cx, cy, w * 0.85, a.g.scaled(72.0), col)
     } else if row.kind is .Group && row.id == 2 {
         // Opaque segments keep the joins from brightening as the cover fades.
         a.g.heart(cx, cy, 42.0 * a.g.unit(), mix(PLATE, SKY, alpha / 255.0))

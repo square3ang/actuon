@@ -84,6 +84,10 @@ pub fn run() -> u8 needs { Runtime, actuon_client.crash.Tty, actuon_client.input
     a.drop_skins()
     close_skin(mut a.select_skin)
     a.prune_skin_art()
+    if a.sel.logo is .Some(t) { a.g.destroy(t) }
+    if a.sel.jacket is .Some(t) { a.g.destroy(t) }
+    if a.sel.jacket_old is .Some(t) { a.g.destroy(t) }
+    for card in a.sel.card_art { if card.tex is .Some(t) { a.g.destroy(t) } }
     Gfx.close(move a.g)
     if a.failed { 1 } else { 0 }
 }
@@ -169,7 +173,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.3.2", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.0", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -504,7 +508,7 @@ fn App.load_session(mut a: App, e: actuon_client.engine.Engine, move prepared: P
     v.table_level = a.load.start.table_level.clone()
     v.sounds_missing = sounds.failed
     let slot = actuon_client.skins.play_slot(s.chart.mode)
-    v.scratch_right = actuon_client.skin_osu.scratch_right(actuon_client.skins.load_conf(a.data, "", actuon_client.skins.slot_type(slot)))
+    v.style = PlayStyle.from_conf(actuon_client.skins.load_conf(a.data, "", actuon_client.skins.slot_type(slot)))
     v.best_ex = a.best_ex(s) ?? 0
     let target = pace_target(a.cfg.pace_target, s.params.practice.is_some())
     v.target_ex = target_ex(target, v.best_ex, s.chart.total_notes)
@@ -668,7 +672,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             next_frame = std.num.max(next_frame, now) + 1_000_000_000 / a.cfg.fps_limit.to_u64()
         }
         a.g.wait_frame()
-        a.g.begin_frame()
+        if !a.g.begin_frame() { a.failed = true; break }
         let age = Ticks.ms() - began
         if key_index < a.launch.keys.len() && age >= 2000 + key_index * 300 {
             let sc = Window.scancode_of(actuon_client.fs.c_bytes(a.launch.keys[key_index]))
@@ -935,7 +939,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 if surface != 0 { Surfaces.destroy(surface) }
                 a.show_notice(a.g.tr("Screenshot failed"))
             }
-        } else { a.g.present() }
+        } else if !a.g.present() { a.failed = true; break }
         a.apply_mouse()
         player.tick(e)
         if menu.deciding && a.load.decide_at == 0 {

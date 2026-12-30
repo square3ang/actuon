@@ -39,13 +39,26 @@ fn App.change_skinconf(mut a: App, row: u64, dir: i32) needs { std.sys.Fs, std.L
     let o = a.skinconf.rows[row].clone()
     if o.kind is .Offset {
         let now = a.skinconf.conf.offset.lookup(o.name) ?? actuon_client.skin_files.Offset {}
-        a.skinconf.conf.offset.insert(o.name.clone(), moved_offset(now, o.field, dir))
+        let next = moved_offset(now, o.field, dir)
+        if a.skinconf.root.is_empty() {
+            for (name, lo, hi) in actuon_client.skins.HEIGHTS {
+                if name == o.name { next.y = std.num.clamp(now.y.saturating_add(dir * 5), lo, hi) }
+            }
+        }
+        a.skinconf.conf.offset.insert(o.name.clone(), next)
     } else {
         let next = step_in(o.choices, a.skinconf.picked(o), dir)
         if o.kind is .Property { a.skinconf.conf.property.insert(o.name.clone(), next) } else { a.skinconf.conf.file.insert(o.name.clone(), next) }
     }
     a.sfx(.Adjust)
     if (try actuon_client.skins.save_conf(a.data, a.skinconf.root, actuon_client.skins.slot_type(a.skinconf.slot), a.skinconf.conf)) is .Err(err) { std.Log.error("skin settings not saved: $err") }
+    if a.skinconf.root.is_empty() && a.skin_preview is .Some(p) && p.slot == a.skinconf.slot && p.root.is_empty() {
+        if std.mem.take(mut a.skin_preview) is .Some(preview) {
+            preview.view.style = PlayStyle.from_conf(a.skinconf.conf)
+            a.skin_preview = .Some(move preview)
+        }
+        return
+    }
     a.select_skin_root = .None
     a.preview_dirty = true
 }
@@ -106,6 +119,11 @@ fn App.draw_skinconf(mut a: App, px: f32, pw: f32, help_y: f32) needs { Ui } {
     let fit = std.num.max(((help_y - 12.0 * u - top) / row_h).to_u64(), 1)
     let cursor = a.skinconf.cursor
     a.skinconf.first = std.num.max(std.num.min(a.skinconf.first, cursor), (cursor + 1).saturating_sub(fit))
+    if a.skinconf.rows.len() > fit {
+        let track = fit.to_f32() * row_h
+        let step = track / a.skinconf.rows.len().to_f32()
+        a.g.rect(px + pw - 5.0 * u, top + step * a.skinconf.first.to_f32(), 3.0 * u, step * fit.to_f32(), ACCENT)
+    }
     let rx = px + 8.0 * u
     let rw = pw - 16.0 * u
     let value_w = std.f32.min(340.0 * u, rw * 0.45)
@@ -120,8 +138,10 @@ fn App.draw_skinconf(mut a: App, px: f32, pw: f32, help_y: f32) needs { Ui } {
         let ty = y + (rh - 22.0 * u) / 2.0
         let is_offset = o.kind is .Offset
         let label = if is_offset { "${o.name}: ${actuon_client.skin_files.AXES[o.field]}" } else { o.name.clone() }
+        if a.skinconf.root.is_empty() { label = a.g.tr(o.name) }
         a.g.text_clip(label, rx + 12.0 * u, ty, std.f32.max(rw - value_w - 40.0 * u, 40.0 * u), s16, WHITE)
         let value = if is_offset { "${(a.skinconf.conf.offset.lookup(o.name) ?? actuon_client.skin_files.Offset {}).axis(o.field)}" } else { a.skinconf.picked(o) }
+        if a.skinconf.root.is_empty() { value = if is_offset { "$value px" } else { a.g.tr(value) } }
         let w = std.f32.min(a.g.measure(value, s16), std.f32.max(value_w - 60.0 * u, 40.0 * u))
         a.g.text_clip(value, right - 30.0 * u - w, ty, w, s16, WHITE)
         let dir = a.g.arrows(right - 44.0 * u - w, right, y, rh, on)

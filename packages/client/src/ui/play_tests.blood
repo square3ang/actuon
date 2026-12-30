@@ -1,5 +1,27 @@
 namespace actuon_client.ui
 
+test "built-in play choices are bounded and keep the defaults for unknown values" {
+    let conf = actuon_client.skin_files.Conf {}
+    for o in actuon_client.skins.builtin_choices() {
+        if o.kind is .Offset { conf.offset.insert(o.name.clone(), actuon_client.skin_files.Offset { y: -30 }) }
+        else { conf.property.insert(o.name.clone(), o.choices[1].clone()) }
+    }
+    let style = PlayStyle.from_conf(conf)
+    assert style.note_h == 16.0 && style.black && style.line.b == SKY.b
+    assert !style.beams && !style.flash && !style.bars
+    assert style.judge_y == -30.0 && style.judge_scale == 1.1 && !style.combo && !style.fast_slow
+    assert style.combo_y == -30.0 && style.fast_y == -30.0 && style.meter_y == -30.0
+    assert style.counts_y == -30.0 && style.timer_y == -30.0
+    assert style.meter_half == 180.0 && style.range_us == 150_000.0 && style.history == 1
+    assert style.compact && style.elapsed && !style.density
+    assert style.stretch == 3 && style.dim > 0 && !style.gauge_color
+    conf.property.insert("Timing history", "999")
+    conf.property.insert("Timing range", "±0 ms")
+    conf.property.insert("Note height", "-10")
+    let safe = PlayStyle.from_conf(conf)
+    assert safe.history == 24 && safe.range_us == 120_000.0 && safe.note_h == 14.0
+}
+
 fn small_view(mode: actuon_core.Mode) -> PlayView {
     let chart = actuon_core.Chart { mode, title: "T", bpm: 120.0, min_bpm: 100.0, max_bpm: 200.0, total_notes: 1, last_time_us: 1_000_000, notes: [actuon_core.Note { time_us: 0, wav: 0, lane: 0, kind: .Normal }] }
     let notes = actuon_client.scroll.NoteView.new(chart)
@@ -39,6 +61,29 @@ test "density bars cover the same pixel width at fractional display scales" {
     assert bars == 64
 }
 
+test "timing marks sit between judgment text and the lifted line with fast left and slow right" {
+    let g = Gfx {}
+    let l = Lanes.of(g, .Beat7, actuon_client.config.Config { lift: 0.3 }, false)
+    let v = small_view(.Beat7)
+    v.timing[0] = 60_000
+    v.timing[1] = -60_000
+    v.timing_n = 2
+    provide { Gpu, Fonts, Surfaces } {
+        v.judgment(mut g, l, actuon_client.session.Snapshot {})
+    }
+    let cx = l.left + l.w / 2.0
+    for p in g.batch.verts { assert p.y > l.judge_y * 0.75 + 50.0 * g.unit() && p.y < l.judge_y }
+    assert g.batch.verts[8].x < cx
+    assert g.batch.verts[12].x > cx
+    let before = g.batch.verts[0].y
+    g.batch.reset()
+    v.style.meter_y = -35.0
+    provide { Gpu, Fonts, Surfaces } {
+        v.judgment(mut g, l, actuon_client.session.Snapshot {})
+    }
+    assert near(g.batch.verts[0].y, before - 35.0)
+}
+
 test "the instrument panel stays outside the lanes in single, double and narrow play" {
     provide { Gpu, Fonts, Surfaces, Videos } {
         for shape in [(1280.0f32, actuon_core.Mode.Beat7), (1280.0, .Beat14), (1024.0, .Beat14), (960.0, .Beat14)] {
@@ -59,8 +104,8 @@ test "hit feedback stays inside the gear and fades even on a held key" {
     for mode in modes {
         let g = Gfx {}
         let l = Lanes.of(g, mode, actuon_client.config.Config { lift: 0.9 }, true)
-        g.gear(l, snap, snap.held)
-        g.controller(l, snap, snap.held)
+        g.gear(l, snap, snap.held, PlayStyle {})
+        g.controller(l, snap, snap.held, PlayStyle {})
         for p in g.batch.verts { assert p.x >= l.left - 1.0 && p.x <= l.right && p.y >= 0.0 && p.y <= l.pad_y + l.pad_h }
     }
     snap.time_us += 60_000

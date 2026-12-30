@@ -60,7 +60,7 @@ Download the package for your OS from [Releases](https://github.com/square3ang/a
 2. <kbd>Enter</kbd> opens a folder or starts a chart. <kbd>Esc</kbd> leaves play.
 
 To build from source, you need [Blood 0.0.27](https://github.com/anomalyco/blood) and these libraries: SDL3 3.4 or newer, SDL3_ttf, PortAudio, SQLite, Lua 5.4,
-libarchive, libcurl and FFmpeg (avformat, avcodec, avfilter, avutil, swscale). Linux also needs Vulkan and ALSA (libasound).
+libarchive, libcurl and FFmpeg (avformat, avcodec, avfilter, avutil, swscale). Linux also needs ALSA (libasound) and Vulkan 1.3 with dynamic rendering and `VK_KHR_push_descriptor`. Windows uses Direct3D 12 and macOS uses Metal.
 On Arch Linux, install `lua54` and pass `CPATH=/usr/include/lua5.4`.
 
 ```sh
@@ -77,6 +77,13 @@ blood test packages/tools
 blood test packages/server
 blood test packages/web
 blood test packages/client
+```
+
+On Linux, check texture uploads, resizing, blending and screenshot readback with Vulkan:
+
+```sh
+clang -std=c23 tests/render.c packages/client/src/ui/render_backend.c -lSDL3 -lvulkan -o /tmp/actuon-render
+SDL_VIDEODRIVER=x11 xvfb-run -a /tmp/actuon-render
 ```
 
 Packaging scripts for each OS are in [`packaging/`](packaging). [CI](.github/workflows/ci.yml) builds all three targets on push:

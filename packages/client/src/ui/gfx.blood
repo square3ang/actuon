@@ -1,26 +1,27 @@
-// What the screens draw with: shapes, sprites and text batched into one buffer a frame. gpu.c sends it.
 namespace actuon_client.ui
 
 /// Only the window's thread may call these; the layer is not `shareable`, which holds tasks to that.
 extern service Gpu {
     fn open(win: u64) -> bool = "actuon_gpu_open";
-    fn close() = "actuon_gpu_close";
-    fn max_texture() -> i32 = "actuon_gpu_max_texture";
-    fn vsync(mode: i32) = "actuon_gpu_vsync";
-    fn reflex(mode: i32) = "actuon_gpu_reflex";
-    fn wait() = "actuon_gpu_wait";
-    fn present() = "actuon_gpu_present";
+    fn close() = "rb_shutdown";
+    fn max_texture() -> i32 = "rb_limit";
+    fn vsync(mode: i32) = "rb_set_vsync";
+    fn reflex(mode: i32) = "rb_set_reflex";
+    fn wait() = "rb_wait_frame";
+    fn present() = "rb_present";
     fn shot() -> u64 = "actuon_gpu_shot";
-    fn draw(verts: [Vertex], idx: [u32], cmds: [Cmd], w: f32, h: f32, clear: u32, hold_present: bool) -> bool = "actuon_gpu_draw";
-    fn texture_new(w: i32, h: i32) -> u64 = "actuon_texture_new";
-    fn texture_free(tex: u64) = "actuon_texture_free";
-    fn texture_update(tex: u64, px: [u8]) -> bool = "actuon_texture_update";
-    fn texture_update_raw(tex: u64, px: u64, len: u64) -> bool = "actuon_texture_update";
-    fn texture_stream(tex: u64, @ptr px: [u8], y: i32, h: i32) -> bool = "actuon_texture_stream";
-    fn texture_stream_raw(tex: u64, px: u64, y: i32, h: i32) -> bool = "actuon_texture_stream";
+    fn start(slot: i32) -> bool = "rb_start";
+    fn idle() = "rb_idle";
+    fn begin(verts: [Vertex], idx: [u32], w: f32, h: f32, clear: u32, mut pw: i32, mut ph: i32) -> bool = "actuon_gpu_begin";
+    fn intersect(a: Box, b: Box, mut out: Box) -> bool = "SDL_GetRectIntersection";
+    fn draw(add: u32, tex: u64, nearest: u32, move clip: Box, first: u32, count: u32) = "rb_draw";
+    fn end(hold: bool) -> bool = "rb_end";
+    fn image(w: i32, h: i32, target: bool, half: bool) -> u64 = "rb_new_image";
+    fn free(tex: u64) = "rb_destroy";
+    fn upload(tex: u64, @ptr px: [u8], w: i32, y: i32, h: i32) -> bool = "rb_upload";
+    fn upload_raw(tex: u64, px: u64, w: i32, y: i32, h: i32) -> bool = "rb_upload";
     fn prepare_upscaler() -> bool = "actuon_gpu_prepare_upscaler";
-    fn upscale_new(src: u64) -> u64 = "actuon_upscale_new";
-    fn upscale_run(src: u64, out: u64) = "actuon_upscale_run";
+    fn pass(i: i32, dst: u64, w: i32, h: i32, a: u64, b: u64, c: u64) = "actuon_gpu_pass";
     fn window_pixels(win: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSizeInPixels";
     fn pixel_density(win: u64) -> f32 = "SDL_GetWindowPixelDensity";
 }
@@ -102,11 +103,10 @@ pub struct Texture { id: u64, pub w: f32, pub h: f32 }
 @repr(C) @derive(Copy)
 pub struct Vertex { x: f32, y: f32, u: f32, v: f32, r: u8, g: u8, b: u8, a: u8 }
 
-/// `clip_w` below 0 is no clip.
-@repr(C) @derive(Copy)
-pub struct Cmd { tex: u64, first: u32, count: u32, add: u32, nearest: u32, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32 }
+@derive(Copy)
+struct Cmd { tex: u64, first: u32, count: u32, add: u32, nearest: u32, clip: Box }
 
-@derive(Copy, Eq)
+@repr(C) @derive(Copy, Eq)
 struct Box { x: i32, y: i32, w: i32, h: i32 }
 
 const NO_CLIP: Box = Box { x: 0, y: 0, w: -1, h: -1 }
@@ -168,7 +168,7 @@ fn Batch.finish(mut b: Batch, tex: u64, state: State, first: u32) {
         let fits_tex = tex == 0 || last.tex == 0 || last.tex == tex
         // A shape ignores the sampler, so it never decides one: the first texture after it does.
         let same_sampler = tex == 0 || last.tex == 0 || (last.nearest == 1) == state.nearest
-        let same_clip = last.clip_x == state.clip.x && last.clip_y == state.clip.y && last.clip_w == state.clip.w && last.clip_h == state.clip.h
+        let same_clip = last.clip == state.clip
         if fits_tex && same_sampler && same_clip && (last.add == 1) == state.add {
             if last.tex == 0 && tex != 0 {
                 b.cmds[at].tex = tex
@@ -178,7 +178,7 @@ fn Batch.finish(mut b: Batch, tex: u64, state: State, first: u32) {
             return
         }
     }
-    b.cmds.push(Cmd { tex, first, count, add: flag(state.add), nearest: flag(state.nearest), clip_x: state.clip.x, clip_y: state.clip.y, clip_w: state.clip.w, clip_h: state.clip.h })
+    b.cmds.push(Cmd { tex, first, count, add: flag(state.add), nearest: flag(state.nearest), clip: state.clip })
 }
 
 fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
@@ -266,8 +266,10 @@ pub struct Gfx {
     reflex_wanted: Option<i32> = .None
     batch: Batch = Batch {}
     state: State = State {}
-    /// Freed once the frame that may draw them is sent.
-    dead: Vec<Texture> = []
+    white: u64 = 0
+    slot: i32 = 0
+    dead: Vec<u64> = []
+    retired: Vec<u64> = []
     /// Widest side the device takes.
     max_texture: i32 = 8192
     fonts: Vec<u64> = []
@@ -299,8 +301,17 @@ pub enum OpenError { Ttf, Device }
 
 pub fn Gfx.open(win: u64) -> Gfx needs { Access } fails { OpenError } {
     if !Fonts.init() { fail OpenError.Ttf }
-    if !Gpu.open(win) { fail OpenError.Device }
+    if !Gpu.open(win) {
+        Fonts.quit()
+        fail OpenError.Device
+    }
     let g = Gfx { win, max_texture: Gpu.max_texture() }
+    if Gpu.start(0) && g.texture_from([255u8; 4], 1, 1) is .Some(t) {
+        g.white = t.id
+    } else {
+        Gfx.close(move g)
+        fail OpenError.Device
+    }
     g.open_fonts()
     g
 }
@@ -322,7 +333,10 @@ pub fn Gfx.close(move g: Gfx) needs { Access } {
     g.text_cache.for_each { _, e => if !e.in_atlas { drop.push(e.tex) } }
     for t in drop { g.destroy(t) }
     if g.atlas.tex is .Some(t) { g.destroy(t) }
-    g.reap()
+    Gpu.idle()
+    if g.white != 0 { Gpu.free(g.white) }
+    for id in g.dead { Gpu.free(id) }
+    for id in g.retired { Gpu.free(id) }
     Gpu.close()
 }
 
@@ -341,7 +355,15 @@ pub fn Gfx.wait_frame(mut g: Gfx) needs { Gpu } {
     Gpu.wait()
 }
 
-pub fn Gfx.begin_frame(mut g: Gfx) needs { Gpu } {
+pub fn Gfx.begin_frame(mut g: Gfx) -> bool needs { Gpu } {
+    if g.frame != 0 {
+        g.slot = 1 - g.slot
+        if !Gpu.start(g.slot) { return false }
+        // The fence covers the previous submission on this slot, two frames ago.
+        for id in g.retired { Gpu.free(id) }
+        g.retired.clear()
+        std.mem.swap(mut g.dead, mut g.retired)
+    }
     g.frame += 1
     let w: i32 = 0
     let h: i32 = 0
@@ -353,6 +375,7 @@ pub fn Gfx.begin_frame(mut g: Gfx) needs { Gpu } {
     if g.atlas.needs_reset { g.reset_atlas() }
     if g.text_cache.len() > 2048 { g.evict() }
     if g.size_cache.len() > 4096 { g.size_cache = Map.new() }
+    true
 }
 
 pub fn Gfx.pixel_density(g: Gfx) -> f32 needs { Gpu } { Gpu.pixel_density(g.win) }
@@ -368,7 +391,7 @@ fn Gfx.evict(mut g: Gfx) {
     let drop: Vec<(str, str, u32)> = []
     let now = g.frame
     g.text_cache.for_each { k, e => if !e.in_atlas && e.frame + 120 < now { drop.push(k.clone()) } }
-    for k in drop { if g.text_cache.remove(k) is .Some(e) { g.dead.push(e.tex) } }
+    for k in drop { if g.text_cache.remove(k) is .Some(e) { g.destroy(e.tex) } }
 }
 
 pub fn Gfx.sprite(mut g: Gfx, t: Texture, src: actuon_client.skin.Rect, dst: actuon_client.skin.Rect, look: actuon_client.skin.Look = actuon_client.skin.Look {}) {
@@ -377,36 +400,22 @@ pub fn Gfx.sprite(mut g: Gfx, t: Texture, src: actuon_client.skin.Rect, dst: act
 
 pub fn Texture.whole(t: Texture) -> actuon_client.skin.Rect { actuon_client.skin.Rect { x: 0.0, y: 0.0, w: t.w, h: t.h } }
 
-/// Drawn as white until it has pixels.
 pub fn Gfx.texture(g: Gfx, w: i32, h: i32) -> Option<Texture> needs { Gpu } {
     if w <= 0 || h <= 0 || w > g.max_texture || h > g.max_texture { return .None }
-    let id = Gpu.texture_new(w, h)
+    let id = Gpu.image(w, h, false, false)
     if id == 0 { .None } else { .Some(Texture { id, w: w.to_f32(), h: h.to_f32() }) }
 }
 
-/// Tightly packed RGBA. Waits for the GPU to go idle under Vulkan, so per-frame pixels belong in `stream`.
+/// Tightly packed RGBA.
 pub fn Gfx.texture_from(g: Gfx, px: [u8], w: i32, h: i32) -> Option<Texture> needs { Gpu } {
+    if w <= 0 || h <= 0 || px.len() != w.to_u64() * h.to_u64() * 4 { return .None }
     let .Some(t) = g.texture(w, h) else { return .None }
-    if Gpu.texture_update(t.id, px) { return .Some(t) }
-    Gpu.texture_free(t.id)
+    if Gpu.upload(t.id, px, w, 0, h) { return .Some(t) }
+    Gpu.free(t.id)
     .None
 }
 
-/// Sokol's per-frame upload space is 16 MB, shared with the vertices.
-const STREAM_LIMIT: u64 = 12_582_912
-
-/// `px` is the address of a whole RGBA frame. At most once a frame for each texture, before `present`.
-pub fn Gfx.stream(g: Gfx, t: Texture, px: u64) needs { Gpu } {
-    let len = (t.w * t.h).to_u64() * 4
-    let _ = if len > STREAM_LIMIT { Gpu.texture_update_raw(t.id, px, len) } else { Gpu.texture_stream_raw(t.id, px, 0, t.h.to_i32()) }
-}
-
-pub fn Gfx.destroy(mut g: Gfx, t: Texture) { g.dead.push(t) }
-
-fn Gfx.reap(mut g: Gfx) needs { Gpu } {
-    for t in g.dead { Gpu.texture_free(t.id) }
-    g.dead.clear()
-}
+pub fn Gfx.destroy(mut g: Gfx, t: Texture) { g.dead.push(t.id) }
 
 /// Builds the model's shaders, slow on Windows, so call it while loading rather than mid-song.
 pub fn Gfx.prepare_upscaler(mut g: Gfx) needs { Gpu } {
@@ -418,22 +427,39 @@ pub fn Gfx.prepare_upscaler(mut g: Gfx) needs { Gpu } {
 /// Below this the model's doubled frame would mostly be thrown away again.
 const MIN_ENLARGEMENT: f32 = 1.3
 
-/// What to draw for `src`, itself or its enlarged copy kept in `scaled`. `stale` says `src` has new pixels.
-pub fn Gfx.upscaled(g: Gfx, src: Texture, mut scaled: Option<Texture>, mut stale: bool, from: actuon_client.skin.Rect, to: actuon_client.skin.Rect) -> Texture needs { Gpu } {
-    if !g.upscale_on || !g.upscale_ready || from.w <= 0.0 || from.h <= 0.0 { return src }
-    if to.w / from.w < MIN_ENLARGEMENT || to.h / from.h < MIN_ENLARGEMENT { return src }
-    if scaled.is_none() {
-        let id = Gpu.upscale_new(src.id)
-        if id == 0 { return src }
-        scaled = .Some(Texture { id, w: src.w, h: src.h })
-        stale = true
+@derive(Copy)
+struct Upscale { images: [u64; 15] = [0u64; 15] }
+
+fn Upscale.create(src: Texture, limit: i32) -> Option<Upscale> needs { Gpu } {
+    let w = src.w.to_i32()
+    let h = src.h.to_i32()
+    if w > limit / 2 || h > limit / 2 { return .None }
+    let out = Upscale {}
+    for i in 0..15u64 {
+        let k = if i >= 13 { 2i32 } else { 1 }
+        let id = Gpu.image(w * k, h * k, true, i != 14)
+        if id == 0 {
+            for j in 0..i { Gpu.free(out.images[j]) }
+            return .None
+        }
+        out.images[i] = id
     }
-    let .Some(out) = scaled else { return src }
-    if stale {
-        stale = false
-        Gpu.upscale_run(src.id, out.id)
+    .Some(out)
+}
+
+fn Upscale.run(out: Upscale, src: Texture) needs { Gpu } {
+    let w = src.w.to_i32()
+    let h = src.h.to_i32()
+    let p = out.images
+    for i in 0..2u64 { Gpu.pass(i.to_i32(), p[i], w, h, src.id, 0, 0) }
+    for i in 2..12u64 {
+        let j = (i / 2 - 1) * 2
+        let skip = if i >= 10 { p[i - 10] } else { 0 }
+        Gpu.pass(i.to_i32(), p[i], w, h, p[j], p[j + 1], skip)
     }
-    out
+    Gpu.pass(12, p[12], w, h, p[10], p[11], 0)
+    Gpu.pass(13, p[13], w * 2, h * 2, p[12], 0, 0)
+    Gpu.pass(14, p[14], w * 2, h * 2, p[13], src.id, 0)
 }
 
 pub fn Gfx.rect(mut g: Gfx, x: f32, y: f32, w: f32, h: f32, c: actuon_client.skin.Color) { g.vgrad(x, y, w, h, c, c) }
@@ -871,13 +897,14 @@ fn Gfx.texture_of(g: Gfx, surface: u64) -> Option<Texture> needs { Gpu, Surfaces
     g.texture_fitted(Pixels { px, w, h })
 }
 
-fn Gfx.flush_atlas(mut g: Gfx) needs { Gpu } {
-    if g.atlas.dirty_from >= g.atlas.dirty_to { return }
-    let .Some(t) = g.atlas.tex else { return }
+fn Gfx.flush_atlas(mut g: Gfx) -> bool needs { Gpu } {
+    if g.atlas.dirty_from >= g.atlas.dirty_to { return true }
+    let .Some(t) = g.atlas.tex else { return false }
     let from = g.atlas.dirty_from
-    let _ = Gpu.texture_stream(t.id, g.atlas.pixels.view_of()[(from * ATLAS_W * 4).to_u64()..], from, g.atlas.dirty_to - from)
+    if !Gpu.upload(t.id, g.atlas.pixels.view_of()[(from * ATLAS_W * 4).to_u64()..], ATLAS_W, from, g.atlas.dirty_to - from) { return false }
     g.atlas.dirty_from = ATLAS_H
     g.atlas.dirty_to = 0
+    true
 }
 
 /// `w` cuts the line there.
@@ -957,23 +984,28 @@ pub fn Gfx.tr(g: Gfx, en: str) -> str { g.lang.tr(en) }
 pub fn Gfx.fill(g: Gfx, en: str, args: Vec<str>) -> str { g.lang.fill(en, args) }
 
 fn Gfx.record(mut g: Gfx, hold_present: bool) -> bool needs { Gpu } {
-    if !g.batch.cmds.is_empty() { g.flush_atlas() }
+    if !g.batch.cmds.is_empty() && !g.flush_atlas() { return false }
     let clear = (BG.r.to_u32() << 16) | (BG.g.to_u32() << 8) | BG.b.to_u32()
-    let drawn = Gpu.draw(g.batch.verts, g.batch.idx, g.batch.cmds, g.w, g.h, clear, hold_present)
-    g.batch.reset()
-    drawn
+    let w = g.w.to_i32()
+    let h = g.h.to_i32()
+    if !Gpu.begin(g.batch.verts, g.batch.idx, g.w, g.h, clear, mut w, mut h) { return false }
+    let whole = Box { x: 0, y: 0, w, h }
+    for c in g.batch.cmds {
+        let clip = whole
+        if c.clip.w >= 0 && !Gpu.intersect(whole, c.clip, mut clip) { continue }
+        Gpu.draw(c.add, if c.tex == 0 { g.white } else { c.tex }, c.nearest, move clip, c.first, c.count)
+    }
+    Gpu.end(hold_present)
 }
 
-pub fn Gfx.present(mut g: Gfx) needs { Gpu } {
-    if g.record(false) { Gpu.present() }
-    g.reap()
+pub fn Gfx.present(mut g: Gfx) -> bool needs { Gpu } {
+    if !g.record(false) { return false }
+    Gpu.present()
+    true
 }
 
-/// Presents the frame and keeps a copy for `write_shot`, which may run on a task. 0 when there is none.
 pub fn Gfx.present_shot(mut g: Gfx) -> u64 needs { Gpu } {
-    let surface = if g.record(true) { Gpu.shot() } else { 0 }
-    g.reap()
-    surface
+    if g.record(true) { Gpu.shot() } else { 0 }
 }
 
 /// Frees the surface. BMP stays for `--shot`: tests/ui_shots.py reads its pixels raw.
