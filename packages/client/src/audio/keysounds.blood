@@ -6,7 +6,7 @@ pub bundle Access = { actuon_client.decode.Decoders, std.sys.Fs, std.tasks.Tasks
 const MAX_FILE: u64 = 536_870_912
 const MAX_WORKERS: u64 = 32
 
-/// Shared with the loading screen: `done` of `total` sounds are read, and `cancel` ends the load.
+/// Shared with the loading screen: `done` of `total` files are read, and `cancel` ends the load.
 pub struct Progress { pub done: Atomic<u32>, pub total: Atomic<u32>, pub cancel: Atomic<bool> }
 
 pub fn Progress.new() -> Progress { Progress { done: Atomic.new(0u32), total: Atomic.new(0u32), cancel: Atomic.new(false) } }
@@ -25,18 +25,19 @@ pub struct Sounds {
 
 struct Batch { got: Vec<(u64, actuon_client.decode.Sample)> = [], failed: u32 = 0 }
 
-fn read_one(path: Option<str>, rate: u32, cancel: Atomic<bool>) -> Option<actuon_client.decode.Sample> needs { actuon_client.decode.Decoders, std.sys.Fs } {
+fn read_one(path: Option<str>, rate: u32, cancel: Atomic<bool>, mut buf: Vec<f32>) -> Option<actuon_client.decode.Sample> needs { actuon_client.decode.Decoders, std.sys.Fs } {
     let file = path.clone()?
     let bytes = (try std.sys.Fs.read_regular_bounded(file, MAX_FILE)).ok()?
-    (try actuon_client.decode.decode(bytes, file, rate, cancel)).ok()
+    (try actuon_client.decode.decode_with(mut buf, bytes, file, rate, cancel)).ok()
 }
 
 fn work(wavs: [actuon_client.session.WavFile], rate: u32, next: Atomic<u32>, p: Progress) -> Batch needs { actuon_client.decode.Decoders, std.sys.Fs } {
     let out = Batch {}
+    let buf: Vec<f32> = []
     while !p.cancel.load(.Acquire) {
         let at = next.fetch_add(1, .Relaxed).to_u64()
         if at >= wavs.len() { break }
-        if read_one(wavs[at].path, rate, p.cancel) is .Some(sample) { out.got.push((wavs[at].wav, sample)) } else { out.failed += 1 }
+        if read_one(wavs[at].path, rate, p.cancel, mut buf) is .Some(sample) { out.got.push((wavs[at].wav, sample)) } else { out.failed += 1 }
         let _ = p.done.fetch_add(1, .Relaxed)
     }
     out
@@ -44,7 +45,21 @@ fn work(wavs: [actuon_client.session.WavFile], rate: u32, next: Atomic<u32>, p: 
 
 /// Blocking, on up to `workers` tasks. `rate` is the engine's, and its volumes are mixed into an autoplay.
 pub fn load(l: actuon_client.session.Loaded, rate: u32, gains: actuon_client.mixer.Gains, workers: u64, p: Progress) -> Sounds needs { Access } fails { LoadError } {
-    p.total.store(l.wavs.len().to_u32(), .Release)
+    // Charts give one file several WAV numbers so that it can overlap itself: decode it once.
+    let files: Vec<actuon_client.session.WavFile> = []
+    let copies: Vec<(u64, u64)> = []
+    let first: Map<str, u64> = Map.new()
+    for w in l.wavs {
+        if w.path is .Some(path) {
+            if first.lookup(path) is .Some(same) {
+                copies.push((w.wav, same))
+                continue
+            }
+            first.insert(path.clone(), w.wav)
+        }
+        files.push(w.clone())
+    }
+    p.total.store(files.len().to_u32(), .Release)
     let next = Atomic.new(0u32)
     // A sound decoded for a lower rate than it plays at comes out faster and higher.
     let decode_rate = l.params.decode_rate(rate)
@@ -52,7 +67,7 @@ pub fn load(l: actuon_client.session.Loaded, rate: u32, gains: actuon_client.mix
     let failed: u32 = 0
     scope {
         let tasks: Vec<std.tasks.Task<Batch, std.tasks.NoError>> = Vec.new()
-        for _ in 0..std.num.clamp(std.num.min(workers, l.wavs.len()), 1, MAX_WORKERS) { tasks.push(fork { work(l.wavs, decode_rate, next, p) }) }
+        for _ in 0..std.num.clamp(std.num.min(workers, files.len()), 1, MAX_WORKERS) { tasks.push(fork { work(files, decode_rate, next, p) }) }
         tasks.drain_with({ move task =>
             let Batch { got, failed: bad } = std.tasks.Task.join_ok(move task)
             failed += bad
@@ -60,6 +75,10 @@ pub fn load(l: actuon_client.session.Loaded, rate: u32, gains: actuon_client.mix
         })
     }
     if p.cancel.load(.Acquire) { fail .Canceled }
+    for (wav, same) in copies {
+        samples[wav] = samples[same].clone()
+        if samples[wav].data.is_empty() { failed += 1 }
+    }
     let wav_us = samples.map({ s => (s.frames() * 1_000_000 / rate.to_u64()).to_i64() })
     let song = actuon_client.mixer.Song { samples }
     if l.params.autoplay {

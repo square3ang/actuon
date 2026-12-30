@@ -9,6 +9,7 @@ struct Row {
     kind: RowKind = .Song
     song: Option<actuon_client.db.Song> = .None
     /// Folder, table and level rows: what to open. Missing rows: the chart's MD5.
+    /// Listed song rows: the chart's path (a rescan changes its rowid), read into `song` by `load_row` once needed.
     target: str = ""
     /// Folder rows: their picture. Missing rows: the table's download link.
     extra: str = ""
@@ -262,7 +263,25 @@ fn App.reload(mut a: App) needs { actuon_client.db.Access, std.Log } {
         },
     }
     a.sel.replay_count = .None
-    if a.sel.cursor >= a.sel.rows.len() { a.sel.cursor = a.sel.rows.len().saturating_sub(1) }
+    a.move_cursor(std.num.min(a.sel.cursor, a.sel.rows.len().saturating_sub(1)))
+}
+
+fn App.move_cursor(mut a: App, to: u64) needs { actuon_client.db.Access, std.Log } {
+    a.sel.cursor = to
+    a.load_row(to)
+}
+
+/// Everything that reads a row's chart calls this first; the cursor's row is always loaded.
+fn App.load_row(mut a: App, i: u64) needs { actuon_client.db.Access, std.Log } {
+    if i >= a.sel.rows.len() || !(a.sel.rows[i].kind is .Song) || a.sel.rows[i].song.is_some() { return }
+    match try find_song(a.db, "path", a.sel.rows[i].target) {
+        .Ok(.Some(song)) => {
+            a.sel.rows[i].label = song.title.clone()
+            a.sel.rows[i].song = .Some(song)
+        },
+        .Ok(.None) => {},
+        .Err(err) => std.Log.error("chart not read: $err"),
+    }
 }
 
 fn order_by(sort: u8) -> str {
@@ -311,7 +330,16 @@ fn search_of(text: str, sort: u8, mode: i64) -> Search {
         args.push(.Text(like_pattern(std.text.join(words, " "), false)))
         order = " ORDER BY fold(s.title) LIKE (SELECT fold(?${args.len()})) ESCAPE '\\' DESC, s.title, s.difficulty"
     }
-    Search { sql: "${actuon_client.db.SONG_SELECT} WHERE ${std.text.join(tests, " AND ")}$order LIMIT 2000", args }
+    Search { sql: "SELECT s.path${actuon_client.db.SONG_FROM} WHERE ${std.text.join(tests, " AND ")}$order LIMIT 2000", args }
+}
+
+/// Only the order: a big library has thousands of rows, and a few are on screen.
+fn list_rows(db: actuon_client.db.Db, sql: str, args: Vec<actuon_client.db.Arg>) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    let st = db.prepare(sql, args)?
+    defer st.finalize()
+    let rows: Vec<Row> = []
+    while st.next()? { rows.push(Row { label: "", target: st.text(0) }) }
+    rows
 }
 
 fn read_rows(db: actuon_client.db.Db, sql: str, args: Vec<actuon_client.db.Arg>) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
@@ -326,9 +354,14 @@ fn read_rows(db: actuon_client.db.Db, sql: str, args: Vec<actuon_client.db.Arg>)
 }
 
 fn find_song(db: actuon_client.db.Db, column: str, hash: str) -> Option<actuon_client.db.Song> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
-    if hash.is_empty() { return .None }
-    let st = db.prepare("${actuon_client.db.SONG_SELECT} WHERE s.$column=?1 LIMIT 1", [.Text(hash.clone())])?
+    let st = db.prepare("${actuon_client.db.SONG_SELECT} WHERE s.$column=?1 LIMIT 1")?
     defer st.finalize()
+    bound_song(st, hash)?
+}
+
+fn bound_song(st: actuon_client.db.Stmt, hash: str) -> Option<actuon_client.db.Song> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
+    if hash.is_empty() { return .None }
+    st.bind([.Text(hash.clone())])?
     if st.next()? { .Some(actuon_client.db.read_song(st)) } else { .None }
 }
 
@@ -364,15 +397,15 @@ fn App.library_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails 
 fn App.song_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
     let want = a.sel.filtered_mode()
     let args: Vec<actuon_client.db.Arg> = [.Int(want)]
-    let filter = match a.sel.shelf {
-        .Folder => {
-            args.push(.Text(a.sel.folder.clone()))
-            " AND s.folder=?2"
-        },
-        .Favorites => " AND s.sha256 IN (SELECT sha256 FROM favorite) GROUP BY s.sha256",
-        _ => "",
+    let order = order_by(a.sel.sort)
+    if a.sel.shelf is .Favorites {
+        return read_rows(a.db, "${actuon_client.db.SONG_SELECT} WHERE (?1<0 OR s.mode=?1) AND s.sha256 IN (SELECT sha256 FROM favorite) GROUP BY s.sha256$order", args)?
     }
-    read_rows(a.db, "${actuon_client.db.SONG_SELECT} WHERE (?1<0 OR s.mode=?1)$filter${order_by(a.sel.sort)}", args)?
+    let filter = if a.sel.shelf is .Folder {
+        args.push(.Text(a.sel.folder.clone()))
+        " AND s.folder=?2"
+    } else { "" }
+    list_rows(a.db, "SELECT s.path${actuon_client.db.SONG_FROM} WHERE (?1<0 OR s.mode=?1)$filter$order", args)?
 }
 
 fn App.table_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
@@ -395,10 +428,14 @@ fn App.level_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { 
     let want = a.sel.filtered_mode()
     let st = a.db.prepare("SELECT md5,sha256,title,zip_url FROM table_song WHERE url=?1 AND level=?2 ORDER BY ord", [.Text(a.sel.table_url.clone()), .Text(a.sel.level.clone())])?
     defer st.finalize()
+    let by_md5 = a.db.prepare("${actuon_client.db.SONG_SELECT} WHERE s.md5=?1 LIMIT 1")?
+    defer by_md5.finalize()
+    let by_sha = a.db.prepare("${actuon_client.db.SONG_SELECT} WHERE s.sha256=?1 LIMIT 1")?
+    defer by_sha.finalize()
     let rows: Vec<Row> = []
     while st.next()? {
-        let found = find_song(a.db, "md5", st.text(0))?
-        if found is .None { found = find_song(a.db, "sha256", st.text(1))? }
+        let found = bound_song(by_md5, st.text(0))?
+        if found is .None { found = bound_song(by_sha, st.text(1))? }
         let .Some(song) = found else {
             rows.push(Row { label: st.text(2), kind: .Missing, target: st.text(0), extra: st.text(3) })
             continue
@@ -421,7 +458,7 @@ fn App.course_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails {
 fn App.build_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { actuon_client.db.DbError } {
     if !words_of(a.sel.search).is_empty() {
         let q = search_of(a.sel.search, a.sel.sort, a.sel.filtered_mode())
-        return read_rows(a.db, q.sql, q.args)?
+        return list_rows(a.db, q.sql, q.args)?
     }
     match a.sel.shelf {
         .Root => a.root_rows()?,
@@ -449,7 +486,7 @@ fn App.back_to(mut a: App, shelf: Shelf) needs { Ticks, actuon_client.db.Access,
     a.sel.page_direction = -1.0
     for i in 0..a.sel.rows.len() {
         if a.sel.opened(a.sel.rows[i], from) {
-            a.sel.cursor = i
+            a.move_cursor(i)
             return
         }
     }

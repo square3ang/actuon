@@ -329,6 +329,7 @@ fn App.draw_wheel(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
 
 fn App.draw_wheel_row(mut a: App, i: u64, wheel_x: f32, width: f32, cy: f32, row_h: f32, in_view: bool) needs { Ui } {
     let u = a.g.unit()
+    a.load_row(i)
     let row = a.sel.rows[i].clone()
     let on = i == a.sel.cursor
     let age = Ticks.ms() - a.sel.highlight_at
@@ -901,7 +902,11 @@ fn App.draw_skinned_select(mut a: App) needs { Ui } {
     let .Some(sk) = std.mem.take(mut a.select_skin) else { return }
     let list = actuon_client.skin.BarList { len: a.sel.rows.len(), scroll: a.sel.scroll, bars: [] }
     if !a.sel.rows.is_empty() && sk.skin.bar_places() is .Some(places) {
-        for i in 0..places.0 { list.bars.push(bar_of(a.sel.rows[actuon_client.skin.bar_row(a.sel.scroll, i, places.1, list.len)])) }
+        for i in 0..places.0 {
+            let at = actuon_client.skin.bar_row(a.sel.scroll, i, places.1, list.len)
+            a.load_row(at)
+            list.bars.push(bar_of(a.sel.rows[at]))
+        }
     }
     let drawn = actuon_client.skin.draw_select(sk.skin, mut a.select_state, list, shown, a.g.w, a.g.h, a.g.mouse())
     a.sel.board = std.mem.take(mut a.select_state.board)

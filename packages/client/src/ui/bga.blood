@@ -112,31 +112,39 @@ fn clear_black(mut px: Vec<u8>) {
     for i in 0..px.len() / 4 { if px[4 * i] == 0 && px[4 * i + 1] == 0 && px[4 * i + 2] == 0 { px[4 * i + 3] = 0 } }
 }
 
-fn load_bga_image(g: Gfx, path: str) -> Option<Texture> needs { Access, std.sys.Fs } {
+fn read_bga_image(path: str) -> Option<Pixels> needs { Surfaces, std.sys.Fs } {
     let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE)).ok()?
     let image = decode(bytes, MAX_CHART_IMAGE_PX)?
     clear_black(mut image.px)
-    g.texture_fitted(image)
+    .Some(image)
 }
 
-fn load_media(mut g: Gfx, path: str) -> Media needs { Access, Videos, std.sys.Fs, std.Log } {
-    if !is_video(path) { return if load_bga_image(g, path) is .Some(t) { .Image(t) } else { .None } }
+struct BgaFile { id: u64, path: str }
+struct BgaImage { id: u64, image: Pixels }
+
+/// The pictures and videos a chart shows, by their #BMP number.
+fn bga_files(chart: actuon_core.Chart, dir: str) -> Vec<BgaFile> needs { std.sys.Fs } {
+    let used = Vec.filled(chart.bmps.len(), false)
+    for e in chart.bga { if e.id >= 0 && e.id.to_u64() < used.len() { used[e.id.to_u64()] = true } }
+    let files: Vec<BgaFile> = []
+    for i in 0..used.len() {
+        if used[i] && actuon_client.fs.resolve_asset(dir, chart.bmps[i], BGA_EXTS) is .Some(path) { files.push(BgaFile { id: i, path }) }
+    }
+    files
+}
+
+fn load_video(mut g: Gfx, path: str) -> Media needs { Access, Videos, std.Log } {
     g.prepare_upscaler()
     if Video.open(g, path) is .Some(v) { return .Video(v) }
     std.Log.warn("bga $path did not open")
     .None
 }
 
-fn Bga.load(mut g: Gfx, chart: actuon_core.Chart, p: actuon_client.session.Params) -> Option<Bga> needs { Access, Videos, std.sys.Fs, std.Log } {
+fn Bga.load(mut g: Gfx, chart: actuon_core.Chart, p: actuon_client.session.Params, images: [(u64, Texture)], videos: [BgaFile]) -> Option<Bga> needs { Access, Videos, std.Log } {
     if chart.bga.is_empty() || chart.bmps.is_empty() { return .None }
-    let dir = std.path.parent(p.path) ?? "."
-    let used = Vec.filled(chart.bmps.len(), false)
-    for e in chart.bga { if e.id >= 0 && e.id.to_u64() < used.len() { used[e.id.to_u64()] = true } }
-    let media: Vec<Media> = []
-    for i in 0..used.len() {
-        let path: Option<str> = if used[i] { actuon_client.fs.resolve_asset(dir, chart.bmps[i], BGA_EXTS) } else { .None }
-        media.push(if path is .Some(found) { load_media(mut g, found) } else { .None })
-    }
+    let media: Vec<Media> = Vec.filled(chart.bmps.len(), Media.None)
+    for (id, tex) in images { media[id] = .Image(tex) }
+    for v in videos { media[v.id] = load_video(mut g, v.path) }
     .Some(Bga { media, freq: if p.practice is .Some(section) { section.freq } else { 100 } })
 }
 

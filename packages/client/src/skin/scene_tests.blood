@@ -75,6 +75,9 @@ test "scores, ranks and pace" {
     st.snap.score.counts[0] = [10_000, 0]
     st.snap.score.counts[1] = [1_475, 0]
     assert st.num(100) == .Some(107_375)
+    let judged = State {}
+    for i in 0..6u64 { judged.snap.score.counts[i] = [i.to_u32() + 1, 10] }
+    for (id, want) in [(80i32, 11i64), (114, 15), (423, 15), (424, 50), (426, 31), (427, 45)] { assert judged.num(id) == .Some(want) }
     assert rank_index(0.9) == 0 && rank_index(0.8) == 1 && rank_index(0.0) == 7
     let pace = State { total_notes: 100, target_ex: 200 }
     // The skin's pace counts notes passed, not empty presses.

@@ -27,9 +27,10 @@ test "a font without a size is refused, and a BMFont reads its fields" {
         let tmp = with_page("page.png")?
         defer tmp.close()?
         assert parse_bm("info size=9\npage id=0 file=\"gone.png\"\nchar id=65 page=0\n", tmp.path()).is_none()
+        assert parse_bm("info size=9\npage id=0 file=\"page.png\"\npage id=0 file=\"\"\nchar id=65 page=0\n", tmp.path()).is_none()
         assert parse_lr2("#T,0,page.png\n#R,65,0,1,2,3,4\n", tmp.path()).is_none()
         assert parse_bm("not a font", tmp.path()).is_none()
-        let text = "info face=\"a size=9\" size=-40 bold=0\r\npage id=0 file=\"page.png\"\r\nchar id=65 x=1 y=2 width=3 height=4 xoffset=-1 yoffset=5 xadvance=6 page=0\r\nchar id=66 page=9\r\nkerning first=65 second=65 amount=-2\r\nkerning first=-1 second=65 amount=9\r\n"
+        let text = "info face=\"a size=9\" size=-40 bold=0\r\npage id=0 file=\"page.png\"\r\nchar id=65 x=1 y=2 width=3 height=4 xoffset=-1 yoffset=5 xadvance=6 page=0\r\nchar id=66 page=9\r\nkerning first=9 second=65 amount=-2 first=65\r\nkerning first=-1 second=65 amount=9\r\n"
         let .Some(font) = parse_bm(text, tmp.path()) else { assert false; return }
         assert font.measure("AA", 1.0) == 10.0
         assert font.kerning.len() == 1

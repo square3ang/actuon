@@ -330,3 +330,14 @@ test "event-skipping advance matches 1ms stepping across normal, LN, CN, HCN, mi
         assert slow.state == fast.state
     }
 }
+
+test "a press after a judged note reaches the next one as an empty POOR, and that note can still be missed" {
+    let c = bms("#BPM 120\n#WAV01 a.wav\n#00111:0100010000000000\n")?
+    let t = c.notes[0].time_us
+    assert c.notes[1].time_us - t == 500000
+    let s = Sim.new(c, SimConfig { gas: .ContinuePlay })
+    for e in [down(t), up(t + 20000), down(t + 50000), up(t + 70000)] { s.input(e) }
+    assert s.score.count(.Pg) == 1 && s.score.count(.Ms) == 1 && s.state[1] == 0
+    s.advance(t + 1000000)
+    assert s.score.count(.Pr) == 1 && s.state[1] == 5
+}

@@ -42,7 +42,14 @@ test "a walk ignores case and refuses paths and links that leave the skin" {
         let w = Walk.new(root)
         assert w.find("sub/in.PNG") == .Some(std.path.join(root, "Sub/In.png"))
         assert w.find("Sub/*.png") == .Some(std.path.join(root, "Sub/In.png"))
-        assert w.find("link/secret.png").is_none()
+        // Asked again, a refusal still holds.
+        for _ in 0..2 { assert w.find("link/secret.png").is_none() }
+        put(root, "Sub/two.png", b"")?
+        put(root, "Sub/TWO.png", b"")?
+        let listed = actuon_client.fs.list(std.path.join(root, "Sub"))?
+        let first = listed[listed.find_index({ e => std.text.eq_ignore_ascii_case(e.name, "two.png") }) ?? 0].name.clone()
+        let again = Walk.new(root)
+        assert again.find("sub/Two.png") == .Some(std.path.join(root, "Sub/$first"))
         assert w.find("gone.png").is_none()
         assert wild_choices(root, "link/*.png").is_empty()
         assert outside("a/../b") && outside("..\\b") && outside("/etc/hostname") && outside("C:/x")

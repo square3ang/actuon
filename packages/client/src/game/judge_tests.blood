@@ -1,0 +1,211 @@
+namespace actuon_client.judge
+
+fn play() -> actuon_client.session.Session {
+    let chart = actuon_core.parse_chart(.Bms, std.bytes.of_str("#BPM 240\n#WAV01 a.wav\n#00011:01\n"), actuon_core.ParseOptions {}) ?? actuon_core.Chart {}
+    actuon_client.session.Session.new(actuon_client.session.Loaded { chart, params: actuon_client.session.Params { path: "" }, wavs: [] }, actuon_client.config.Config {}, [])
+}
+
+fn wait_until(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "a key is judged with no frame drawn, and a paused play leaves the keys alone" {
+    provide { std.sys.Host, actuon_client.engine.Live, std.Log.Null, std.tasks.PoolTasks } {
+        let e = actuon_client.engine.Engine.new(48000, "", actuon_client.engine.Device { silent: true })
+        let input = actuon_client.input.Input.new()
+        let j = Judge.new()
+        let shown = play()
+        let lane = shown.chart.notes[0].lane.to_u64()
+        let code = actuon_client.config.Config {}.keys(shown.chart.mode)[lane]
+        let (pressed, paused, ended) = scope {
+            let audio = fork { e.run() }
+            let judging = fork { j.run(e, input) }
+            e.load(actuon_client.mixer.Song {}, shown.start())
+            e.start()
+            j.open(shown.clone())
+            input.push(actuon_client.input.Raw { mono_ns: std.sys.Clock.now(), code, down: true })
+            let pressed = wait_until({ =>
+                j.show(mut shown)
+                shown.snap.held[lane]
+            })
+            j.pause(e, true)
+            // A step already waiting for keys may take one more.
+            std.sys.Clock.sleep(std.time.millis(50))
+            input.push(actuon_client.input.Raw { mono_ns: std.sys.Clock.now(), code, down: false })
+            std.sys.Clock.sleep(std.time.millis(50))
+            j.show(mut shown)
+            let left: Vec<actuon_client.input.Raw> = []
+            input.take(mut left, 0)
+            let paused = shown.snap.held[lane] && left.len() == 1
+            let ended = j.take() is .Some(s) && !s.was_paused && j.take().is_none()
+            j.stop()
+            std.tasks.Task.join_ok(move judging)
+            e.stop()
+            std.tasks.Task.join_ok(move audio)
+            (pressed, paused, ended)
+        }
+        Judge.close(move j)
+        actuon_client.input.Input.close(move input)
+        actuon_client.engine.Engine.close(move e)
+        assert pressed
+        assert paused
+        assert ended
+    }
+}
+
+test "keys straight from the kernel get the longer cover for a late thread" {
+    provide { std.sys.Host, actuon_client.engine.Live, std.Log.Null, std.tasks.PoolTasks } {
+        let e = actuon_client.engine.Engine.new(48000, "", actuon_client.engine.Device { silent: true })
+        let j = Judge.new()
+        let covered: Vec<i64> = []
+        let ready = scope {
+            let audio = fork { e.run() }
+            let shown = begin(j, e, eight(plain()), 2_500_000)
+            // Well past the start, up to which everything counts as judged.
+            let ready = wait_until({ => e.clock_ready() && e.song_us() > 700_000 })
+            // The longer cover first: judged time never goes back.
+            for direct in [true, false] {
+                let _ = j.step(e, [], std.sys.Clock.now(), direct)
+                if j.take() is .Some(s) {
+                    covered.push(s.snap.time_us - s.judged_us)
+                    j.open(move s)
+                }
+            }
+            e.stop()
+            std.tasks.Task.join_ok(move audio)
+            ready
+        }
+        Judge.close(move j)
+        actuon_client.engine.Engine.close(move e)
+        assert ready
+        assert covered.len() == 2
+        assert covered[0] >= 20_000
+        assert covered[1] < 20_000
+    }
+}
+
+const FIRST_US: i64 = 1_000_000
+
+/// Eight notes in one lane, a quarter of a second apart from one second in.
+fn eight(move params: actuon_client.session.Params) -> actuon_client.session.Session {
+    let chart = actuon_core.parse_chart(.Bms, std.bytes.of_str("#BPM 240\n#TOTAL 300\n#WAV01 a.wav\n#00111:01010101\n#00211:01010101\n"), actuon_core.ParseOptions {}) ?? actuon_core.Chart {}
+    let s = actuon_client.session.Session.new(actuon_client.session.Loaded { chart, params, wavs: [] }, actuon_client.config.Config {}, [])
+    if s.params.practice.is_none() { s.end_us = s.chart.last_note_us + 300_000 }
+    s
+}
+
+fn plain() -> actuon_client.session.Params { actuon_client.session.Params { path: "" } }
+
+/// Presses each note from `from` to `to` on time, as another thread would.
+fn tap(e: actuon_client.engine.Engine, input: actuon_client.input.Input, code: u16, from: i64, to: i64) needs { std.sys.Clock } {
+    for i in from..to {
+        let at = FIRST_US + i * 250_000
+        while !e.clock_ready() || e.song_us() < at { std.sys.Clock.sleep(std.time.millis(1)) }
+        let now = std.sys.Clock.now()
+        let stamp = now - ((e.to_song_us(now) - at) * 1000).to_u64()
+        input.push(actuon_client.input.Raw { mono_ns: stamp, code, down: true })
+        input.push(actuon_client.input.Raw { mono_ns: stamp + 1_000_000, code, down: false })
+    }
+}
+
+fn begin(j: Judge, e: actuon_client.engine.Engine, move s: actuon_client.session.Session, late_us: i64 = 0) -> actuon_client.session.Session {
+    e.load(actuon_client.mixer.Song {}, s.start(late_us))
+    e.start()
+    let shown = s.clone()
+    j.open(move s)
+    shown
+}
+
+fn until(j: Judge, mut shown: actuon_client.session.Session, done: actuon_client.session.Session -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..2000 {
+        j.show(mut shown)
+        if done(shown) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "pause, retry, replay, seek, practice and a late start all go through the judge" {
+    provide { std.sys.Host, actuon_client.engine.Live, std.Log.Null, std.tasks.PoolTasks } {
+        let e = actuon_client.engine.Engine.new(48000, "", actuon_client.engine.Device { silent: true })
+        let input = actuon_client.input.Input.new()
+        let j = Judge.new()
+        let ok: Vec<(str, bool)> = []
+        scope {
+            let audio = fork { e.run() }
+            let judging = fork { j.run(e, input) }
+            let shown = begin(j, e, eight(plain()), 2_500_000)
+            let lane = shown.chart.notes[0].lane.to_u64()
+            let code = actuon_client.config.Config {}.keys(shown.chart.mode)[lane]
+
+            // Given up after two notes: the retry starts from nothing.
+            tap(e, input, code, 0, 2)
+            ok.push(("first try", until(j, mut shown, { s => s.snap.score.ex_score() == 4 })))
+            e.pause()
+            ok.push(("given up", j.take() is .Some(_)))
+            shown = begin(j, e, eight(plain()), 2_500_000)
+            tap(e, input, code, 0, 4)
+            ok.push(("retry", until(j, mut shown, { s => s.snap.score.ex_score() == 8 })))
+            j.pause(e, true)
+            j.show(mut shown)
+            let held_at = shown.snap.time_us
+            std.sys.Clock.sleep(std.time.millis(400))
+            j.show(mut shown)
+            ok.push(("pause", shown.snap.time_us == held_at && shown.snap.score.passed == 4))
+            j.pause(e, false)
+            tap(e, input, code, 4, 8)
+            ok.push(("resume", until(j, mut shown, { s => s.snap.finished })))
+            e.pause()
+            let played = j.take() ?? eight(plain())
+            ok.push(("full score", played.was_paused && played.snap.score.count(.Pg) == 8 && played.snap.hit_seq == 8))
+
+            // What was recorded scores the same on the server's path and when watched.
+            let rec = actuon_core.decode_replay(played.replay_bytes()) ?? actuon_core.Replay {}
+            let again = actuon_core.resimulate(mut played.chart, rec)
+            ok.push(("resimulated", again.ok && again.ex_score == 16 && again.miss == 0))
+            shown = begin(j, e, eight(actuon_client.session.Params { path: "", rec: rec.clone(), replay: .Some(rec) }), 2_500_000)
+            input.push(actuon_client.input.Raw { mono_ns: std.sys.Clock.now(), code, down: true })
+            ok.push(("replay", until(j, mut shown, { s => s.snap.finished }) && shown.snap.score.ex_score() == 16 && shown.snap.hit_seq == 8))
+            e.pause()
+            let _ = j.take()
+
+            shown = begin(j, e, eight(actuon_client.session.Params { path: "", autoplay: true }), 2_500_000)
+            j.seek(e, 2_600_000)
+            ok.push(("seek forward", until(j, mut shown, { s => s.snap.time_us >= 2_600_000 }) && shown.snap.score.passed >= 7))
+            j.seek(e, 900_000)
+            ok.push(("seek back", until(j, mut shown, { s => s.snap.time_us < 2_000_000 && s.snap.score.passed >= 1 }) && shown.snap.score.passed < 5))
+            e.pause()
+            let _ = j.take()
+
+            // The section ends a second after its last note and starts again with nothing judged.
+            let section = actuon_client.session.Practice { start_us: 0, end_us: FIRST_US + 10_000 }
+            shown = begin(j, e, eight(actuon_client.session.Params { path: "", practice: .Some(section) }), 2_500_000)
+            tap(e, input, code, 0, 1)
+            ok.push(("practice", until(j, mut shown, { s => s.snap.score.ex_score() == 2 })))
+            ok.push(("practice again", until(j, mut shown, { s => s.snap.time_us < 0 && s.snap.score.passed == 0 })))
+            e.pause()
+            let _ = j.take()
+
+            // Versus: this player's loader took long, so three notes are gone already.
+            shown = begin(j, e, eight(plain()), 3_700_000)
+            tap(e, input, code, 3, 8)
+            ok.push(("late start", until(j, mut shown, { s => s.snap.finished }) && shown.snap.score.count(.Pg) == 5 && shown.snap.score.miss_count() == 3))
+            e.pause()
+            let _ = j.take()
+
+            j.stop()
+            std.tasks.Task.join_ok(move judging)
+            e.stop()
+            std.tasks.Task.join_ok(move audio)
+        }
+        Judge.close(move j)
+        actuon_client.input.Input.close(move input)
+        actuon_client.engine.Engine.close(move e)
+        assert ok.len() == 13
+        assert ok.filter({ x => !x.1 }).map({ x => x.0.clone() }) == Vec.new<str>()
+    }
+}

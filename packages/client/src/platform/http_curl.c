@@ -24,12 +24,46 @@ static BOOL CALLBACK init(PINIT_ONCE once, PVOID param, PVOID *context) {
 static void init(void) { initialized = curl_global_init(CURL_GLOBAL_DEFAULT); }
 #endif
 
+#ifdef _WIN32
+static SRWLOCK idle_lock = SRWLOCK_INIT;
+static void lock_idle(void) { AcquireSRWLockExclusive(&idle_lock); }
+static void unlock_idle(void) { ReleaseSRWLockExclusive(&idle_lock); }
+#else
+static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static void lock_idle(void) { pthread_mutex_lock(&idle_lock); }
+static void unlock_idle(void) { pthread_mutex_unlock(&idle_lock); }
+#endif
+
+// A multi handle keeps its open connections, so the next request to the same host skips the handshakes.
+// Address-checked requests have their own: they must never get a connection opened without the check.
+enum { MAX_IDLE = 4 };
+static CURLM *idle[2][MAX_IDLE];
+static int idle_count[2];
+
+static CURLM *take_multi(int checked) {
+    lock_idle();
+    CURLM *multi = idle_count[checked] ? idle[checked][--idle_count[checked]] : NULL;
+    unlock_idle();
+    if (multi) return multi;
+    multi = curl_multi_init();
+    if (multi) curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, 4L);
+    return multi;
+}
+
+static void keep_multi(CURLM *multi, int checked) {
+    lock_idle();
+    int kept = idle_count[checked] < MAX_IDLE;
+    if (kept) idle[checked][idle_count[checked]++] = multi;
+    unlock_idle();
+    if (!kept) curl_multi_cleanup(multi);
+}
+
 typedef struct {
     CURL *easy;
     CURLM *multi;
     struct curl_slist *headers;
     int32_t (*private_ip)(uint64_t);
-    int blocked, paused, headers_done;
+    int blocked, paused, headers_done, finished;
     size_t used;
     unsigned char data[65536];
 } Transfer;
@@ -38,7 +72,8 @@ void actuon_http_close(uint64_t id) {
     Transfer *t = (Transfer *)(uintptr_t)id;
     if (t->multi) {
         curl_multi_remove_handle(t->multi, t->easy);
-        curl_multi_cleanup(t->multi);
+        if (t->finished) keep_multi(t->multi, t->private_ip != NULL);
+        else curl_multi_cleanup(t->multi);
     }
     curl_easy_cleanup(t->easy);
     curl_slist_free_all(t->headers);
@@ -139,7 +174,7 @@ int32_t actuon_http_start(uint64_t id, const char *method, const char *body, uin
         SET(POSTFIELDSIZE_LARGE, (curl_off_t)len);
         SET(COPYPOSTFIELDS, len ? body : "");
     }
-    t->multi = curl_multi_init();
+    t->multi = take_multi(t->private_ip != NULL);
     if (!t->multi || curl_multi_add_handle(t->multi, t->easy)) goto fail;
     return 0;
 fail:
@@ -181,6 +216,7 @@ int32_t actuon_http_read(uint64_t id, unsigned char *out, uint64_t cap, uint64_t
         CURLMsg *msg = curl_multi_info_read(t->multi, &left);
         if (!msg || msg->msg != CURLMSG_DONE) return -1;
         if (t->blocked && !code) return -5;
+        t->finished = msg->data.result == CURLE_OK;
         return result(msg->data.result);
     }
     if (!*len && curl_multi_poll(t->multi, NULL, 0, 100, NULL)) return -1;

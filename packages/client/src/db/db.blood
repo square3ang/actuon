@@ -162,16 +162,17 @@ pub fn Song.shown_level(s: Song) -> str {
 /// The lamp shown for score row `c`: an assist lamp counts here, never in `clear`, which IR sync claims from.
 pub const LAMP: str = "MAX(COALESCE(c.clear,0),COALESCE(c.assist,0))"
 
+pub const SONG_FROM: str = " FROM song s LEFT JOIN score c ON c.sha256=s.sha256 AND c.mode=CASE WHEN s.has_open_ln THEN (SELECT ln_mode FROM temp.play_setting) ELSE 0 END\n"
+
 /// Its lamp column is `LAMP`. Read each row with `read_song`.
-pub const SONG_SELECT: str = r#"
+pub const SONG_SELECT: str = "
 SELECT s.path,s.folder,s.sha256,s.md5,s.title,s.subtitle,s.artist,s.genre,s.level,s.difficulty,s.mode,s.notes,s.min_bpm,s.max_bpm,s.length_ms,s.has_ln,s.stagefile,s.banner,s.preview,
  MAX(COALESCE(c.clear,0),COALESCE(c.assist,0)),COALESCE(c.ex,0),COALESCE(NULLIF(c.min_bp,2147483647),-1),COALESCE(c.playcount,0),
  (SELECT COALESCE(b.symbol,'')||t.level FROM table_song t JOIN bms_table b ON b.url=t.url
   WHERE (s.md5<>'' AND t.md5=s.md5 AND t.md5<>'') OR (s.sha256<>'' AND t.sha256=s.sha256 AND t.sha256<>'') ORDER BY b.name LIMIT 1),
  COALESCE(s.has_open_ln,0),
  EXISTS(SELECT 1 FROM favorite f WHERE f.sha256=s.sha256)
- FROM song s LEFT JOIN score c ON c.sha256=s.sha256 AND c.mode=CASE WHEN s.has_open_ln THEN (SELECT ln_mode FROM temp.play_setting) ELSE 0 END
-"#
+$SONG_FROM"
 
 pub fn read_song(st: Stmt) -> Song needs { Access } {
     Song {

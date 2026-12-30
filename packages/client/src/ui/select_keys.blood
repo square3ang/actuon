@@ -78,10 +78,10 @@ fn App.key_select(mut a: App, sc: u32) needs { Ui } {
     a.key_sound(sc)
     let n = a.sel.rows.len()
     match sc {
-        KEY_UP => a.sel.cursor = if a.sel.cursor > 0 { a.sel.cursor - 1 } else { n.saturating_sub(1) },
-        KEY_DOWN => a.sel.cursor = if a.sel.cursor + 1 < n { a.sel.cursor + 1 } else { 0 },
-        KEY_PAGEUP => a.sel.cursor = a.sel.cursor.saturating_sub(15),
-        KEY_PAGEDOWN => a.sel.cursor = std.num.min(a.sel.cursor + 15, n.saturating_sub(1)),
+        KEY_UP => a.move_cursor(if a.sel.cursor > 0 { a.sel.cursor - 1 } else { n.saturating_sub(1) }),
+        KEY_DOWN => a.move_cursor(if a.sel.cursor + 1 < n { a.sel.cursor + 1 } else { 0 }),
+        KEY_PAGEUP => a.move_cursor(a.sel.cursor.saturating_sub(15)),
+        KEY_PAGEDOWN => a.move_cursor(std.num.min(a.sel.cursor + 15, n.saturating_sub(1))),
         KEY_RETURN => a.open_row(),
         KEY_ESCAPE => a.go_back(),
         KEY_F4 => {

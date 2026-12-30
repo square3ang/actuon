@@ -54,6 +54,9 @@ pub struct LaneState {
     pub down: [bool; 2] = [false; 2]
     pass_cursor: u64 = 0
     miss_cursor: u64 = 0
+    /// While `miss_known`, `miss_cursor` is on an unjudged note at this time, or past the lane's end.
+    miss_time: i64 = 0
+    miss_known: bool = false
     mark: u64 = 0
     scratch: Option<u8> = .None
     needs_pass: bool = false
@@ -218,11 +221,17 @@ fn grid_ceil(ts: i64, floor_tick: i64) -> i64 {
 }
 
 fn Sim.skip_done_miss(mut s: Sim, l: u8) {
+    if s.lanes[l].miss_known { return }
+    s.lanes[l].miss_known = true
     while s.lanes[l].miss_cursor < s.lane_notes[l].len() {
         let idx = s.lane_notes[l][s.lanes[l].miss_cursor]
-        if s.state[idx] == 0 && !never_missed(s.notes[idx]) { return }
+        if s.state[idx] == 0 && !never_missed(s.notes[idx]) {
+            s.lanes[l].miss_time = s.notes[idx].time_us
+            return
+        }
         s.lanes[l].miss_cursor += 1
     }
+    s.lanes[l].miss_time = std.i64.MAX
 }
 
 fn Sim.next_event_grid(mut s: Sim) -> i64 {
@@ -259,6 +268,11 @@ fn Sim.next_event_grid(mut s: Sim) -> i64 {
             }
         }
         s.skip_done_miss(l)
+        if ls.processing < 0 {
+            if s.lanes[l].miss_cursor < s.lane_notes[l].len() { next = std.num.min(next, grid_ceil(s.lanes[l].miss_time - bad_late + 1, min_tick)) }
+            if next == min_tick { return min_tick }
+            continue
+        }
         for mi in s.lanes[l].miss_cursor..s.lane_notes[l].len() {
             let idx = s.lane_notes[l][mi]
             let n = s.notes[idx]
@@ -450,16 +464,23 @@ fn Sim.on_press(mut s: Sim, l: u8, key: u8, pt: i64) {
 
     let target: i32 = -1
     let judge: u8 = 0
+    // Unjudged notes that can turn into multi-BADs, out of the first 64 in reach.
     let near: Vec<Near> = []
+    let seen: u64 = 0
     s.move_mark(l)
     for i in s.lanes[l].mark..s.lane_notes[l].len() {
         let idx = s.lane_notes[l][i].to_i32()
         let n = s.note(idx)
         let dm = n.time_us - pt
         if dm >= s.judge_end { break }
+        // Past the BAD window nothing takes the press from an unjudged target or can turn into a multi-BAD.
+        if dm > s.judge_w[3][1] && target >= 0 && s.state[target.to_u64()] == 0 { break }
         if dm < s.judge_start || n.kind is .Mine | .LnEnd { continue }
         let judged = s.state[idx.to_u64()] != 0
-        if !judged && near.len() < 64 { near.push(Near { idx, dm }) }
+        if !judged && seen < 64 {
+            seen += 1
+            if within(s.judge_w[3], dm) && !within(s.judge_w[2], dm) { near.push(Near { idx, dm }) }
+        }
         if !s.better(target, n, judged, pt) { continue }
         if judged {
             judge = if within(s.judge_w[4], dm) { 5 } else { 6 }
@@ -535,7 +556,7 @@ fn Sim.empty_press_sound(mut s: Sim, l: u8, pt: i64) {
 fn Sim.multi_bad(mut s: Sim, l: u8, target: i32, tdm: i64, move near: Vec<Near>) {
     let good = s.judge_w[2]
     let bad = s.judge_w[3]
-    near.retain { n => within(bad, n.dm) && !within(good, n.dm) && n.idx != target }
+    near.retain { n => n.idx != target }
     // Stable, so notes at one time keep their order.
     near.sort_by_key { n => n.dm }
     let size = near.len()
@@ -587,6 +608,7 @@ fn Sim.end_phase(mut s: Sim, t: i64) {
         if s.lanes[l].processing >= 0 { s.finish_hold(l, t) }
         s.skip_done_miss(l)
         let late = t + s.judge_w[3][0]
+        if s.lanes[l].miss_time >= late { continue }
         let i = s.lanes[l].miss_cursor
         while i < s.lane_notes[l].len() {
             let idx = s.lane_notes[l][i].to_i32()
@@ -632,6 +654,7 @@ fn Sim.miss(mut s: Sim, l: u8, idx: i32, t: i64) -> bool {
 fn Sim.judge_note(mut s: Sim, l: u8, idx: i32, judge: u8, fast: i64, vanish: bool) {
     if vanish {
         s.state[idx.to_u64()] = judge + 1
+        s.lanes[l].miss_known = false
         s.score.passed += 1
     }
     s.score.counts[judge][if fast >= 0 { 0u64 } else { 1u64 }] += 1

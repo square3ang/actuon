@@ -2,7 +2,7 @@ namespace actuon_client.skin_json
 
 fn built(text: str, dir: str = ".") -> Option<actuon_client.skin.Skin> needs { std.sys.Fs, std.sys.Stdio } {
     let root = (try parse(text)).ok()?
-    (try build(actuon_client.skin.Load { path: std.path.join(dir, "s.json"), cache: "" }, root, root)).ok()
+    (try build(actuon_client.skin.Load { path: std.path.join(dir, "s.json"), cache: "" }, root.clone(), root)).ok()
 }
 
 test "comments and trailing commas are dropped, but not inside text" {
@@ -32,6 +32,17 @@ test "includes stop at the skin's byte budget" {
         let one = "{\"include\":\"big.json\"}"
         assert built("{\"a\":[$one]}", tmp.path()).is_some()
         assert built("{\"a\":[$one${",$one".repeat(8)}]}", tmp.path()).is_none()
+    }
+}
+
+test "includes and conditions inside lists join the list" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("skinlist")?
+        defer tmp.close()?
+        actuon_client.skin_files.put_text(tmp.path(), "more.json", "[{\"id\":\"a\",\"dst\":[{\"x\":2}]},{\"id\":\"a\",\"dst\":[{\"x\":3}]}]")?
+        let root = parse("{\"image\":[{\"id\":\"a\"}],\"destination\":[{\"id\":\"a\",\"dst\":[{\"x\":1}]},{\"include\":\"more.json\"},{\"if\":[5],\"value\":{\"id\":\"a\"}},{\"if\":[-5],\"values\":[{\"id\":\"a\",\"dst\":[{\"x\":4}]}]}]}")?
+        let skin = build(actuon_client.skin.Load { path: std.path.join(tmp.path(), "s.json"), cache: "" }, root.clone(), root)?
+        assert skin.objects.map({ o => o.keys[0].x }) == [1.0, 2.0, 3.0, 4.0]
     }
 }
 
@@ -80,10 +91,10 @@ test "conditions pick parts by the player's options and the song's" {
             ]}"#)?
         let l = actuon_client.skin.Load { path: "s.json", cache: "" }
         let _ = l.options.insert(33)
-        let skin = build(l, root, root)?
+        let skin = build(l, root.clone(), root)?
         assert skin.objects.len() == 2 && skin.objects[0].keys[0].x == 2.0 && skin.objects[1].keys[0].x == 3.0
         l.conf.property.insert("P", "a")
-        assert build(l, root, root)?.objects[0].keys[0].x == 1.0
+        assert build(l, root.clone(), root)?.objects[0].keys[0].x == 1.0
     }
 }
 

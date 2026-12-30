@@ -29,6 +29,17 @@ fn SortedMap.lower<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, key: 
     Pos { chunk: lo, at: from }
 }
 
+/// `lower`, but first tries the few entries after `near`; any `near` gives the same answer.
+fn SortedMap.lower_near<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, near: Pos, key: K) -> Pos {
+    if near.chunk >= m.chunks.len() || near.at >= m.chunks[near.chunk].len() || !(m.chunks[near.chunk][near.at].0 < key) { return m.lower(key) }
+    let p = near
+    for _ in 0..8 {
+        p = m.after(p)
+        if p.chunk == m.chunks.len() || !(m.chunks[p.chunk][p.at].0 < key) { return p }
+    }
+    m.lower(key)
+}
+
 fn SortedMap.at<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, p: Pos) -> Option<(K, V)> {
     if p.chunk < m.chunks.len() { .Some(m.chunks[p.chunk][p.at]) } else { .None }
 }
@@ -49,6 +60,11 @@ fn SortedMap.after<K: std.Ord + std.Copy, V: std.Copy>(m: SortedMap<K, V>, p: Po
 
 fn SortedMap.set<K: std.Ord + std.Eq + std.Copy, V: std.Copy>(mut m: SortedMap<K, V>, key: K, value: V) {
     let p = m.lower(key)
+    m.set_at(p, key, value)
+}
+
+/// `p` must be `lower(key)`.
+fn SortedMap.set_at<K: std.Ord + std.Eq + std.Copy, V: std.Copy>(mut m: SortedMap<K, V>, p: Pos, key: K, value: V) {
     if m.at(p) is .Some(e) && e.0 == key {
         m.chunks[p.chunk][p.at] = (key, value)
         return

@@ -70,7 +70,7 @@ fn lr2_code(code: i64) -> Option<u32> {
     .None
 }
 
-fn int(s: str) -> i64 { std.num.parse_i64(s.trim()) ?? 0 }
+fn int(s: str) -> i64 { std.num.parse_i64(std.text.trim_view(s)) ?? 0 }
 
 fn field(f: [str], i: u64) -> f32 { (if i < f.len() { int(f[i]) } else { 0 }).to_f32() }
 
@@ -96,28 +96,29 @@ fn parse_lr2(text: str, dir: str) -> Option<BitmapFont> needs { std.sys.Fs } {
     BitmapFont.checked(font)
 }
 
-/// The key=value pairs of a BMFont line; a quoted value may hold spaces.
-fn pairs(line: str) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
+/// A key's value in a BMFont line of key=value pairs, the last one if it repeats. A quoted value may hold spaces.
+fn value_of(line: str, key: str) -> Option<view str> from { line } {
+    let b: [u8] = line
+    let got: Option<view str> = .None
     let i: u64 = 0
-    while i < line.len() {
-        while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    while i < b.len() {
+        while i < b.len() && b[i] == ' ' { i += 1 }
         let start = i
-        while i < line.len() && line.byte(i) != ' ' && line.byte(i) != '=' { i += 1 }
-        if i >= line.len() || line.byte(i) != '=' { continue }
-        let key = line[start..i].clone()
+        while i < b.len() && b[i] != ' ' && b[i] != '=' { i += 1 }
+        if i >= b.len() || b[i] != '=' { continue }
+        let same = i - start == key.len() && line[start..i] == key
         i += 1
-        let quoted = i < line.len() && line.byte(i) == '"'
+        let quoted = i < b.len() && b[i] == '"'
         if quoted { i += 1 }
         let from = i
-        while i < line.len() && line.byte(i) != (if quoted { '"' } else { ' ' }) { i += 1 }
-        out.insert(key, line[from..i].clone())
-        if quoted && i < line.len() { i += 1 }
+        while i < b.len() && b[i] != (if quoted { '"' } else { ' ' }) { i += 1 }
+        if same { got = .Some(line[from..i]) }
+        if quoted && i < b.len() { i += 1 }
     }
-    out
+    got
 }
 
-fn num(p: Map<str, str>, key: str) -> i64 { int(p.lookup(key) ?? "") }
+fn num(line: str, key: str) -> i64 { int(value_of(line, key) ?? "") }
 
 fn BitmapFont.add_kerning(mut f: BitmapFont, first: i64, second: i64, amount: i64) {
     if first < 0 || first > MAX_CODE || second < 0 || second > MAX_CODE { return }
@@ -128,14 +129,14 @@ fn parse_bm(text: str, dir: str) -> Option<BitmapFont> needs { std.sys.Fs } {
     let font = BitmapFont {}
     let walk = actuon_client.skin_files.Walk.new(dir)
     for raw in text.lines() {
-        let line = raw.trim()
+        let line = std.text.trim_view(raw)
         if line.starts_with("info ") {
-            font.size = num(pairs(line[5..]), "size").to_f32().abs()
+            font.size = num(line[5..], "size").to_f32().abs()
         } else if line.starts_with("page ") {
-            let p = pairs(line[5..])
-            if p.lookup("file") is .Some(file) { font.set_page(mut walk, num(p, "id"), file) }
+            let p = line[5..]
+            if value_of(p, "file") is .Some(file) { font.set_page(mut walk, num(p, "id"), file.to_owned()) }
         } else if line.starts_with("char ") {
-            let p = pairs(line[5..])
+            let p = line[5..]
             let id = num(p, "id")
             let page = num(p, "page")
             if !font.has_page(page) || id < 0 || id > MAX_CODE { continue }
@@ -150,7 +151,7 @@ fn parse_bm(text: str, dir: str) -> Option<BitmapFont> needs { std.sys.Fs } {
                 advance: num(p, "xadvance").to_f32(),
             })
         } else if line.starts_with("kerning ") {
-            let p = pairs(line[8..])
+            let p = line[8..]
             font.add_kerning(num(p, "first"), num(p, "second"), num(p, "amount"))
         }
     }

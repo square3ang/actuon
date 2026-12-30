@@ -183,7 +183,9 @@ pub fn Stmt.column(st: Stmt, name: str) -> Option<i32> needs { Access } {
 @c_fn("actuon_fold_sql")
 pub fn fold_sql(ctx: u64, _args: i32, argv: u64) {
     provide { Access } {
-        let value = std.bytes.load_u64_le(actuon_client.fs.copy_bytes(argv, 8), 0)
+        let first = [0u8; 8]
+        let _ = actuon_client.fs.Libc.copy(mut first, argv, std.ffi.CSize.from_u64(8))
+        let value = std.bytes.load_u64_le(first, 0)
         let text = actuon_client.fs.copy_bytes(Sqlite.value_text(value), Sqlite.value_bytes(value).to_u64())
         if fold_case(mut text) {
             Sqlite.result_text64(ctx, text, text.len(), SQLITE_TRANSIENT, SQLITE_UTF8)
@@ -196,6 +198,7 @@ pub fn fold_sql(ctx: u64, _args: i32, argv: u64) {
 /// Every mapping keeps the UTF-8 length, so it folds in place; bytes that are not UTF-8 stay. True when it changed something.
 fn fold_case(mut text: Vec<u8>) -> bool {
     let changed = false
+    let valid = std.bytes.is_valid_utf8(text)
     let i: u64 = 0
     while i < text.len() {
         let b = text[i]
@@ -205,6 +208,11 @@ fn fold_case(mut text: Vec<u8>) -> bool {
                 changed = true
             }
             i += 1
+            continue
+        }
+        // Of three-byte runes only U+1xxx and U+Fxxx hold any that fold.
+        if valid && b >= 0xe0 && b < 0xf0 && b != 0xe1 && b != 0xef {
+            i += 3
             continue
         }
         // No four-byte rune folds.

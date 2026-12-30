@@ -143,6 +143,9 @@ test "a player holds few checks and few connections" {
     assert code_of(try ctx.take_check(3)) == 503
     ctx.end_check(1)
     assert code_of(try ctx.take_check(3)) == 200
+    ctx.end_check(2)
+    ctx.end_check(3)
+    assert ctx.checks.available_permits() == MAX_CHECKS
     for _ in 0..MAX_CONNECTIONS_PER_PLAYER { assert code_of(try ctx.open_play(1)) == 200 }
     assert code_of(try ctx.open_play(1)) == 429
     ctx.close_play(1)

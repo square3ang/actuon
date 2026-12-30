@@ -168,28 +168,40 @@ fn run_scan(db: Db, roots: Vec<str>, control: ScanControl, mut watch: Watch) -> 
     let known: Map<str, Known> = if incremental { Map.new() } else { load_known(db)? }
     let look = db.prepare("SELECT mtime, size FROM song WHERE path=?1 UNION ALL SELECT mtime, size FROM unparsed WHERE path=?1 LIMIT 1")?
     defer look.finalize()
-    loop {
-        let job = s.stack.pop() ?? break
+    while !s.stack.is_empty() {
+        let jobs: Vec<Walk> = []
+        loop {
+            let job = s.stack.pop() ?? break
+            if control.cancel.load(.Acquire) { fail Canceled {} }
+            if s.enter(job, mut watch) { jobs.push(job) }
+        }
+        let listings = std.tasks.par_map_dynamic(jobs, 1) { job => list_folder(job.dir, control) }
+        // A listing cut short would drop the charts it left out.
         if control.cancel.load(.Acquire) { fail Canceled {} }
-        let files = s.walk(job, mut watch)
-        for file in files {
-            let st = actuon_client.fs.stat(file) ?? continue
-            let size = st.size.to_i64()
-            let same = if incremental {
-                look.bind([.Text(file.clone())])?
-                let hit = look.next()? && look.int(0) == st.mtime && look.int(1) == size
-                look.reset()
-                hit
-            } else if known.lookup(file) is .Some(k) {
-                k.mtime == st.mtime && k.size == size
-            } else {
-                false
-            }
-            if same { continue }
-            s.batch.push(ScanJob { path: file.clone(), folder: job.dir.clone(), mtime: st.mtime, size })
-            if s.batch.len() == SCAN_BATCH {
-                insert_batch(db, s.batch, control, mut s.stats)?
-                s.batch = []
+        for i in 0..jobs.len() {
+            let folder = jobs[i].dir.clone()
+            s.merge(jobs[i], listings[i], mut watch)
+            for (file, found) in listings[i].charts {
+                // A changed folder may also be walked from its parent's listing, so only the first sight counts.
+                if !s.seen.insert(file.clone()) { continue }
+                let st = found ?? continue
+                let size = st.size.to_i64()
+                let same = if incremental {
+                    look.bind([.Text(file.clone())])?
+                    let hit = look.next()? && look.int(0) == st.mtime && look.int(1) == size
+                    look.reset()
+                    hit
+                } else if known.lookup(file) is .Some(k) {
+                    k.mtime == st.mtime && k.size == size
+                } else {
+                    false
+                }
+                if same { continue }
+                s.batch.push(ScanJob { path: file.clone(), folder: folder.clone(), mtime: st.mtime, size })
+                if s.batch.len() == SCAN_BATCH {
+                    insert_batch(db, s.batch, control, mut s.stats)?
+                    s.batch = []
+                }
             }
         }
     }
@@ -198,44 +210,61 @@ fn run_scan(db: Db, roots: Vec<str>, control: ScanControl, mut watch: Watch) -> 
     s.stats
 }
 
-/// The folder's charts not seen before; its subfolders go on the stack.
-fn Scan.walk(mut s: Scan, job: Walk, mut watch: Watch) -> Vec<str> needs { ScanAccess } {
-    let dir = job.dir.clone()
-    if job.deep {
-        let real = std.path.resolve(dir) ?? dir.clone()
-        if !s.visited.insert(real.clone()) || watch.has(real) { return [] }
-        watch.add(dir, real)
+/// Watches a folder before it is listed. False when it was already walked under another path.
+fn Scan.enter(mut s: Scan, job: Walk, mut watch: Watch) -> bool needs { ScanAccess } {
+    if !job.deep { return true }
+    let real = std.path.resolve(job.dir) ?? job.dir.clone()
+    if !s.visited.insert(real.clone()) || watch.has(real) { return false }
+    watch.add(job.dir, real)
+    true
+}
+
+/// `charts` are full paths; one whose times could not be read has no `Stat`.
+struct Listing { dirs: Vec<str> = [], charts: Vec<(str, Option<actuon_client.fs.Stat>)> = [], failed: Option<std.sys.IoError> = .None }
+
+fn list_folder(dir: str, control: ScanControl) -> Listing needs { std.sys.Fs } {
+    if control.cancel.load(.Acquire) { return Listing {} }
+    let entries = match try actuon_client.fs.list(dir) {
+        .Ok(entries) => entries,
+        .Err(err) => return Listing { failed: .Some(err) },
     }
-    let entries = try { actuon_client.fs.list(dir)? } catch {
-        err => {
-            // A changed folder that is gone shows as missing from its parent's listing.
-            if job.deep || !(err.kind is .NotFound) { std.sys.Stdio.eprintln("cannot read $dir: $err") }
-            if job.deep { s.unread.push(dir) }
-            return []
-        },
+    let out = Listing {}
+    for e in entries {
+        if e.is_dir {
+            out.dirs.push(e.name.clone())
+        } else if is_chart(e.name) {
+            let path = std.path.join(dir, e.name)
+            let st = actuon_client.fs.stat(path)
+            out.charts.push((path, st))
+        }
+    }
+    out
+}
+
+/// The folder's subfolders go on the stack.
+fn Scan.merge(mut s: Scan, job: Walk, listing: Listing, mut watch: Watch) needs { ScanAccess } {
+    let dir = job.dir.clone()
+    if listing.failed is .Some(err) {
+        // A changed folder that is gone shows as missing from its parent's listing.
+        if job.deep || !(err.kind is .NotFound) { std.sys.Stdio.eprintln("cannot read $dir: $err") }
+        if job.deep { s.unread.push(dir) }
+        return
     }
     if !job.deep {
         s.flat.push(dir.clone())
         for child in watch.children(dir) {
             let name = std.path.file_name(child) ?? continue
-            if entries.any({ e => e.is_dir && e.name == name }) { continue }
+            if listing.dirs.contains(name) { continue }
             watch.drop_tree(child)
             s.trees.push(child.clone())
         }
     }
-    let out: Vec<str> = []
-    for e in entries {
-        let full = std.path.join(dir, e.name)
-        if e.is_dir {
-            if e.name.starts_with(".") || (!job.deep && watch.watched(full)) { continue }
-            if !job.deep { s.trees.push(full.clone()) }
-            s.stack.push(Walk { dir: full, deep: true })
-        } else if is_chart(e.name) && s.seen.insert(full.clone()) {
-            // A changed folder may also be walked from its parent's listing, so only the first sight counts.
-            out.push(full)
-        }
+    for name in listing.dirs {
+        let full = std.path.join(dir, name)
+        if name.starts_with(".") || (!job.deep && watch.watched(full)) { continue }
+        if !job.deep { s.trees.push(full.clone()) }
+        s.stack.push(Walk { dir: full, deep: true })
     }
-    out
 }
 
 fn Scan.drop_unseen(mut s: Scan, db: Db, known: Map<str, Known>, incremental: bool) needs { Access } fails { DbError } {

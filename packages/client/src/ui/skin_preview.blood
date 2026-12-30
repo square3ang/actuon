@@ -132,7 +132,11 @@ fn App.paint_preview(mut a: App, mut p: SkinPreview) needs { Ui } {
             .Select => {
                 let list = actuon_client.skin.BarList { len: a.sel.rows.len(), scroll: a.sel.scroll, bars: [] }
                 if list.len > 0 && sk.skin.bar_places() is .Some(places) {
-                    for i in 0..places.0 { list.bars.push(bar_of(a.sel.rows[actuon_client.skin.bar_row(list.scroll, i, places.1, list.len)])) }
+                    for i in 0..places.0 {
+                        let at = actuon_client.skin.bar_row(list.scroll, i, places.1, list.len)
+                        a.load_row(at)
+                        list.bars.push(bar_of(a.sel.rows[at]))
+                    }
                 }
                 actuon_client.skin.draw_select(sk.skin, mut p.state, list, ms, w, h, mouse)
             },

@@ -49,7 +49,7 @@ fn SelectState.find_card(s: SelectState, key: str) -> Option<u64> {
 }
 
 /// Idle while the wheel moves, so rows only passed over are never read; nearest the cursor loads first.
-fn App.tick_card_art(mut a: App, reach: u64) {
+fn App.tick_card_art(mut a: App, reach: u64) needs { actuon_client.db.Access, std.Log } {
     while a.sel.card_art.len() > CARD_ART_KEEP {
         let oldest: u64 = 0
         for i in 0..a.sel.card_art.len() { if a.sel.card_art[i].used < a.sel.card_art[oldest].used { oldest = i } }
@@ -60,6 +60,7 @@ fn App.tick_card_art(mut a: App, reach: u64) {
     for off in 0..reach + 1 {
         for i in [a.sel.cursor + off, a.sel.cursor.saturating_sub(off)] {
             if i >= a.sel.rows.len() { continue }
+            a.load_row(i)
             let .Some(image) = a.sel.rows[i].artwork() else { continue }
             let key = image.key()
             if a.sel.find_card(key).is_some() { continue }

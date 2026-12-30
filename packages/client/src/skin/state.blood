@@ -403,6 +403,23 @@ fn minutes(us: i64) -> i64 { std.num.max(us, 0) / 60_000_000 }
 
 fn seconds(us: i64) -> i64 { std.num.max(us, 0) / 1_000_000 % 60 }
 
+/// Hits, fast and slow, of `n` judgements from the one at `first`.
+fn judged_from(sc: actuon_core.Score, first: u64, n: u64) -> i64 {
+    let sum: i64 = 0
+    for i in first..first + n { sum += sc.counts[i][0].to_i64() + sc.counts[i][1].to_i64() }
+    sum
+}
+
+/// Fast (0) or slow (1) hits; an empty miss is neither.
+fn timed_side(sc: actuon_core.Score, side: u64) -> i64 {
+    let sum: i64 = 0
+    for i in 0..5u64 { sum += sc.counts[i][side].to_i64() }
+    sum
+}
+
+/// In hundredths of a percent.
+fn State.rate_points(st: State) -> i64 { (st.score_rate() * 10000.0).to_i32_sat().to_i64() }
+
 /// `.None` shows nothing.
 pub fn State.num(st: State, id: i32) -> Option<i64> {
     if st.seat(id, VERSUS_EX) is .Some(i) { return .Some((st.versus[i].final_ex ?? st.versus[i].ex).to_i64()) }
@@ -420,22 +437,12 @@ pub fn State.num(st: State, id: i32) -> Option<i64> {
         }
     }
     let sc = st.snap.score
-    let count = [0i64; 6]
-    let (fast, slow) = (0i64, 0i64)
-    for i in 0..6u64 {
-        count[i] = (sc.counts[i][0] + sc.counts[i][1]).to_i64()
-        if i < 5 {
-            fast += sc.counts[i][0].to_i64()
-            slow += sc.counts[i][1].to_i64()
-        }
-    }
-    if id >= 80 && id <= 84 { return .Some(count[(id - 80).to_u64()]) }
-    if id >= 110 && id <= 114 { return .Some(count[(id - 110).to_u64()]) }
+    if id >= 80 && id <= 84 { return .Some(judged_from(sc, (id - 80).to_u64(), 1)) }
+    if id >= 110 && id <= 114 { return .Some(judged_from(sc, (id - 110).to_u64(), 1)) }
     if id >= 350 && id <= 353 { return .Some(st.note_counts[(id - 350).to_u64()]) }
     if id >= 410 && id <= 421 { return .Some(sc.counts[((id - 410) / 2).to_u64()][((id - 410) % 2).to_u64()].to_i64()) }
     let ex = sc.ex_score().to_i64()
     let n = st.total_notes.to_i64()
-    let rate = (st.score_rate() * 10000.0).to_i32_sat().to_i64()
     let now = st.snap.time_us
     match id {
         71 | 101 | 171 => .Some(ex),
@@ -451,17 +458,17 @@ pub fn State.num(st: State, id: i32) -> Option<i64> {
         12 => .Some(st.judge_offset_ms.to_i64()),
         121 | 151 => .Some(st.target_ex.to_i64()),
         153 => .Some(if st.target_live { ex - st.target_ex.to_i64() } else { actuon_client.scroll.pace_diff(sc.ex_score(), st.target_ex, sc.passed, st.total_notes) }),
-        423 => .Some(fast),
-        424 => .Some(slow),
-        426 => .Some(count[4] + count[5]),
-        427 => .Some(count[3] + count[4] + count[5]),
+        423 => .Some(timed_side(sc, 0)),
+        424 => .Some(timed_side(sc, 1)),
+        426 => .Some(judged_from(sc, 4, 2)),
+        427 => .Some(judged_from(sc, 3, 3)),
         90 => .Some(st.max_bpm.to_i64()),
         91 => .Some(st.min_bpm.to_i64()),
         160 => .Some(st.bpm.to_i64()),
         96 => .Some(st.playlevel),
         100 => .Some(if n > 0 { (ex * 200000 + n) / (n * 2) } else { 0 }),
-        102 | 155 => .Some(rate / 100),
-        103 | 156 => .Some(rate % 100),
+        102 | 155 => .Some(st.rate_points() / 100),
+        103 | 156 => .Some(st.rate_points() % 100),
         107 => .Some(st.snap.gauge.to_i32_sat().to_i64()),
         407 => .Some((st.snap.gauge * 10.0).to_i32_sat().to_i64() % 10),
         150 | 170 => .Some(st.best_ex.to_i64()),

@@ -19,6 +19,18 @@ test "sounds are decoded to their WAV numbers, and a missing one is counted" {
     }
 }
 
+test "a file under two WAV numbers is decoded once and sounds under both" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
+        let p = Progress.new()
+        let s = load(loaded(false), 48000, actuon_client.mixer.Gains {}, 4, p)?
+        assert p.done.load(.Acquire) == 1 && p.total.load(.Acquire) == 1 && s.failed == 0
+        assert s.wav_us[0] > 0 && s.song.samples[0].data == s.song.samples[1].data
+        let gone = loaded(false)
+        for w in mut gone.wavs { w.path = .Some("gone.wav") }
+        assert load(gone, 48000, actuon_client.mixer.Gains {}, 4, Progress.new())?.failed == 2
+    }
+}
+
 test "an autoplay is mixed up front with room for its last sound" {
     provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks } {
         let l = loaded(true)

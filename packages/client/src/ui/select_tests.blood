@@ -1,0 +1,27 @@
+namespace actuon_client.ui
+
+test "song rows are listed in order and read when the cursor or the wheel reaches them" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("actuon-select")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = actuon_client.db.open_main(dir.path())?
+        defer db.close()
+        for name in ["Charlie", "Alpha", "Bravo"] {
+            db.run("INSERT INTO song(path,folder,sha256,md5,title,artist,level,mode) VALUES(?1,'f',?1,?1,?1,'artist','7',1)", [.Text(name.clone())])?
+        }
+        let a = App { data: "", db }
+        a.sel.shelf = .All
+        a.reload()
+        assert a.sel.rows.len() == 3 && a.sel.rows[2].song.is_none()
+        assert a.sel.song() is .Some(s) && s.title == "Alpha" && a.sel.rows[0].label == "Alpha"
+        a.key_select(KEY_UP)
+        assert a.sel.cursor == 2 && a.sel.song() is .Some(s) && s.title == "Charlie"
+        assert a.sel.rows[1].song.is_none()
+        db.run("INSERT OR REPLACE INTO song(path,folder,sha256,md5,title,level,mode) VALUES('Bravo','f','b','b','Rescanned','7',1)")?
+        a.load_row(1)
+        assert a.sel.rows[1].song is .Some(s) && s.title == "Rescanned" && a.sel.rows[1].label == "Rescanned"
+        a.sel.search = "char"
+        a.reload()
+        assert a.sel.rows.len() == 1 && a.sel.song() is .Some(s) && s.title == "Charlie"
+    }
+}

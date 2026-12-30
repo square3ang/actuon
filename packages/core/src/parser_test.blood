@@ -55,6 +55,20 @@ test "a sorted map keeps order through splits and removals" {
     assert seen == n && m.len == 2000 && m.get(3.0).is_none() && m.get(4.0).is_some()
 }
 
+test "a lookup near any place in a sorted map lands where a full one does" {
+    let m: SortedMap<i64, u32> = SortedMap.new()
+    for i in 0..1200i64 { m.set((i * 7919) % 1200 * 2, 0) }
+    for chunk in 0..m.chunks.len() + 1 {
+        for at in [0u64, 100, 255, 256, 511, 512] {
+            for key in -1..2401i64 {
+                let near = m.lower_near(Pos { chunk, at }, key)
+                let full = m.lower(key)
+                assert near.chunk == full.chunk && near.at == full.at
+            }
+        }
+    }
+}
+
 test "a measure crowded with LNs parses, and notes inside any LN are dropped" {
     let c = bms("#BPM 120\n#WAV01 a.wav\n#00151:${"010100".repeat(5000)}\n")?
     assert c.total_notes == 5000

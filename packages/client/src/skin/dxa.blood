@@ -83,7 +83,7 @@ fn name_at(table: [u8], at: u64) -> str fails { BadArchive } {
 
 /// UTF-8 where it is valid, or Shift-JIS, as LR2's own files are.
 pub fn legacy_text(bytes: [u8]) -> str {
-    actuon_core.decode_text(bytes, if bytes.is_valid_utf8() { .Utf8 } else { .Sjis })
+    try { std.text.from_utf8_slice(if bytes.starts_with(b"\xef\xbb\xbf") { bytes[3..] } else { bytes })? } catch { std.Malformed { .. } => actuon_core.decode_text(bytes, .Sjis) }
 }
 
 /// DXArchive::Decode, with every read and copy bounded.

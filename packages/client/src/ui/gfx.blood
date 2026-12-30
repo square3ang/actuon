@@ -201,6 +201,14 @@ fn turned(x: f32, y: f32, u: f32, v: f32, dst: actuon_client.skin.Rect, o: actuo
 }
 
 const PER_CORNER: u64 = 9
+/// Sine and cosine at each point of a rounded corner.
+const QUARTER: [(f32, f32); 9] = quarter()
+
+fn quarter() -> [(f32, f32); 9] {
+    let out = [(0.0f32, 0.0f32); 9]
+    for i in 0..PER_CORNER { out[i] = std.f32.sin_cos(std.f32.HALF_PI * i.to_f32() / (PER_CORNER - 1).to_f32()) }
+    out
+}
 
 /// A rounded box's edge, clockwise from the bottom right.
 fn rim(x: f32, y: f32, w: f32, h: f32, radius: f32, inset: f32, c: actuon_client.skin.Color) -> Vec<Vertex> {
@@ -208,7 +216,7 @@ fn rim(x: f32, y: f32, w: f32, h: f32, radius: f32, inset: f32, c: actuon_client
     let out = Vec.with_capacity<Vertex>(4 * PER_CORNER)
     for side in 0..4u64 {
         for i in 0..PER_CORNER {
-            let (sn, cs) = std.f32.sin_cos(std.f32.HALF_PI * i.to_f32() / (PER_CORNER - 1).to_f32())
+            let (sn, cs) = QUARTER[i]
             let dx = inset + r * (1.0 - cs)
             let dy = inset + r * (1.0 - sn)
             out.push(match side {

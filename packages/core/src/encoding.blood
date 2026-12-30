@@ -57,6 +57,10 @@ pub fn detect_encoding(bytes: [u8]) -> Encoding {
 }
 
 fn repair_utf8(src: [u8], mut out: std.bytes.Bytes) {
+    if std.bytes.is_valid_utf8(src) {
+        out.push_bytes(src)
+        return
+    }
     let i: u64 = 0
     while i < src.len() {
         let n = std.bytes.utf8_step(src, i) ?? 0

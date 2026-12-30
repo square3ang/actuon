@@ -362,6 +362,15 @@ pub fn Session.resume(mut s: Session) {
     s.paused_at = .None
 }
 
+/// Takes what is drawn of `live`, which this is a copy of.
+pub fn Session.follow(mut s: Session, live: Session) {
+    s.snap = live.snap
+    let _ = std.slice.copy_from(mut s.sim.state, live.sim.state)
+}
+
+/// Pads only come through the main loop, even where keys come straight from the kernel.
+pub fn Session.uses_pad(s: Session) -> bool { s.bindings.view_of()[actuon_client.input.JOY_BASE.to_u64()..].any({ b => b.is_some() }) }
+
 pub fn Session.note_states(s: Session) -> [u8] from { s } { s.sim.state }
 
 pub fn Session.can_skip(s: Session) -> bool { s.params.practice is .None && s.snap.time_us > s.chart.last_note_us + 1_000_000 }

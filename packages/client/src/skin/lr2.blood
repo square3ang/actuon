@@ -78,8 +78,8 @@ fn int(s: str) -> i32 {
     let acc: i64 = 0
     let neg = false
     let digits: u32 = 0
-    for i in 0..s.len() {
-        let c = s.byte(i)
+    let b: [u8] = s
+    for c in b {
         // LR2 reads "781.5" as 781.
         if c == '.' { break }
         if c == '-' && digits == 0 && !neg {
@@ -92,11 +92,7 @@ fn int(s: str) -> i32 {
     actuon_client.skin.skin_value(if neg { 0 - acc } else { acc })
 }
 
-fn fields(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for f in std.text.trim_end(line).split(",") { out.push(f.clone()) }
-    out
-}
+fn fields(line: str) -> Vec<str> { std.text.trim_end(line).split(",") }
 
 fn values(f: [str]) -> [i32; 24] {
     let v = [0i32; 24]

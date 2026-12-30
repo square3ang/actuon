@@ -14,8 +14,8 @@ to more, and drops a body that takes longer than 150 seconds, so slow clients wo
 upload can be 32 MiB, a 16 MiB chart and a 16 MiB replay, so let the proxy take that much (`client_max_body_size 32m`).
 
 Registration allows 10 accounts a day per client address, and login 10 tries a minute per address and name. Each account
-can hold 50,000 unverified claims, and a chart must parse with notes. Two checks run at once, one per player, and four password hashes: the next gets a 503 until
-one ends. A chart longer than an hour, or a replay that runs ten minutes past its chart, is refused, so no check
+can hold 50,000 unverified claims, and a chart must parse with notes. Two checks run at once, one per player, and four password hashes. A check from another player
+waits up to half a second for a place and then gets a 503. A second check from the same player, or a fifth hash, gets one at once. A chart longer than an hour, or a replay that runs ten minutes past its chart, is refused, so no check
 runs long. A name is 1 to 32 letters, digits, spaces inside, or `_ - . /`. Each check runs in a child process with a 1 GiB address space limit, a 30 s CPU limit and no way to open files.
 A PMS score is refused when reading the chart as BMS finds more notes, because PMS parsing drops channels it has no lane for.
 
@@ -29,6 +29,9 @@ blood build actuon_server.main --release -o actuon-ir
 
 Run one instance on a local disk: WAL does not work over a network filesystem, and rooms live in the process. Login and
 registration attempts are counted in the database, so a restart keeps them. A database from an older server opens as it is.
+
+Rankings read their player counts from the `lamp` table, which triggers keep in step with `score` and `claim`. They follow rows
+added or deleted by hand and a changed `clear`, but not a changed `user` or `sha256`: delete the row and insert it again instead.
 
 To install or update it on a Linux host over SSH, fill in `server/.env` from `server/.env.example`, then run
 `server/deploy.sh root@HOST` from Linux with Blood, Zig, curl, sha256sum, bsdtar, tar, file and SSH.

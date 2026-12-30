@@ -67,6 +67,10 @@ fn Trash.new() -> Trash { Trash { songs: Vec.with_capacity(16), sounds: Vec.with
 @derive(Copy)
 struct Voice { wav: i32 = -1, pos: u64 = 0, end: u64 = 0, delay: u64 = 0, gain: f32 = 1.0 }
 
+/// What one voice adds to a mix: `frames` of `wav` from `pos`, `at` frames in.
+@derive(Copy)
+struct Stroke { at: u64, wav: u64, pos: u64, frames: u64, gain: f32 }
+
 /// Keeps playing while the song is paused, and never touches the song clock.
 @derive(Copy)
 struct UiVoice { id: u64 = NO_SOUND, pos: u64 = 0, repeat: bool = false, stopping: bool = false, gain: f32 = 0.0, target: f32 = 0.0 }
@@ -77,6 +81,8 @@ pub struct Mixer {
     sched_pos: u64 = 0
     /// The live ones, in no order.
     voices: Vec<Voice>
+    /// Of the last `advance`; never more than there are voices.
+    strokes: Vec<Stroke>
     ui_sounds: Vec<Vec<f32>>
     ui_dropped: Vec<bool>
     ui_voices: [UiVoice; 11] = [UiVoice {}; 11]
@@ -100,6 +106,7 @@ pub fn Mixer.new(rate: u32) -> Mixer {
     Mixer {
         rate,
         voices: Vec.with_capacity(MAX_VOICES),
+        strokes: Vec.with_capacity(MAX_VOICES),
         ui_sounds: Vec.from_fn(UI_SOUNDS, { _ => [] }),
         ui_dropped: Vec.filled(UI_SOUNDS, false),
         trash: Trash.new(),
@@ -209,7 +216,17 @@ fn Mixer.mix_song(mut m: Mixer, frames: u64, gains: Gains) {
 
 /// Adds the song's next frames to `dst` and moves past them.
 fn Mixer.mix_song_into(mut m: Mixer, mut dst: [f32], gains: Gains) {
-    let frames = dst.len() / 2
+    m.advance(dst.len() / 2, gains)
+    for s in m.strokes { s.add_to(mut dst, m.song.samples) }
+}
+
+fn Stroke.add_to(s: Stroke, mut dst: [f32], samples: [actuon_client.decode.Sample]) {
+    mix_add(mut dst[s.at * 2..(s.at + s.frames) * 2], samples[s.wav].data.view_of()[s.pos * 2..(s.pos + s.frames) * 2], s.gain)
+}
+
+/// Moves the song on, leaving what its voices play on the way in `strokes`.
+fn Mixer.advance(mut m: Mixer, frames: u64, gains: Gains) {
+    m.strokes.clear()
     let end = m.frame + frames.to_i64()
     while m.sched_pos < m.song.schedule.len() && m.song.schedule[m.sched_pos].frame < end {
         let s = m.song.schedule[m.sched_pos]
@@ -221,7 +238,7 @@ fn Mixer.mix_song_into(mut m: Mixer, mut dst: [f32], gains: Gains) {
         let v = m.voices[i]
         let skip = std.num.min(v.delay, frames)
         let n = std.num.min(frames - skip, v.end - v.pos)
-        if n > 0 { mix_add(mut dst[skip * 2..(skip + n) * 2], m.song.samples[v.wav.to_u64()].data.view_of()[v.pos * 2..(v.pos + n) * 2], v.gain * gains.master) }
+        if n > 0 { m.strokes.push(Stroke { at: skip, wav: v.wav.to_u64(), pos: v.pos, frames: n, gain: v.gain * gains.master }) }
         if v.pos + n >= v.end {
             let last = m.voices.len() - 1
             m.voices[i] = m.voices[last]
@@ -309,25 +326,33 @@ fn Mixer.steer(mut m: Mixer, err_us: i64, frames: u64) {
 /// About 23 minutes of stereo at 48 kHz.
 const MAX_PREMIX_FRAMES: i64 = 67_108_864
 const POST_US: i64 = 3_000_000
+const PREMIX_PART: u64 = 65_536
 
 /// For autoplay: a dense chart overruns the live mixer, so every sound is rendered up front into one extra sample, replayed in chunks that each restart its voice where the last left off.
 /// False when the song is too long to hold mixed, which leaves `song` to the live mixer. Start the session with `premixed` as answered.
-pub fn premix(mut song: Song, rate: u32, last_time_us: i64, key_gain: f32, bg_gain: f32) -> bool {
+pub fn premix(mut song: Song, rate: u32, last_time_us: i64, key_gain: f32, bg_gain: f32) -> bool needs { std.tasks.Tasks } {
     let frames = std.num.max(us_to_frames(last_time_us.saturating_add(POST_US), rate), 1)
     if frames > MAX_PREMIX_FRAMES { return false }
     let m = Mixer.new(rate)
     m.song = std.mem.replace(mut song, Song {})
-    let out: Vec<f32> = Vec.filled(frames.to_u64() * 2, 0.0f32)
+    // The voices are walked once in order, then parts of the song are mixed at the same time with each frame's strokes in that order.
+    let strokes: Vec<Stroke> = []
+    let calls: Vec<Call> = []
     while m.frame < frames {
         // A sound retriggered within one call would overwrite its earlier start, so each call stops at the next sound.
         let to = std.num.min(m.frame + FEED_MAX.to_i64(), frames)
         let k = m.sched_pos
         while k < m.song.schedule.len() && m.song.schedule[k].frame <= m.frame { k += 1 }
         if k < m.song.schedule.len() { to = std.num.min(to, m.song.schedule[k].frame) }
-        let part = out.slice_mut(m.frame.to_u64() * 2, to.to_u64() * 2)
-        m.mix_song_into(mut part, Gains { key: key_gain, bg: bg_gain })
+        let from = m.frame.to_u64()
+        calls.push(Call { frame: from, stroke: strokes.len() })
+        m.advance((to - m.frame).to_u64(), Gains { key: key_gain, bg: bg_gain })
+        for s in m.strokes { strokes.push(Stroke { at: from + s.at, ..s }) }
     }
     song.samples = std.mem.replace(mut m.song.samples, [])
+    let out: Vec<f32> = Vec.filled(frames.to_u64() * 2, 0.0f32)
+    let samples = song.samples.view_of()
+    std.tasks.par_for_chunks_mut(mut out, PREMIX_PART * 2) { k, mut part => mix_part(mut part, k * PREMIX_PART, calls, strokes, samples) }
     let wav = song.samples.len().to_i32()
     song.samples.push(actuon_client.decode.Sample { data: move out })
     // A seek lands at most this late into the sound.
@@ -338,6 +363,23 @@ pub fn premix(mut song: Song, rate: u32, last_time_us: i64, key_gain: f32, bg_ga
         at += chunk.to_i64()
     }
     true
+}
+
+/// A step of the premix: the song frame it began at and its first stroke.
+@derive(Copy)
+struct Call { frame: u64, stroke: u64 }
+
+/// `part` is the song from frame `from`.
+fn mix_part(mut part: [f32], from: u64, calls: [Call], strokes: [Stroke], samples: [actuon_client.decode.Sample]) {
+    let to = from + part.len() / 2
+    let first = calls[std.slice.partition_point(calls, { c => c.frame <= from }) - 1].stroke
+    let after = std.slice.partition_point(calls, { c => c.frame < to })
+    let last = if after < calls.len() { calls[after].stroke } else { strokes.len() }
+    for s in strokes[first..last] {
+        let lo = std.num.max(s.at, from)
+        let hi = std.num.min(s.at + s.frames, to)
+        if lo < hi { Stroke { at: lo - from, pos: s.pos + lo - s.at, frames: hi - lo, ..s }.add_to(mut part, samples) }
+    }
 }
 
 /// Stretches `song` over `out` with ends aligned, so buffers join without resampler state.

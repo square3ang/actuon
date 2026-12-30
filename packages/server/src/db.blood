@@ -54,6 +54,40 @@ CREATE VIEW best AS
     WHERE NOT EXISTS (SELECT 1 FROM score s WHERE s.user=c.user AND s.sha256=c.sha256);
 "#
 
+/// Players per lamp of each chart, so a ranking need not count every row. Triggers, so it also holds when an older server or an admin's shell writes.
+const LAMPS: str = r#"
+CREATE TABLE lamp(sha256 TEXT NOT NULL, verified INTEGER NOT NULL, clear INTEGER NOT NULL, players INTEGER NOT NULL,
+  PRIMARY KEY(sha256, verified, clear)) WITHOUT ROWID;
+INSERT INTO lamp SELECT sha256,verified,clear,COUNT(*) FROM best GROUP BY sha256,verified,clear;
+CREATE TRIGGER score_added AFTER INSERT ON score BEGIN
+  INSERT INTO lamp VALUES(NEW.sha256,1,NEW.clear,1) ON CONFLICT(sha256,verified,clear) DO UPDATE SET players=players+1;
+  UPDATE lamp SET players=players-1 WHERE sha256=NEW.sha256 AND verified=0
+    AND clear=(SELECT clear FROM claim WHERE user=NEW.user AND sha256=NEW.sha256);
+END;
+CREATE TRIGGER score_removed AFTER DELETE ON score BEGIN
+  UPDATE lamp SET players=players-1 WHERE sha256=OLD.sha256 AND verified=1 AND clear=OLD.clear;
+  INSERT INTO lamp SELECT sha256,0,clear,1 FROM claim WHERE user=OLD.user AND sha256=OLD.sha256
+    ON CONFLICT(sha256,verified,clear) DO UPDATE SET players=players+1;
+END;
+CREATE TRIGGER score_raised AFTER UPDATE OF clear ON score WHEN NEW.clear<>OLD.clear BEGIN
+  UPDATE lamp SET players=players-1 WHERE sha256=OLD.sha256 AND verified=1 AND clear=OLD.clear;
+  INSERT INTO lamp VALUES(NEW.sha256,1,NEW.clear,1) ON CONFLICT(sha256,verified,clear) DO UPDATE SET players=players+1;
+END;
+CREATE TRIGGER claim_added AFTER INSERT ON claim
+  WHEN NOT EXISTS (SELECT 1 FROM score WHERE user=NEW.user AND sha256=NEW.sha256) BEGIN
+  INSERT INTO lamp VALUES(NEW.sha256,0,NEW.clear,1) ON CONFLICT(sha256,verified,clear) DO UPDATE SET players=players+1;
+END;
+CREATE TRIGGER claim_removed AFTER DELETE ON claim
+  WHEN NOT EXISTS (SELECT 1 FROM score WHERE user=OLD.user AND sha256=OLD.sha256) BEGIN
+  UPDATE lamp SET players=players-1 WHERE sha256=OLD.sha256 AND verified=0 AND clear=OLD.clear;
+END;
+CREATE TRIGGER claim_raised AFTER UPDATE OF clear ON claim
+  WHEN NEW.clear<>OLD.clear AND NOT EXISTS (SELECT 1 FROM score WHERE user=NEW.user AND sha256=NEW.sha256) BEGIN
+  UPDATE lamp SET players=players-1 WHERE sha256=OLD.sha256 AND verified=0 AND clear=OLD.clear;
+  INSERT INTO lamp VALUES(NEW.sha256,0,NEW.clear,1) ON CONFLICT(sha256,verified,clear) DO UPDATE SET players=players+1;
+END;
+"#
+
 @derive(Copy, std.Eq, std.Show)
 struct DbError { code: i32 }
 
@@ -182,6 +216,11 @@ fn initialize(db: Db) needs { Sqlite } fails { DbError } {
     for old in ["format", "owner", "size"] {
         if has_chart_column(db, old)? { db.exec("ALTER TABLE chart DROP COLUMN $old")? }
     }
+    // Looked up under the write lock, so of two servers starting together only one builds it.
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer db.rollback()
+    if db.find_int("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lamp'", [])?.is_none() { db.exec(LAMPS)? }
+    db.exec("COMMIT")?
 }
 
 fn has_chart_column(db: Db, name: str) -> bool needs { Sqlite } fails { DbError } {

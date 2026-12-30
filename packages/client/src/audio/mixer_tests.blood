@@ -162,25 +162,46 @@ test "stopping a sound leaves the others, and loud mixes are clipped softly" {
 }
 
 test "autoplay is premixed at exact frames with live retrigger rules, unless the song is too long" {
-    let b: Vec<f32> = []
-    for i in 0..2000 {
-        let i: u64 = i
-        b.push((i / 2 + 1).to_f32())
+    provide { std.tasks.PoolTasks } {
+        let b: Vec<f32> = []
+        for i in 0..2000 {
+            let i: u64 = i
+            b.push((i / 2 + 1).to_f32())
+        }
+        // At 1000 Hz: BGM at 2000, a key at 2000 and again at 2125, inside one live buffer.
+        let song = Song {
+            samples: [sound(Vec.filled(2000, 0.25f32)), sound(b)],
+            schedule: [Sched { frame: 2000, wav: 0 }, Sched { frame: 2000, wav: 1, key: true }, Sched { frame: 2125, wav: 1, key: true }],
+        }
+        assert !premix(mut song, 1000, 100000000000, 1.0, 1.0)
+        assert song.samples.len() == 2 && song.schedule.len() == 3
+        assert premix(mut song, 1000, 2500000, 1.0, 1.0)
+        assert song.samples.len() == 3
+        assert song.schedule[3] == Sched { frame: 150, wav: 2, start: 150, len: 50, premixed: true }
+        let mix = song.samples[2].data.clone()
+        assert mix[1999 * 2] == 0.0
+        assert mix[2000 * 2] == 1.25
+        assert mix[2124 * 2] == 125.25
+        // The second key cuts the first, as live play does.
+        assert mix[2125 * 2] == 1.25
     }
-    // At 1000 Hz: BGM at 2000, a key at 2000 and again at 2125, inside one live buffer.
-    let song = Song {
-        samples: [sound(Vec.filled(2000, 0.25f32)), sound(b)],
-        schedule: [Sched { frame: 2000, wav: 0 }, Sched { frame: 2000, wav: 1, key: true }, Sched { frame: 2125, wav: 1, key: true }],
+}
+
+test "a premix longer than one part equals the mixer run straight through" {
+    provide { std.tasks.PoolTasks } {
+        let samples: Vec<actuon_client.decode.Sample> = Vec.from_fn(40, { w => sound(Vec.from_fn(20000 + w * 3000, { i => ((i * 31 + w * 17) % 997).to_f32() / 991.0 })) })
+        let schedule: Vec<Sched> = Vec.from_fn(900, { i => Sched { frame: (i * 230).to_i64(), wav: (i * 7 % 40).to_i32(), start: (i % 5 * 100).to_u32(), len: if i % 3 == 0 { 5001 } else { 0 }, key: i % 2 == 0 } })
+        let song = Song { samples, schedule }
+        let m = playing(48000, song.samples, song.schedule)
+        let whole: Vec<f32> = Vec.filled(210000 * 2, 0.0f32)
+        for i in 0..210000 / 230 {
+            let part = whole.slice_mut(i * 460, (i + 1) * 460)
+            m.mix_song_into(mut part, Gains { key: 0.7, bg: 0.3 })
+        }
+        assert premix(mut song, 48000, 1500000, 0.7, 0.3)
+        let mix = song.samples[40].data
+        assert mix.len() / 2 > PREMIX_PART * 3
+        // The premix runs on from the last sound in longer steps, which adds the voices in another order.
+        assert mix.view_of()[..206770 * 2] == whole.view_of()[..206770 * 2]
     }
-    assert !premix(mut song, 1000, 100000000000, 1.0, 1.0)
-    assert song.samples.len() == 2 && song.schedule.len() == 3
-    assert premix(mut song, 1000, 2500000, 1.0, 1.0)
-    assert song.samples.len() == 3
-    assert song.schedule[3] == Sched { frame: 150, wav: 2, start: 150, len: 50, premixed: true }
-    let mix = song.samples[2].data.clone()
-    assert mix[1999 * 2] == 0.0
-    assert mix[2000 * 2] == 1.25
-    assert mix[2124 * 2] == 125.25
-    // The second key cuts the first, as live play does.
-    assert mix[2125 * 2] == 1.25
 }

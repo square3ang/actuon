@@ -31,3 +31,38 @@ test "values go through a statement and back" {
         assert (try db.exec("nonsense")) is .Err(_)
     }
 }
+
+/// How many lamp counts differ from what the rows say.
+fn wrong_lamps(db: Db) -> i64 needs { Sqlite } fails { DbError } {
+    let counted = "SELECT sha256,verified,clear,COUNT(*) FROM best GROUP BY sha256,verified,clear"
+    let held = "SELECT sha256,verified,clear,players FROM lamp WHERE players<>0"
+    db.count("SELECT (SELECT COUNT(*) FROM ($counted EXCEPT $held)) + (SELECT COUNT(*) FROM ($held EXCEPT $counted))", [])?
+}
+
+test "lamp counts start from the rows of an older database and follow every write" {
+    provide { Sqlite } {
+        let db = Db.open(":memory:")?
+        defer db.close()
+        db.exec(SCHEMA)?
+        db.exec("INSERT INTO score VALUES(1,'a',5,9,9,9,9,2,1),(2,'a',5,9,9,9,9,2,1); INSERT INTO claim VALUES(1,'a',7,9,9,9,1),(3,'a',7,9,9,9,1)")?
+        initialize(db)?
+        assert db.count("SELECT players FROM lamp WHERE sha256='a' AND verified=1 AND clear=5", [])? == 2
+        assert db.count("SELECT players FROM lamp WHERE sha256='a' AND verified=0 AND clear=7", [])? == 1
+        for change in [
+            "INSERT INTO claim VALUES(4,'a',3,9,9,9,1)",
+            "INSERT INTO claim VALUES(4,'a',8,9,9,9,1) ON CONFLICT(user,sha256) DO UPDATE SET clear=excluded.clear",
+            "INSERT INTO claim VALUES(2,'a',8,9,9,9,1)",
+            "UPDATE claim SET clear=9 WHERE user=2",
+            "INSERT INTO score VALUES(4,'a',1,9,9,9,9,2,1)",
+            "INSERT INTO score VALUES(4,'a',6,9,9,9,9,2,1) ON CONFLICT(user,sha256) DO UPDATE SET clear=excluded.clear",
+            "DELETE FROM claim WHERE user=1",
+            "DELETE FROM score WHERE user=4",
+            "DELETE FROM score WHERE user=1",
+            "DELETE FROM claim WHERE user=3",
+        ] {
+            db.exec(change)?
+            assert wrong_lamps(db)? == 0
+        }
+        assert db.count("SELECT SUM(players) FROM lamp", [])? == 2
+    }
+}

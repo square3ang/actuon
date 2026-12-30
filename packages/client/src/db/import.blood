@@ -52,13 +52,13 @@ pub fn import_beatoraja(db: Db, path: str) -> ImportStats needs { Access } fails
 
 const LR2_CLEARS: [u8; 7] = [0, 1, 4, 5, 6, 8, 9]
 
-/// The named column's value; `.None` when the file has no such column or it is null.
-fn Stmt.named(st: Stmt, name: str) -> Option<i64> needs { Access } {
-    let at = st.column(name)?
+/// `.None` when the file has no such column or it is null.
+fn Stmt.at(st: Stmt, column: Option<i32>) -> Option<i64> needs { Access } {
+    let at = column?
     if st.is_null(at) { .None } else { .Some(st.int(at)) }
 }
 
-fn Stmt.named_count(st: Stmt, name: str) -> u32 needs { Access } { to_count(st.named(name) ?? 0) }
+fn Stmt.count_at(st: Stmt, column: Option<i32>) -> u32 needs { Access } { to_count(st.at(column) ?? 0) }
 
 /// LR2 keys scores by MD5, so unscanned charts are skipped, as in ScoreDataImporter.
 pub fn import_lr2(db: Db, path: str) -> ImportStats needs { Access } fails { DbError } {
@@ -71,6 +71,16 @@ pub fn import_lr2(db: Db, path: str) -> ImportStats needs { Access } fails { DbE
     let writer = ScoreWriter.open(db)?
     defer writer.close()
     let hash_at = st.column("hash")
+    let perfect_at = st.column("perfect")
+    let great_at = st.column("great")
+    let clear_at = st.column("clear")
+    let good_at = st.column("good")
+    let bad_at = st.column("bad")
+    let poor_at = st.column("poor")
+    let maxcombo_at = st.column("maxcombo")
+    let minbp_at = st.column("minbp")
+    let playcount_at = st.column("playcount")
+    let clearcount_at = st.column("clearcount")
     let stats = ImportStats {}
     db.begin()?
     errdefer db.rollback()
@@ -80,17 +90,17 @@ pub fn import_lr2(db: Db, path: str) -> ImportStats needs { Access } fails { DbE
             stats.skipped += 1
             continue
         }
-        let pg = st.named_count("perfect")
-        let gr = st.named_count("great")
+        let pg = st.count_at(perfect_at)
+        let gr = st.count_at(great_at)
         writer.write(ScoreIn {
             sha256: look.text(0),
-            clear: LR2_CLEARS[clamp_i64(st.named("clear") ?? 0, 0, 6).to_u64()],
+            clear: LR2_CLEARS[clamp_i64(st.at(clear_at) ?? 0, 0, 6).to_u64()],
             ex: ex_of(pg.to_i64(), gr.to_i64()),
-            counts: [pg, gr, st.named_count("good"), st.named_count("bad"), st.named_count("poor"), 0],
-            max_combo: st.named_count("maxcombo"),
-            miss: clamp_bp(st.named("minbp")),
-            played: st.named_count("playcount"),
-            cleared: st.named_count("clearcount"),
+            counts: [pg, gr, st.count_at(good_at), st.count_at(bad_at), st.count_at(poor_at), 0],
+            max_combo: st.count_at(maxcombo_at),
+            miss: clamp_bp(st.at(minbp_at)),
+            played: st.count_at(playcount_at),
+            cleared: st.count_at(clearcount_at),
             date: 0,
             source: "LR2",
         })?

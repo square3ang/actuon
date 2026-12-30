@@ -126,6 +126,47 @@ test "a request sends its headers, keeps to its limit, and does not follow a red
     }
 }
 
+/// Closes each connection after two answers, and stops after `count`. Returns each one's connection number and head.
+fn answer_kept(listener: std.os.Fd, count: u64) -> Vec<(u64, str)> needs { std.sys.Net } {
+    let heads: Vec<(u64, str)> = []
+    let connection: u64 = 0
+    while heads.len() < count {
+        let peer = std.sys.Net.accept(listener) ?? return heads
+        defer std.sys.Net.close_quiet(move peer)
+        connection += 1
+        for _ in 0..2 {
+            if heads.len() == count { break }
+            let head = read_head(peer) ?? ""
+            if head.is_empty() { break }
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") ?? ()
+            heads.push((connection, head))
+        }
+    }
+    heads
+}
+
+test "requests share a connection but no headers, and a checked request never gets an unchecked connection" {
+    provide { std.sys.Host, actuon_client.web.Curl, actuon_client.fs.Libc, std.tasks.PoolTasks } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let (checked, heads) = scope {
+            let server = fork { answer_kept(listener, 3) }
+            let _ = try send(http.ClientRequest.new(.Post, "$base/a").with_bearer("t") ?? http.ClientRequest.get(""))
+            let _ = try send(http.ClientRequest.get("$base/b"))
+            let checked = result_of(try get_public("$base/c", "https://example.com/t"))
+            let _ = try send(http.ClientRequest.get("$base/d"))
+            (checked, std.tasks.Task.join_ok(move server))
+        }
+        assert checked == "${Error.PrivateAddress}"
+        // The server closed the kept connection, so the last request opens another.
+        assert heads.len() == 3 && heads[0].0 == 1 && heads[1].0 == 1 && heads[2].0 == 2
+        assert heads[0].1.starts_with("POST /a ") && std.text.lower(heads[0].1).contains("authorization: bearer t\r\n")
+        assert heads[1].1.starts_with("GET /b ") && !std.text.lower(heads[1].1).contains("authorization")
+        assert heads[2].1.starts_with("GET /d ")
+    }
+}
+
 /// One WebSocket peer: it pings, echoes one message, and returns the opcodes it got.
 fn echo(listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
     let seen: Vec<u8> = []

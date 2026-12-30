@@ -5,13 +5,28 @@
 // Included, not listed in package.blood: a listed source has to be inside its package.
 #include "../../../../third_party/impl.c"
 
-typedef float StereoPair __attribute__((vector_size(16)));
+// Four stereo frames, and each frame's pair moved as one double.
+typedef float Frames __attribute__((vector_size(32)));
+typedef double Pairs __attribute__((vector_size(32)));
 
 void actuon_resample(const float *src, uint64_t frames, uint32_t ch, double ratio, float *out, uint64_t count) {
     const uint64_t r = ch > 1;
-    for (uint64_t i = 0; i < count; i += 2) {
-        StereoPair x[4], t;
-        for (unsigned j = 0; j < 2; j++) {
+    for (uint64_t i = 0; i < count; i += 4) {
+        Frames x[4], t;
+        if (ch == 2 && i * ratio >= 1 && (i + 3) * ratio + 3 < frames) {
+            Pairs taps[4];
+            for (unsigned j = 0; j < 4; j++) {
+                double pos = (int64_t)(i + j) * ratio;
+                int64_t p = (int64_t)pos;
+                t[j * 2] = t[j * 2 + 1] = (float)(pos - p);
+                for (unsigned k = 0; k < 4; k++) {
+                    double pair;
+                    memcpy(&pair, src + (p + k - 1) * 2, sizeof pair);
+                    taps[k][j] = pair;
+                }
+            }
+            memcpy(x, taps, sizeof x);
+        } else for (unsigned j = 0; j < 4; j++) {
             double pos = (i + j) * ratio;
             uint64_t p = pos < frames ? (uint64_t)pos : frames - 1;
             t[j * 2] = t[j * 2 + 1] = (float)(pos - p);
@@ -22,11 +37,11 @@ void actuon_resample(const float *src, uint64_t frames, uint32_t ch, double rati
                 x[k][j * 2 + 1] = v[r];
             }
         }
-        StereoPair a = -0.5f * x[0] + 1.5f * x[1] - 1.5f * x[2] + 0.5f * x[3];
-        StereoPair b = x[0] - 2.5f * x[1] + 2.0f * x[2] - 0.5f * x[3];
-        StereoPair c = -0.5f * x[0] + 0.5f * x[2];
-        StereoPair y = ((a * t + b) * t + c) * t + x[1];
-        memcpy(out + 2 * i, &y, i + 1 < count ? sizeof y : 2 * sizeof(float));
+        Frames a = -0.5f * x[0] + 1.5f * x[1] - 1.5f * x[2] + 0.5f * x[3];
+        Frames b = x[0] - 2.5f * x[1] + 2.0f * x[2] - 0.5f * x[3];
+        Frames c = -0.5f * x[0] + 0.5f * x[2];
+        Frames y = ((a * t + b) * t + c) * t + x[1];
+        memcpy(out + 2 * i, &y, (count - i < 4 ? count - i : 4) * 2 * sizeof(float));
     }
 }
 

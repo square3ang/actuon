@@ -1,7 +1,7 @@
 // What every screen shares: the game's state, and what the screens ask the main loop for.
 namespace actuon_client.ui
 
-pub bundle Ui = { std.sys.Clock, Access, Assets,  Videos, Ticks, Window, actuon_client.db.Access, actuon_client.fs.Sdl, actuon_client.skins.Access, actuon_client.alsa.Snd, actuon_client.portaudio.Pa, std.Log }
+pub bundle Ui = { std.sys.Clock, Access, Assets,  Videos, Ticks, Window, actuon_client.db.Access, actuon_client.fs.Sdl, actuon_client.skins.Access, actuon_client.alsa.Snd, actuon_client.portaudio.Pa, std.Log, std.tasks.Tasks }
 
 @derive(Copy, Eq, Show)
 enum Scene { Select, Loading, Play, Result, Settings, Versus }
@@ -132,6 +132,8 @@ struct App {
     select_state: actuon_client.skin.State = actuon_client.skin.State {}
     /// The chart's own images: stagefile, backbmp, banner.
     chart_art: [Option<Texture>; 3] = [.None, .None, .None]
+    /// The loading chart's BGA pictures by #BMP number, until its play takes them.
+    bga_art: Vec<(u64, Texture)> = []
     select_at: u64 = 0
     select_seen: u64 = 0
     select_row: u64 = 0

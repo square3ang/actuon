@@ -24,7 +24,9 @@ pub struct Sample { pub data: Vec<f32> = [] }
 
 pub fn Sample.frames(s: Sample) -> u64 { s.data.len() / 2 }
 
-struct Raw { samples: Vec<f32>, channels: u32, rate: u32 }
+/// What a decode left at the start of its buffer.
+@derive(Copy)
+struct Raw { frames: u64, channels: u32, rate: u32 }
 
 @derive(Copy)
 struct Open { handle: u64, kind: u8, channels: u32, rate: u32, total: u64 }
@@ -65,54 +67,63 @@ fn max_frames(d: Open) -> u64 {
     std.num.min(MAX_RAW_SAMPLES / d.channels.to_u64(), MAX_SECONDS * d.rate.to_u64())
 }
 
-fn decode_raw(bytes: [u8], name: str, cancel: Atomic<bool>) -> Raw needs { Decoders } fails { DecodeError } {
+fn decode_raw(bytes: [u8], name: str, cancel: Atomic<bool>, mut buf: Vec<f32>) -> Raw needs { Decoders } fails { DecodeError } {
     for kind in try_order(bytes, name) {
         if cancel.load(.Relaxed) { fail DecodeError.Canceled }
         let d = open(bytes, kind) ?? continue
         defer Decoders.close(d.handle)
         if d.total > max_frames(d) { fail DecodeError.Undecodable }
-        let samples = read_all(d, cancel)?
-        if !samples.is_empty() { return Raw { samples: move samples, channels: d.channels, rate: d.rate } }
+        let frames = read_all(d, cancel, mut buf)?
+        if frames > 0 { return Raw { frames, channels: d.channels, rate: d.rate } }
     }
     fail DecodeError.Undecodable
 }
 
-fn read_all(d: Open, cancel: Atomic<bool>) -> Vec<f32> needs { Decoders } fails { DecodeError } {
+fn read_all(d: Open, cancel: Atomic<bool>, mut buf: Vec<f32>) -> u64 needs { Decoders } fails { DecodeError } {
     let ch = d.channels.to_u64()
-    let out: Vec<f32> = []
-    let chunk: Vec<f32> = Vec.filled(CHUNK_FRAMES * ch, 0.0)
+    let frames: u64 = 0
     loop {
         if cancel.load(.Relaxed) { fail DecodeError.Canceled }
+        let want = (frames + CHUNK_FRAMES) * ch
+        if buf.len() < want { buf.append_copy(Vec.filled(std.num.max(want, buf.len() * 2) - buf.len(), 0.0f32)) }
+        let chunk = buf.slice_mut(frames * ch, want)
         let got = std.num.min(Decoders.read(d.handle, CHUNK_FRAMES, mut chunk), CHUNK_FRAMES)
-        chunk.truncate(got * ch)
-        out.append_copy(chunk)
-        if out.len() / ch > max_frames(d) { fail DecodeError.Undecodable }
+        frames += got
+        if frames > max_frames(d) { fail DecodeError.Undecodable }
         if got < CHUNK_FRAMES { break }
     }
-    out
+    frames
 }
 
 /// A set `cancel` stops the decode between chunks, so one long song does not hold a backed-out load.
 pub fn decode(bytes: [u8], name: str, out_rate: u32, cancel: Atomic<bool>) -> Sample needs { Decoders } fails { DecodeError } {
-    let raw = decode_raw(bytes, name, cancel)?
-    if raw.channels == 2 && raw.rate == out_rate { return Sample { data: raw.samples } }
-    resample(raw.samples, raw.channels, raw.rate, out_rate)?
+    let buf: Vec<f32> = []
+    decode_with(mut buf, bytes, name, out_rate, cancel)?
+}
+
+/// `buf` only grows and can be used again: fresh memory for every sound costs more than decoding a short one.
+pub fn decode_with(mut buf: Vec<f32>, bytes: [u8], name: str, out_rate: u32, cancel: Atomic<bool>) -> Sample needs { Decoders } fails { DecodeError } {
+    let raw = decode_raw(bytes, name, cancel, mut buf)?
+    let samples = buf.view_of()[..raw.frames * raw.channels.to_u64()]
+    if raw.channels == 2 && raw.rate == out_rate { return Sample { data: samples.to_vec() } }
+    resample(samples, raw.channels, raw.rate, out_rate)?
 }
 
 pub fn decode_span(bytes: [u8], name: str, out_rate: u32, from_us: i64, len_us: i64) -> Sample needs { Decoders } fails { DecodeError } {
-    if read_span(bytes, from_us, len_us)? is .Some(span) {
-        return resample(span.samples, span.channels, span.rate, out_rate)?
+    let buf: Vec<f32> = []
+    if read_span(bytes, from_us, len_us, mut buf)? is .Some(span) {
+        return resample(buf.view_of()[..span.frames * span.channels.to_u64()], span.channels, span.rate, out_rate)?
     }
-    let raw = decode_raw(bytes, name, Atomic.new(false))?
+    let raw = decode_raw(bytes, name, Atomic.new(false), mut buf)?
     let ch = raw.channels.to_u64()
-    let frames = raw.samples.len() / ch
+    let frames = raw.frames
     let from = std.num.min(frames_at(from_us, raw.rate), frames)
     let to = std.num.min(from + frames_at(len_us, raw.rate), frames)
-    resample(raw.samples.view_of()[from * ch..to * ch], raw.channels, raw.rate, out_rate)?
+    resample(buf.view_of()[from * ch..to * ch], raw.channels, raw.rate, out_rate)?
 }
 
 /// `.None` when the format has no cheap seek.
-fn read_span(bytes: [u8], from_us: i64, len_us: i64) -> Option<Raw> needs { Decoders } fails { DecodeError } {
+fn read_span(bytes: [u8], from_us: i64, len_us: i64, mut buf: Vec<f32>) -> Option<Raw> needs { Decoders } fails { DecodeError } {
     let kind: u8 = if is_riff(bytes) { 'w' } else if bytes.starts_with(b"OggS") { 'o' } else if bytes.starts_with(b"fLaC") { 'f' } else { return .None }
     let d = open(bytes, kind)?
     defer Decoders.close(d.handle)
@@ -121,13 +132,11 @@ fn read_span(bytes: [u8], from_us: i64, len_us: i64) -> Option<Raw> needs { Deco
     let ch = d.channels.to_u64()
     let from = std.num.min(frames_at(from_us, d.rate), total)
     let n = std.num.min(frames_at(len_us, d.rate), total - from)
-    if n == 0 { return .Some(Raw { samples: [], channels: d.channels, rate: d.rate }) }
+    if n == 0 { return .Some(Raw { frames: 0, channels: d.channels, rate: d.rate }) }
     if n * ch > MAX_RAW_SAMPLES { fail DecodeError.Undecodable }
     if from > 0 && Decoders.seek(d.handle, from) == 0 { return .None }
-    let out: Vec<f32> = Vec.filled(n * ch, 0.0)
-    let got = std.num.min(Decoders.read(d.handle, n, mut out), n)
-    out.truncate(got * ch)
-    .Some(Raw { samples: move out, channels: d.channels, rate: d.rate })
+    buf = Vec.filled(n * ch, 0.0f32)
+    .Some(Raw { frames: std.num.min(Decoders.read(d.handle, n, mut buf), n), channels: d.channels, rate: d.rate })
 }
 
 fn frames_at(us: i64, rate: u32) -> u64 {

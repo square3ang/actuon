@@ -96,6 +96,8 @@ struct Decoder {
     used: u64 = 0
     points: Vec<TempoPoint> = []
     order: SortedMap<f64, u32>
+    /// Where the last lookup in `order` landed: a line's objects come in order, so the next is close by.
+    near: Pos = Pos { chunk: 0, at: 0 }
     last: u32 = NO_INDEX
     lns: Vec<Ln> = []
     lanes: Vec<SortedMap<f64, (u32, Slot)>>
@@ -626,7 +628,8 @@ fn Decoder.point(mut d: Decoder, section: f64) -> u32 fails { ParseError } {
     if d.last != NO_INDEX && d.points[d.last].section == section { return d.last }
     // Every note, LN, span and sound starts by getting its point, so this one check bounds all the parse holds.
     if !d.unlimited && d.used >= MAX_BYTES { fail .TooBig }
-    let pos = d.order.lower(section)
+    let pos = d.order.lower_near(d.near, section)
+    d.near = pos
     if d.order.at(pos) is .Some(e) && e.0 == section {
         d.last = e.1
         return e.1
@@ -637,7 +640,7 @@ fn Decoder.point(mut d: Decoder, section: f64) -> u32 fails { ParseError } {
     let time = lower.time + lower.stop.to_f64() + 240000000.0 * (section - lower.section) / lower.bpm
     let id = d.points.len().to_u32()
     d.points.push(TempoPoint { section, time, micro: trunc_micro(time), bpm: lower.bpm, scroll: lower.scroll, speed: lower.speed })
-    d.order.set(section, id)
+    d.order.set_at(pos, section, id)
     d.used += std.mem.size_of<TempoPoint>() + std.mem.size_of<(f64, u32)>()
     d.last = id
     id

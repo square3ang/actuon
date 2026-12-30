@@ -43,11 +43,11 @@ pub fn parse_file(path: str, mut room: u64) -> std.json.Value needs { std.sys.Fs
 }
 
 /// The object's list of that name, empty for anything else.
-pub fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> { if v.get_view(key) is .Some(list) { elements(list.to_owned()) } else { [] } }
+pub fn items(v: std.json.Value, key: str) -> Vec<view std.json.Value> from { v } { if v.get_view(key) is .Some(list) { elements(list) } else { [] } }
 
-fn elements(v: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    for i in 0..(if v.is_array() { v.len() } else { 0 }) { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+fn elements(v: std.json.Value) -> Vec<view std.json.Value> from { v } {
+    let out: Vec<view std.json.Value> = []
+    for i in 0..(if v.is_array() { v.len() } else { 0 }) { if v.at_view(i) is .Some(x) { out.push(move x) } }
     out
 }
 
@@ -59,19 +59,19 @@ fn as_int(v: std.json.Value, d: i32) -> i32 {
     if f.is_nan() { d } else { actuon_client.skin.skin_value(std.f64.clamp(f, -2e9, 2e9).to_i64()) }
 }
 
-fn int(v: std.json.Value, key: str, d: i32 = 0) -> i32 { if v.get_view(key) is .Some(x) { as_int(x.to_owned(), d) } else { d } }
+fn int(v: std.json.Value, key: str, d: i32 = 0) -> i32 { if v.get_view(key) is .Some(x) { as_int(x, d) } else { d } }
 
 fn float(v: std.json.Value, key: str, d: i32 = 0) -> f32 { int(v, key, d).to_f32() }
 
 fn truth(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
 
 /// The registry ref of a Lua callback, 0 for none.
-fn callback(v: std.json.Value, key: str) -> i32 { if v.get_view(key) is .Some(x) { int(x.to_owned(), "__fn") } else { 0 } }
+fn callback(v: std.json.Value, key: str) -> i32 { if v.get_view(key) is .Some(x) { int(x, "__fn") } else { 0 } }
 
 /// Skins write ids as text or as whole numbers.
 fn as_id(v: std.json.Value) -> str { v.as_str() ?? (if v.as_i64() is .Some(i) { "$i" } else { "" }) }
 
-fn id_of(v: std.json.Value, key: str = "id") -> str { if v.get_view(key) is .Some(x) { as_id(x.to_owned()) } else { "" } }
+fn id_of(v: std.json.Value, key: str = "id") -> str { if v.get_view(key) is .Some(x) { as_id(x) } else { "" } }
 
 /// The item a property's `def` names, else its first.
 pub fn default_item(p: std.json.Value) -> Option<std.json.Value> {
@@ -79,8 +79,8 @@ pub fn default_item(p: std.json.Value) -> Option<std.json.Value> {
     let first: Option<std.json.Value> = .None
     for it in items(p, "item") {
         if !it.is_object() { continue }
-        if !def.is_empty() && text(it, "name") == def { return .Some(it.clone()) }
-        if first.is_none() { first = .Some(it.clone()) }
+        if !def.is_empty() && text(it, "name") == def { return .Some(it.to_owned()) }
+        if first.is_none() { first = .Some(it.to_owned()) }
     }
     first
 }
@@ -96,35 +96,51 @@ pub fn file_rules(head: std.json.Value) -> Vec<actuon_client.skin_files.FileRule
     out
 }
 
-fn with(v: std.json.Value, key: str, move x: std.json.Value) -> std.json.Value {
-    match v {
+fn with(move v: std.json.Value, key: str, move x: std.json.Value) -> std.json.Value {
+    match move v {
         .Object { keys, values } => {
             let ks: Vec<str> = []
             let vs: Vec<std.json.Value> = []
-            for i in 0..keys.len() {
-                if keys[i] == key { continue }
-                ks.push(keys[i].clone())
-                vs.push(values[i].clone())
+            let i: u64 = 0
+            for one in move (Vec { items: values }) {
+                if keys[i] != key {
+                    ks.push(keys[i].clone())
+                    vs.push(one)
+                }
+                i += 1
             }
             ks.push(key.clone())
             vs.push(x)
             std.json.Value.Object { keys: ks.items, values: vs.items }
         },
-        _ => v.clone(),
+        other => other,
     }
 }
 
-fn picked(v: std.json.Value, key: str, picks: Map<str, str>) -> std.json.Value {
-    if v.get_view(key).is_none() || picks.is_empty() { return v.clone() }
+fn picked(move v: std.json.Value, key: str, picks: Map<str, str>) -> std.json.Value {
+    if v.get_view(key).is_none() || picks.is_empty() { return v }
     let out: Vec<std.json.Value> = []
     for e in items(v, key) {
-        if picks.lookup(text(e, "name")) is .Some(pick) { out.push(with(e, "def", .Str { value: pick })) } else { out.push(e.clone()) }
+        if picks.lookup(text(e, "name")) is .Some(pick) { out.push(with(e.to_owned(), "def", .Str { value: pick })) } else { out.push(e.to_owned()) }
     }
     with(v, key, .List { items: out.items })
 }
 
 /// The loader reads only defaults, so the player's choices are written over them.
-pub fn with_conf(v: std.json.Value, conf: actuon_client.skin_files.Conf) -> std.json.Value { picked(picked(v, "property", conf.property), "filepath", conf.file) }
+pub fn with_conf(move v: std.json.Value, conf: actuon_client.skin_files.Conf) -> std.json.Value { picked(picked(v, "property", conf.property), "filepath", conf.file) }
+
+/// The lists that say what the player can choose, without the rest of a big skin.
+fn choices_of(v: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for key in ["property", "filepath", "offset"] {
+        if v.get_view(key) is .Some(list) {
+            keys.push(key.clone())
+            values.push(list.to_owned())
+        }
+    }
+    .Object { keys: keys.items, values: values.items }
+}
 
 struct Loader {
     skin: actuon_client.skin.Skin
@@ -155,32 +171,34 @@ fn Loader.holds(l: Loader, cond: std.json.Value, depth: u32) -> bool {
 }
 
 /// Settles conditionals and includes.
-fn Loader.expand(mut l: Loader, v: std.json.Value, depth: u32) -> std.json.Value needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
-    if depth > MAX_NESTING { return v.clone() }
-    if v.is_array() {
-        let out: Vec<std.json.Value> = []
-        for x in elements(v) {
-            if x.get_view("if") is .Some(cond) && (x.get_view("value").is_some() || x.get_view("values").is_some()) {
-                if !l.holds(cond.to_owned(), 0) { continue }
-                if x.get_view("value") is .Some(one) { out.push(l.expand(one.to_owned(), depth + 1)?) }
-                for one in items(x, "values") { out.push(l.expand(one, depth + 1)?) }
-            } else if x.get_view("include").is_some() {
-                let got = l.include(text(x, "include"), depth)?
-                if got.is_array() { for one in elements(got) { out.push(one.clone()) } } else { out.push(got) }
-            } else {
-                out.push(l.expand(x, depth + 1)?)
-            }
-        }
-        return .List { items: out.items }
-    }
+fn Loader.expand(mut l: Loader, move v: std.json.Value, depth: u32) -> std.json.Value needs { std.sys.Fs } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+    if depth > MAX_NESTING { return v }
     if v.get_view("include").is_some() { return l.include(text(v, "include"), depth)? }
-    match v {
-        .Object { keys, values } => {
-            let vs: Vec<std.json.Value> = []
-            for i in 0..values.len() { vs.push(l.expand(values[i], depth + 1)?) }
-            std.json.Value.Object { keys: keys.clone(), values: vs.items }
+    match move v {
+        .List { items: list } => {
+            let out: Vec<std.json.Value> = []
+            for x in move (Vec { items: list }) {
+                if x.get_view("if") is .Some(cond) && (x.get_view("value").is_some() || x.get_view("values").is_some()) {
+                    if !l.holds(cond, 0) { continue }
+                    if x.get_view("value") is .Some(one) { out.push(l.expand(one.to_owned(), depth + 1)?) }
+                    for one in items(x, "values") { out.push(l.expand(one.to_owned(), depth + 1)?) }
+                } else if x.get_view("include").is_some() {
+                    match l.include(text(x, "include"), depth)? {
+                        .List { items: got } => for one in move (Vec { items: got }) { out.push(one) },
+                        one => out.push(one),
+                    }
+                } else {
+                    out.push(l.expand(x, depth + 1)?)
+                }
+            }
+            std.json.Value.List { items: out.items }
         },
-        _ => v.clone(),
+        .Object { keys, values } => {
+            let vs = Vec { items: values }
+            for i in 0..vs.len() { vs[i] = l.expand(std.mem.replace(mut vs[i], .Null), depth + 1)? }
+            std.json.Value.Object { keys, values: vs.items }
+        },
+        other => other,
     }
 }
 
@@ -231,8 +249,7 @@ fn Loader.fill(l: Loader, mut out: actuon_client.skin.Object, d: std.json.Value)
     out.center = std.num.clamp(int(d, "center"), 0, 9).to_u64()
     out.stretch = int(d, "stretch", -1)
     if d.get_view("mouseRect") is .Some(mr) && mr.is_object() {
-        let m = mr.to_owned()
-        out.mouse_rect = .Some(actuon_client.skin.Rect { x: float(m, "x"), y: float(m, "y"), w: float(m, "w"), h: float(m, "h") })
+        out.mouse_rect = .Some(actuon_client.skin.Rect { x: float(mr, "x"), y: float(mr, "y"), w: float(mr, "w"), h: float(mr, "h") })
     }
     out.ops = []
     for x in items(d, "op") { if as_int(x, 0) != 0 { out.ops.push(as_int(x, 0)) } }
@@ -257,7 +274,7 @@ fn Loader.fill(l: Loader, mut out: actuon_client.skin.Object, d: std.json.Value)
         keys.push(k)
     }
     let ids = items(d, "offsets")
-    if d.get_view("offset") is .Some(one) { ids.push(one.to_owned()) }
+    if d.get_view("offset") is .Some(one) { ids.push(move one) }
     for id in ids {
         if as_int(id, 0) == actuon_client.skin.OFFSET_LIFT { out.lifted = true }
         if l.offsets.lookup(as_int(id, 0)) is .Some(off) { for key in mut keys { key.shift(off) } }
@@ -308,9 +325,9 @@ fn Loader.build(mut l: Loader, r: std.json.Value) needs { std.sys.Fs, std.sys.St
     }
     l.values(r)
     l.graphs(r)
-    if r.get_view("note") is .Some(n) && n.is_object() { l.notes(n.to_owned()) }
+    if r.get_view("note") is .Some(n) && n.is_object() { l.notes(n) }
     for v in items(r, "judge") { if int(v, "index") == 0 { l.judge(v) } } // 1P only
-    if r.get_view("songlist") is .Some(s) && s.is_object() { l.songlist(s.to_owned()) }
+    if r.get_view("songlist") is .Some(s) && s.is_object() { l.songlist(s) }
     for d in items(r, "destination") {
         let id = id_of(d)
         let o = if id == l.note_id { actuon_client.skin.Object { kind: .Notes } } else if l.protos.lookup(id) is .Some(p) { p } else if l.srcs.lookup(id) is .Some(src) { actuon_client.skin.Object { src } } else { continue }
@@ -354,8 +371,7 @@ fn Loader.values(mut l: Loader, r: std.json.Value) {
 }
 
 fn Loader.graphs(mut l: Loader, r: std.json.Value) {
-    if r.get_view("gauge") is .Some(gv) && gv.is_object() {
-        let g = gv.to_owned()
+    if r.get_view("gauge") is .Some(g) && g.is_object() {
         let nodes: Vec<actuon_client.skin.Src> = []
         for id in items(g, "nodes") { nodes.push(l.src_named(as_id(id))) }
         l.protos.insert(id_of(g), actuon_client.skin.Object { kind: .Gauge, nodes, parts: std.num.min(int(g, "parts", 50), actuon_client.skin.MAX_PARTS) })
@@ -367,7 +383,7 @@ fn Loader.graphs(mut l: Loader, r: std.json.Value) {
     l.protos.insert("-100", actuon_client.skin.Object { kind: .Stagefile })
     for v in items(r, "hiddenCover") { l.protos.insert(id_of(v), l.cover(v, .HiddenCover)) }
     for v in items(r, "liftCover") { l.protos.insert(id_of(v), l.cover(v, .LiftCover)) }
-    if r.get_view("bga") is .Some(b) && b.is_object() { l.protos.insert(id_of(b.to_owned()), actuon_client.skin.Object { kind: .Bga }) }
+    if r.get_view("bga") is .Some(b) && b.is_object() { l.protos.insert(id_of(b), actuon_client.skin.Object { kind: .Bga }) }
 }
 
 fn Loader.cover(l: Loader, v: std.json.Value, kind: actuon_client.skin.Kind) -> actuon_client.skin.Object {
@@ -472,10 +488,10 @@ fn Loader.notes(mut l: Loader, v: std.json.Value) {
     }
 }
 
-/// `head` holds the options: the root itself for a JSON skin, the script's header for a Lua one.
-pub fn build(l: actuon_client.skin.Load, root: std.json.Value, head: std.json.Value) -> actuon_client.skin.Skin needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
+/// `head` holds the options: the root's own for a JSON skin, the script's header for a Lua one.
+pub fn build(l: actuon_client.skin.Load, move root: std.json.Value, head: std.json.Value) -> actuon_client.skin.Skin needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
     if !root.is_object() || !head.is_object() { fail .BadSkin }
-    let picked_head = with_conf(head, l.conf)
+    let picked_head = with_conf(choices_of(head), l.conf)
     let loader = Loader {
         skin: actuon_client.skin.Skin {},
         options: l.options.clone(),
@@ -496,5 +512,6 @@ pub fn build(l: actuon_client.skin.Load, root: std.json.Value, head: std.json.Va
 pub fn load(l: actuon_client.skin.Load) -> actuon_client.skin.Skin needs { std.sys.Fs, std.sys.Stdio } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
     let room = actuon_client.skin_files.MAX_SKIN_BYTES
     let root = parse_file(l.path, mut room)?
-    build(l, root, root)?
+    let head = choices_of(root)
+    build(l, root, head)?
 }

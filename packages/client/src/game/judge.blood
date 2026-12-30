@@ -1,0 +1,97 @@
+// Judges the live play on a task of its own, so a key never waits for a frame to be drawn.
+namespace actuon_client.judge
+
+/// The sim's grid: with no key pressed, nothing changes sooner.
+const STEP_NS: u64 = 1_000_000
+const IDLE_MS: i64 = 5
+
+pub struct Judge {
+    /// One while a chart is played, else none.
+    plays: std.sync.Mutex<Vec<actuon_client.session.Session>>
+    /// A play is open and not paused, so the keys are the judge's to take.
+    live: Atomic<bool>
+    quit: Atomic<bool>
+}
+
+pub fn Judge.new() -> Judge { Judge { plays: std.sync.Mutex.new([]), live: Atomic.new(false), quit: Atomic.new(false) } }
+
+/// `run` ends at its next step.
+pub fn Judge.stop(j: Judge) { j.quit.store(true, .Release) }
+
+/// Once `run` has ended.
+pub fn Judge.close(move j: Judge) {
+    let Judge { plays, .. } = move j
+    let _ = std.sync.Mutex.into_inner(move plays)
+}
+
+/// Once the engine has its song.
+pub fn Judge.open(j: Judge, move s: actuon_client.session.Session) {
+    j.plays.with({ mut plays => plays = [move s] })
+    j.live.store(true, .Release)
+}
+
+/// Ends the judging and hands the play back.
+pub fn Judge.take(j: Judge) -> Option<actuon_client.session.Session> {
+    j.live.store(false, .Release)
+    j.plays.with({ mut plays => (try plays.pop()).ok() })
+}
+
+pub fn Judge.pause(j: Judge, e: actuon_client.engine.Engine, on: bool) needs { std.sys.Clock } {
+    j.plays.with { mut plays =>
+        for s in mut plays {
+            if on {
+                s.pause(e.song_us())
+                e.pause()
+            } else {
+                s.resume()
+                e.start()
+            }
+            j.live.store(!on, .Release)
+        }
+    }
+}
+
+pub fn Judge.seek(j: Judge, e: actuon_client.engine.Engine, us: i64) {
+    // Under the lock, so no step sees the old song time with the new sim.
+    j.plays.with { mut plays =>
+        e.seek(us)
+        for s in mut plays { s.seek(us) }
+    }
+}
+
+/// Brings `shown`, a copy of the play, up to what has been judged.
+pub fn Judge.show(j: Judge, mut shown: actuon_client.session.Session) {
+    j.plays.with { mut plays => for s in plays { shown.follow(s) } }
+}
+
+/// Blocks until `stop`.
+pub fn Judge.run(j: Judge, e: actuon_client.engine.Engine, input: actuon_client.input.Input) needs { std.sys.Clock } {
+    let raw: Vec<actuon_client.input.Raw> = []
+    while !j.quit.load(.Acquire) {
+        // Keys pressed before the song's time is known wait in the queue.
+        if !j.live.load(.Acquire) || !e.clock_ready() {
+            std.sys.Clock.sleep(std.time.millis(IDLE_MS))
+            continue
+        }
+        raw.clear()
+        input.take(mut raw, STEP_NS)
+        // Read before the queue is: the main loop notes it only after handing over what it read.
+        let read_ns = input.sdl_read()
+        input.take(mut raw, 0)
+        for cue in j.step(e, raw, read_ns, input.is_direct()) { e.cue(cue) }
+    }
+}
+
+fn Judge.step(j: Judge, e: actuon_client.engine.Engine, raw: [actuon_client.input.Raw], read_ns: u64, direct: bool) -> Vec<actuon_client.session.Cue> needs { std.sys.Clock } {
+    j.plays.with { mut plays =>
+        let cues: Vec<actuon_client.session.Cue> = []
+        for s in mut plays {
+            if !j.live.load(.Acquire) || !e.clock_ready() { continue }
+            let keys: Vec<actuon_client.session.KeyEvent> = []
+            for r in raw { keys.push(actuon_client.session.KeyEvent { code: r.code, at_us: e.to_song_us(r.mono_ns), down: r.down }) }
+            let read_us: Option<i64> = if direct && !s.uses_pad() { .None } else { .Some(e.to_song_us(read_ns)) }
+            cues = s.step(actuon_client.session.Tick { now_us: e.song_us(), read_us, direct }, keys)
+        }
+        cues
+    }
+}

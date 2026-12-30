@@ -33,35 +33,45 @@ pub fn read_text(path: str, mut room: u64) -> str needs { std.sys.Fs } fails { S
     if text.starts_with("\u{feff}") { text[3..].clone() } else { text }
 }
 
-/// Walks a folder ignoring case, listing each folder once for the whole load.
-pub struct Walk { pub root: str, real_root: Option<str> = .None, dirs: Map<str, Vec<actuon_client.fs.Entry>> = Map.new() }
+/// One folder's listing, its names also by their lower case.
+struct Folder { names: Vec<str> = [], lower: Map<str, u64> = Map.new() }
+
+/// Walks a folder ignoring case, listing each folder and finding each path once for the whole load.
+pub struct Walk { pub root: str, real_root: Option<str> = .None, dirs: Map<str, Folder> = Map.new(), found: Map<str, Option<str>> = Map.new() }
 
 pub fn Walk.new(root: str) -> Walk { Walk { root: root.clone() } }
 
 fn Walk.pick(mut w: Walk, dir: str, seg: str) -> Option<str> needs { std.sys.Fs } {
     if !w.dirs.contains(dir) {
-        let listed = (try actuon_client.fs.list(dir)).ok()?
-        w.dirs.insert(dir.clone(), listed)
-    }
-    let entries = w.dirs.get_view(dir)?
-    let star = (try seg.find("*")).ok()
-    let best: Option<str> = .None
-    for e in entries.view_of() {
-        if star is .Some(at) {
-            let pre = seg[..at]
-            let suf = seg[at + 1..]
-            if e.name.len() < pre.len() + suf.len() || !starts_with_ci(e.name, pre) || !ends_with_ci(e.name, suf) { continue }
-            if best is .Some(b) && e.name >= b { continue }
-            best = .Some(e.name.clone())
-        } else if std.text.eq_ignore_ascii_case(e.name, seg) {
-            return .Some(e.name.clone())
+        let folder = Folder {}
+        for e in (try actuon_client.fs.list(dir)).ok()? {
+            let lower = std.text.ascii_lower_str(e.name)
+            // Of names that differ in case only, the first listed counts.
+            if !folder.lower.contains(lower) { folder.lower.insert(lower, folder.names.len()) }
+            folder.names.push(e.name.clone())
         }
+        w.dirs.insert(dir.clone(), folder)
+    }
+    let folder = w.dirs.get_view(dir)?
+    let .Some(at) = (try seg.find("*")).ok() else { return .Some(folder.names[folder.lower.lookup(std.text.ascii_lower_str(seg))?].clone()) }
+    let best: Option<str> = .None
+    for name in folder.names {
+        if name.len() < seg.len() - 1 || !starts_with_ci(name, seg[..at]) || !ends_with_ci(name, seg[at + 1..]) { continue }
+        if best is .Some(b) && name >= b { continue }
+        best = .Some(name.clone())
     }
     best
 }
 
 /// `.None` unless it exists and stays inside the root, symlinks followed.
 pub fn Walk.find(mut w: Walk, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if w.found.get_view(rel) is .Some(known) { return known.to_owned() }
+    let got = w.look(rel)
+    w.found.insert(rel.clone(), got.clone())
+    got
+}
+
+fn Walk.look(mut w: Walk, rel: str) -> Option<str> needs { std.sys.Fs } {
     let cur = w.root.clone()
     for seg in rel.split("/") {
         if seg.is_empty() { continue }

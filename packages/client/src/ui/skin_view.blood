@@ -17,11 +17,32 @@ fn Media.size(m: Media) -> Option<(f32, f32)> {
     }
 }
 
-fn load_skin_media(mut g: Gfx, path: str) -> Media needs { Access, Videos, std.sys.Fs, std.Log } {
-    if is_video(path) { return load_media(mut g, path) }
-    let bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE)).ok() ?? return .None
-    let image = decode(bytes, MAX_SKIN_IMAGE_PX) ?? return .None
-    if g.texture_from(image.px, image.w, image.h) is .Some(t) { .Image(t) } else { .None }
+/// Decoded together, so a skin of large sheets neither waits for one core nor fills memory.
+const SKIN_BATCH: u64 = 4
+
+/// Puts every picture and movie of `skin` that is not in `skin_art` yet there.
+fn App.load_skin_art(mut a: App, skin: actuon_client.skin.Skin) needs { Ui } {
+    let images: Set<str> = Set.new()
+    for i in skin.images {
+        let .Some(path) = i.path else { continue }
+        if a.skin_art.contains(path) { continue }
+        if is_video(path) { a.skin_art.insert(path.clone(), load_video(mut a.g, path)) } else { let _ = images.insert(path.clone()) }
+    }
+    let paths = images.items_view().to_vec()
+    let at: u64 = 0
+    while at < paths.len() {
+        let batch = paths[at..std.num.min(at + SKIN_BATCH, paths.len())].to_vec()
+        let decoded = std.tasks.for_n_bounded(batch.len(), SKIN_BATCH) { i => read_skin_image(batch[i]) }
+        for i in 0..batch.len() {
+            let tex = if decoded[i] is .Some(image) { a.g.texture_from(image.px, image.w, image.h) } else { Option<Texture>.None }
+            a.skin_art.insert(batch[i].clone(), if tex is .Some(t) { .Image(t) } else { .None })
+        }
+        at += batch.len()
+    }
+}
+
+fn read_skin_image(path: str) -> Option<Pixels> needs { Surfaces, std.sys.Fs } {
+    decode((try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE)).ok()?, MAX_SKIN_IMAGE_PX)
 }
 
 fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_core.Mode, song: actuon_client.lua.Song, preview_root: Option<str> = .None) -> Option<ShownSkin> needs { Ui } {
@@ -37,13 +58,10 @@ fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_c
         std.Log.error("skin load failed: ${from.path}")
         return .None
     }
+    a.load_skin_art(skin)
     let media: Vec<Media> = []
     for i in 0..skin.images.len() {
-        let m: Media = .None
-        if skin.images[i].path is .Some(file) {
-            m = if a.skin_art.lookup(file) is .Some(known) { known } else { load_skin_media(mut a.g, file) }
-            a.skin_art.insert(file.clone(), m)
-        }
+        let m: Media = if skin.images[i].path is .Some(file) { a.skin_art.lookup(file) ?? Media.None } else { .None }
         skin.images[i].size = m.size()
         media.push(m)
     }

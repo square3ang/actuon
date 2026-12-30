@@ -48,3 +48,33 @@ test "only black turns transparent" {
     clear_black(mut px)
     assert px == [0u8, 0, 0, 0, 0, 1, 0, 255]
 }
+
+test "the loader reads only the pictures a chart shows, more of them than wait at once" {
+    provide { std.sys.Host, actuon_client.decode.Decoders, std.tasks.PoolTasks, Surfaces } {
+        let dir = std.test.TempDir.with_prefix("actuon-bga-load")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write(dir.join("a.png")?, std.sys.Fs.read("assets/brand/icon.png")?)?
+        // SDL's first use is not thread-safe; the game gets it over with in SDL_Init.
+        assert read_bga_image(dir.join("a.png")?).is_some()
+        let chart = "#BPM 120\n#WAV01 a.wav\n#BMPZZ a.png\n#00111:01\n"
+        for i in 1..=20u64 { chart = "$chart#BMP${two(i.to_i64())} a.png\n#0${two(i.to_i64())}04:${two(i.to_i64())}\n" }
+        let path = dir.join("bga.bms")?
+        std.sys.write_text(path, chart)?
+        let j = Jobs.new()
+        let seen: Vec<u64> = []
+        scope {
+            let loader = fork { j.load_charts(48000) }
+            let _ = j.loads.try_send(LoadJob {
+                params: actuon_client.session.Params { path },
+                cfg: actuon_client.config.Config {}, gains: actuon_client.mixer.Gains {},
+            })
+            for _ in 0..20u64 { seen.push((j.bga.recv() ?? break).id) }
+            j.loads.close()
+            std.tasks.Task.join_ok(move loader)
+        }
+        seen.sort()
+        assert seen.len() == 20 && seen[0] == 1 && seen[19] == 20
+        assert j.bga.try_recv() is .Err(.Empty)
+        Jobs.close(move j)
+    }
+}

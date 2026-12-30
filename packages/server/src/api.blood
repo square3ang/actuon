@@ -5,6 +5,8 @@ const MAX_OWNER_CLAIMS: i64 = 50_000
 /// Verification and password hashing run outside the DB pool; table rankings stay well below DB_CONNECTIONS.
 const MAX_CHECKS: u64 = 2
 const MAX_HASHES: u64 = 4
+/// A whole room finishes at once and most checks take milliseconds, so waiting here beats the client's one-second retry.
+const CHECK_WAIT_MS: i64 = 500
 /// Needs no sign-in and scans every score on a table's charts, so few may run at once.
 const MAX_TABLE_RANKINGS: u64 = 2
 const MAX_UPLOADS: u64 = 8
@@ -23,7 +25,9 @@ const UNSHADOWED: str = "NOT EXISTS (SELECT 1 FROM score v WHERE v.user=s.user A
 
 struct Ctx {
     db_pool: std.sync.Channel<u64>,
-    checks: std.sync.Mutex<Set<i64>>,
+    checks: std.sync.Semaphore,
+    /// Whose replays are being checked or wait for it.
+    checking: std.sync.Mutex<Set<i64>>,
     hashes: std.sync.Semaphore,
     table_rankings: std.sync.Semaphore,
     uploads: std.sync.Semaphore,
@@ -93,7 +97,8 @@ struct Account { id: i64, pass: str }
 fn Ctx.new() -> Ctx {
     Ctx {
         db_pool: std.sync.Channel.new<u64>(DB_CONNECTIONS),
-        checks: std.sync.Mutex.new(Set.new<i64>()),
+        checks: std.sync.Semaphore.new(MAX_CHECKS),
+        checking: std.sync.Mutex.new(Set.new<i64>()),
         hashes: std.sync.Semaphore.new(MAX_HASHES),
         table_rankings: std.sync.Semaphore.new(MAX_TABLE_RANKINGS),
         uploads: std.sync.Semaphore.new(MAX_UPLOADS),
@@ -106,10 +111,10 @@ fn Ctx.new() -> Ctx {
 }
 
 fn Ctx.close(move ctx: Ctx) {
-    let Ctx { db_pool, checks, hashes: _, table_rankings: _, uploads: _, bodies: _, rooms, online, joins, play_waker } = ctx
+    let Ctx { db_pool, checks: _, checking, hashes: _, table_rankings: _, uploads: _, bodies: _, rooms, online, joins, play_waker } = ctx
     std.sync.Channel.release(move db_pool)
     std.sync.Channel.release(move joins)
-    let _ = std.sync.Mutex.into_inner(move checks)
+    let _ = std.sync.Mutex.into_inner(move checking)
     let _ = std.sync.Mutex.into_inner(move rooms)
     let _ = std.sync.Mutex.into_inner(move online)
     if std.sync.Mutex.into_inner(move play_waker) is .Some(waker) { std.sys.Waker.release(move waker) }
@@ -133,12 +138,20 @@ fn take_place(places: std.sync.Semaphore) fails { ApiError } {
 
 /// 503 for both limits: clients already try that again, and a sync sends replays in parallel.
 fn Ctx.take_check(ctx: Ctx, user: i64) fails { ApiError } {
-    let taken = ctx.checks.with({ mut running => running.len() < MAX_CHECKS && running.insert(user) })
-    if !taken { fail busy() }
+    if !ctx.checking.with({ mut users => users.insert(user) }) { fail busy() }
+    if !ctx.checks.acquire_timeout(1, std.time.millis(CHECK_WAIT_MS)) {
+        ctx.forget_check(user)
+        fail busy()
+    }
 }
 
 fn Ctx.end_check(ctx: Ctx, user: i64) {
-    ctx.checks.with({ mut running => { let _ = running.remove(user) } })
+    ctx.checks.release(1)
+    ctx.forget_check(user)
+}
+
+fn Ctx.forget_check(ctx: Ctx, user: i64) {
+    ctx.checking.with({ mut users => { let _ = users.remove(user) } })
 }
 
 /// Counts the connection before the upgrade, so the limits hold while it is being opened.
@@ -343,14 +356,13 @@ fn user_rank(db: Db, sha: str, user: i64) -> i64 needs { Sqlite } fails { DbErro
         return 1 + count_ahead(db, "score", "", sha, held.0, held.1, user)?
     }
     let .Some(held) = find_ex_date(db, "claim", sha, user)? else { return 0 }
-    let verified = db.count("SELECT COUNT(*) FROM score WHERE sha256=?1", [.Text(sha.clone())])?
+    let verified = db.count("SELECT SUM(players) FROM lamp WHERE sha256=?1 AND verified=1", [.Text(sha.clone())])?
     verified + 1 + count_ahead(db, "claim", " AND $UNSHADOWED", sha, held.0, held.1, user)?
 }
 
 fn count_clears(db: Db, sha: str) -> Counts needs { Sqlite } fails { DbError } {
     let out = Counts { clears: Vec.filled(11, 0i64) }
-    let st = db.prepare("SELECT s.clear, COUNT(*), 1 FROM score s WHERE s.sha256=?1 GROUP BY s.clear
-        UNION ALL SELECT s.clear, COUNT(*), 0 FROM claim s WHERE s.sha256=?1 AND $UNSHADOWED GROUP BY s.clear", [.Text(sha.clone())])?
+    let st = db.prepare("SELECT clear,players,verified FROM lamp WHERE sha256=?1", [.Text(sha.clone())])?
     defer st.finalize()
     while st.next()? {
         let clear = std.num.clamp(st.int(0), 0, 10).to_u64()
@@ -363,10 +375,10 @@ fn count_clears(db: Db, sha: str) -> Counts needs { Sqlite } fails { DbError } {
 }
 
 fn add_ranking_rows(db: Db, mut rows: Vec<RankingRow>, verified: bool, sha: str, me: Option<i64>, limit: i64, offset: i64) needs { Sqlite } fails { DbError } {
-    let source = if verified { "score s JOIN user u ON u.id=s.user WHERE s.sha256=?1" } else {
-        "claim s JOIN user u ON u.id=s.user WHERE s.sha256=?1 AND $UNSHADOWED"
-    }
-    let st = db.prepare("SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.user FROM $source ORDER BY $SCORE_ORDER LIMIT ?2 OFFSET ?3",
+    let source = if verified { "score s WHERE s.sha256=?1" } else { "claim s WHERE s.sha256=?1 AND $UNSHADOWED" }
+    // Cut to the page before the join, so skipped places cost no lookup.
+    let st = db.prepare("SELECT u.name,s.ex,s.clear,s.miss,s.max_combo,s.date,s.user
+        FROM (SELECT * FROM $source ORDER BY $SCORE_ORDER LIMIT ?2 OFFSET ?3) s JOIN user u ON u.id=s.user ORDER BY $SCORE_ORDER",
         [.Text(sha.clone()), .Int(limit), .Int(offset)])?
     defer st.finalize()
     while st.next()? {
@@ -457,7 +469,8 @@ fn store_claims(db: Db, user: i64, claims: Vec<Claim>, now: i64) needs { Sqlite 
     let st = db.prepare("INSERT INTO claim(user,sha256,clear,ex,max_combo,miss,date) VALUES(?1,?2,?3,?4,?5,?6,?7)
         ON CONFLICT(user,sha256) DO UPDATE SET clear=MAX(claim.clear,excluded.clear), ex=MAX(claim.ex,excluded.ex),
           max_combo=MAX(claim.max_combo,excluded.max_combo), miss=MIN(claim.miss,excluded.miss),
-          date=CASE WHEN excluded.ex>claim.ex THEN excluded.date ELSE claim.date END", [])?
+          date=CASE WHEN excluded.ex>claim.ex THEN excluded.date ELSE claim.date END
+          WHERE excluded.clear>claim.clear OR excluded.ex>claim.ex OR excluded.max_combo>claim.max_combo OR excluded.miss<claim.miss", [])?
     defer st.finalize()
     for c in claims {
         st.bind([.Int(user), .Text(c.sha256.clone()), .Int(c.clear.to_i64()), .Int(c.ex.to_i64()), .Int(c.max_combo.to_i64()),
@@ -492,7 +505,7 @@ fn rivals(req: Req, db: Db) -> str needs { Sqlite } fails { ApiError, DbError } 
 fn rival_scores(req: Req, db: Db, sha: str) -> str needs { Sqlite } fails { ApiError, DbError } {
     let user = auth(req, db)?
     let st = db.prepare("SELECT u.name,s.ex,s.clear,s.miss,s.verified FROM best s JOIN user u ON u.id=s.user
-        WHERE s.sha256=?1 AND (s.user=?2 OR s.user IN (SELECT rival FROM rival WHERE user=?2)) $RANK_ORDER", [.Text(sha.clone()), .Int(user)])?
+        WHERE s.sha256=?1 AND s.user IN (SELECT ?2 UNION ALL SELECT rival FROM rival WHERE user=?2) $RANK_ORDER", [.Text(sha.clone()), .Int(user)])?
     defer st.finalize()
     let scores: Vec<RivalScoreRow> = []
     while st.next()? {
@@ -506,14 +519,16 @@ fn tally_table(db: Db, charts: Vec<str>) -> Vec<Tally> needs { Sqlite } fails { 
     // Summed here, not in SQL, to avoid a temporary B-tree over every score.
     let st = db.prepare("SELECT s.user,s.ex,s.clear FROM score s WHERE s.sha256 IN (SELECT value FROM json_each(?1))", [.Text(std.json.encode(charts))])?
     defer st.finalize()
-    let tallies = Map.new<i64, Tally>()
+    // By user id: ids count up from 1, so this holds little more than one entry a player.
+    let tallies: Vec<Tally> = []
     while st.next()? {
-        let user = st.int(0)
-        let t = tallies.lookup(user) ?? Tally { user }
-        let cleared: i64 = if st.int(2) >= EASY_CLEAR { 1 } else { 0 }
-        tallies.insert(user, Tally { user, ex: t.ex + st.int(1), clears: t.clears + cleared, played: t.played + 1 })
+        let at = st.int(0).to_u64()
+        while tallies.len() <= at { tallies.push(Tally { user: tallies.len().to_i64() }) }
+        tallies[at].ex += st.int(1)
+        if st.int(2) >= EASY_CLEAR { tallies[at].clears += 1 }
+        tallies[at].played += 1
     }
-    let out = tallies.values()
+    let out = tallies.filter({ t => t.played > 0 })
     out.sort_unstable_by({ a, b => if a.clears != b.clears { b.clears.cmp(a.clears) } else { b.ex.cmp(a.ex) } })
     out
 }
