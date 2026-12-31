@@ -173,7 +173,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.3", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.4", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -905,7 +905,17 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                     a.draw_pause()
                 } else if s.can_skip() {
                     let key = a.guide_key(a.cfg.start_select[0], "ENTER")
-                    a.g.text_centered(a.g.fill("{s}: SKIP", [key]), a.g.w / 2.0, a.g.h * 0.5, a.g.scaled(28.0), WHITE)
+                    let hint = a.g.fill("{s}: SKIP", [key])
+                    let x = a.g.w * 0.5
+                    let y = a.g.h * 0.5
+                    let size = a.g.scaled(28.0)
+                    let stroke = a.g.scaled(2.0).to_f32()
+                    for dx in [-stroke, 0.0, stroke] {
+                        for dy in [-stroke, 0.0, stroke] {
+                            if dx != 0.0 || dy != 0.0 { a.g.text_centered(hint, x + dx, y + dy, size, INK) }
+                        }
+                    }
+                    a.g.text_centered(hint, x, y, size, WHITE)
                 }
                 if a.retrying {
                     a.retrying = false
