@@ -214,7 +214,7 @@ pub fn document(title: str, move main: html.Buffer) -> html.Html {
 <title>"#)
     b.raw_trusted(title)
     b.raw_trusted(r#" - actuon IR</title><link rel="stylesheet" href="/style.css?v=3"><link rel="icon" href="/icon.svg"></head>
-<body><header><a class="logo" href="https://actuon.app"><img src="/logo.svg" width="948" height="364" alt="actuon"></a>
+<body><header><a class="logo" href="https://actuon.app"><img src="/logo.svg" width="1425" height="424" alt="actuon"></a>
 <nav class="tabs"><a href="https://actuon.app/"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3v18m6-18v18m5-18 7 18"/></svg>Game</a>
 <a href="/" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h12v6a6 6 0 0 1-12 0zM6 5H2v1a6 6 0 0 0 5 6m11-7h4v1a6 6 0 0 1-5 6M12 15v5m-4 1h8"/></svg>Rankings</a></nav>
 <a href="https://actuon.app/#start">Download</a></header><main>"#)

@@ -1,9 +1,1 @@
-<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
-<g id="actuon">
-<rect width="512" height="512" rx="112" fill="#0F1628"/>
-<g id="mark">
-<path id="Vector" d="M73.6 340.48H248.32" stroke="#5C6A86" stroke-width="42.24"/>
-<path id="Vector_2" d="M248.32 340.48V171.52H417.28" stroke="#489CFF" stroke-width="42.24" stroke-linecap="square"/>
-</g>
-</g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><defs><linearGradient id="sharp-icon" gradientUnits="userSpaceOnUse" x1="80.00" y1="0" x2="432.00" y2="0"><stop offset="0" stop-color="#3070DC" stop-opacity="1"/><stop offset="0.6" stop-color="#489CFF" stop-opacity="1"/><stop offset="1" stop-color="#7FE0FF" stop-opacity="1"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="#0F1628"/><path d="M80 360H256V152H432" fill="none" stroke="url(#sharp-icon)" stroke-width="48"/></svg>

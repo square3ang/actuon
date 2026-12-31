@@ -191,3 +191,9 @@ test "a screenshot is written as PNG, and BMP when the name asks" {
         assert !write_shot(Fonts.canvas(1, 1), "${dir.path()}/no/such/a.png")
     }
 }
+
+test "the logo's colours loop without a jump" {
+    assert logo_color(0.0) == logo_color(1.0)
+    assert logo_color(0.25) == ACCENT
+    assert logo_color(0.5) == rgb(0x7fe0ff)
+}

@@ -102,6 +102,46 @@ fn Gfx.shortcut_button(mut g: Gfx, mut right: f32, cy: f32, label: str, hint: st
     g.click_in(x, y, w, 40.0 * u)
 }
 
+const LOGO_FLOW_MS: u64 = 4000
+
+fn logo_color(phase: f32) -> actuon_client.skin.Color {
+    let k = 1.0 - std.f32.cos(phase * std.f32.TAU)
+    if k < 1.0 { mix(rgb(0x2f6bd4), ACCENT, k) } else { mix(ACCENT, rgb(0x7fe0ff), k - 1.0) }
+}
+
+/// The logo's line is white in the image; these cuts, as shares of it, run through the gaps around the letters.
+fn Gfx.flowing_logo(mut g: Gfx, t: Texture, at: actuon_client.skin.Rect, alpha: u8) needs { Ticks } {
+    let phase = (Ticks.ms() % LOGO_FLOW_MS).to_f32() / LOGO_FLOW_MS.to_f32()
+    let ink = WHITE.alpha(alpha)
+    let (left, right, top, bottom) = (0.603f32, 0.67f32, 0.193f32, 0.851f32)
+    g.logo_part(t, at, (0.0, 0.0, left, bottom), ink, ink, false)
+    g.logo_part(t, at, (right, top, 1.0, 1.0), ink, ink, false)
+    let rise = t.h / t.w
+    let length = 1.0 + rise
+    let steps = 12u64
+    for i in 0..steps {
+        let (a, b) = (i.to_f32() / steps.to_f32(), (i + 1).to_f32() / steps.to_f32())
+        g.logo_part(t, at, (left * a, bottom, left * b, 1.0), logo_color((left * a) / length - phase).alpha(alpha), logo_color((left * b) / length - phase).alpha(alpha), false)
+        g.logo_part(t, at, (left, 1.0 - b, right, 1.0 - a), logo_color((left + rise * b) / length - phase).alpha(alpha), logo_color((left + rise * a) / length - phase).alpha(alpha), true)
+        let (x0, x1) = (right + (1.0 - right) * a, right + (1.0 - right) * b)
+        g.logo_part(t, at, (x0, 0.0, x1, top), logo_color((x0 + rise) / length - phase).alpha(alpha), logo_color((x1 + rise) / length - phase).alpha(alpha), false)
+    }
+}
+
+/// `from` and `to` colour the left and right edges, or the top and bottom ones when `down`.
+fn Gfx.logo_part(mut g: Gfx, t: Texture, at: actuon_client.skin.Rect, part: (f32, f32, f32, f32), from: actuon_client.skin.Color, to: actuon_client.skin.Color, down: bool) {
+    let (x0, y0, x1, y1) = part
+    let src = actuon_client.skin.Rect { x: x0 * t.w, y: y0 * t.h, w: (x1 - x0) * t.w, h: (y1 - y0) * t.h }
+    let dst = actuon_client.skin.Rect { x: at.x + x0 * at.w, y: at.y + y0 * at.h, w: (x1 - x0) * at.w, h: (y1 - y0) * at.h }
+    let v = sprite_verts(t, src, dst, actuon_client.skin.Look { color: from })
+    for i in if down { [2u64, 3] } else { [1u64, 2] } {
+        v[i].r = to.r
+        v[i].g = to.g
+        v[i].b = to.b
+    }
+    g.batch.quad(t.id, g.state, v)
+}
+
 fn App.draw_header(mut a: App) needs { Ui } {
     let u = a.g.unit()
     let bar_h = 72.0 * u
@@ -117,7 +157,7 @@ fn App.draw_header(mut a: App) needs { Ui } {
             a.back_to(.Root)
             a.sfx(.Back)
         }
-        a.g.sprite(t, t.whole(), actuon_client.skin.Rect { x: gap, y: cy - lh / 2.0, w: lw, h: lh })
+        a.g.flowing_logo(t, actuon_client.skin.Rect { x: gap, y: cy - lh / 2.0, w: lw, h: lh }, 255)
     }
     let x = a.draw_tabs(gap * 1.92 + lw, bar_h)
 
@@ -519,7 +559,7 @@ fn App.draw_no_cover(mut a: App, row: Row, cx: f32, cy: f32, w: f32, strength: f
     } else if a.sel.logo is .Some(logo) {
         let lw = w * 0.42
         let lh = lw * logo.h / logo.w
-        a.g.sprite(logo, logo.whole(), actuon_client.skin.Rect { x: cx - lw / 2.0, y: cy - lh / 2.0, w: lw, h: lh }, actuon_client.skin.Look { color: col })
+        a.g.flowing_logo(logo, actuon_client.skin.Rect { x: cx - lw / 2.0, y: cy - lh / 2.0, w: lw, h: lh }, (190.0 * strength).to_u8())
     }
 }
 
