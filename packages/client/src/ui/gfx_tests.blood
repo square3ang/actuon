@@ -194,6 +194,5 @@ test "a screenshot is written as PNG, and BMP when the name asks" {
 
 test "the logo's colours loop without a jump" {
     assert logo_color(0.0) == logo_color(1.0)
-    assert logo_color(0.25) == ACCENT
-    assert logo_color(0.5) == rgb(0x7fe0ff)
+    assert logo_color(0.5) == ACCENT
 }

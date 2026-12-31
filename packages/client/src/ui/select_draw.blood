@@ -105,8 +105,7 @@ fn Gfx.shortcut_button(mut g: Gfx, mut right: f32, cy: f32, label: str, hint: st
 const LOGO_FLOW_MS: u64 = 4000
 
 fn logo_color(phase: f32) -> actuon_client.skin.Color {
-    let k = 1.0 - std.f32.cos(phase * std.f32.TAU)
-    if k < 1.0 { mix(rgb(0x2f6bd4), ACCENT, k) } else { mix(ACCENT, rgb(0x7fe0ff), k - 1.0) }
+    mix(rgb(0x2a66b8), ACCENT, (1.0 - std.f32.cos(phase * std.f32.TAU)) / 2.0)
 }
 
 /// The logo's line is white in the image; these cuts, as shares of it, run through the gaps around the letters.
