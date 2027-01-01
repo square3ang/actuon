@@ -218,11 +218,11 @@ fn serve_connection(move fd: std.os.Fd, ctx: Ctx, idle: std.sync.Channel<i32>, w
     else if after == .HandedOver { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
 }
 
-fn park(fd: i32, idle: std.sync.Channel<i32>, wake: std.sys.Waker) needs { std.sys.Net } {
+fn park(fd: i32, idle: std.sync.Channel<i32>, wake: std.sys.Waker) needs { std.os.Libc, std.sys.Net } {
     if idle.try_send(fd).is_err() { raw_close(fd) } else { wake.wake() }
 }
 
-fn wait_readable(mut poll: std.sys.Poller, idle: std.sync.Channel<i32>, active: std.sync.Channel<i32>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+fn wait_readable(mut poll: std.sys.Poller, idle: std.sync.Channel<i32>, active: std.sync.Channel<i32>) needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let waiting = Map.new<i32, u64>()
     let ready: Vec<std.sys.PollEvent> = []
     let sweep = std.sys.Clock.now()
@@ -258,7 +258,7 @@ fn wait_readable(mut poll: std.sys.Poller, idle: std.sync.Channel<i32>, active: 
     }
 }
 
-fn accept_connections(listener: std.os.Fd, idle: std.sync.Channel<i32>, wake: std.sys.Waker) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+fn accept_connections(listener: std.os.Fd, idle: std.sync.Channel<i32>, wake: std.sys.Waker) needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     while true {
         let fd = try { std.sys.Net.accept(listener)? } catch {
             e => {

@@ -42,7 +42,7 @@ pub fn Watch.new() -> Watch {
     Watch { dirs: Map.new(), reals: Set.new(), paths: Map.new(), roots: [], lost: true, off: false, handles: .None }
 }
 
-pub fn Watch.close(mut w: Watch) needs { std.sys.Fs, Mounts } {
+pub fn Watch.close(mut w: Watch) needs { std.os.Libc, std.sys.Fs, Mounts } {
     w.clear()
     if w.handles is .Some(h) { std.sys.pal_watch_linux_close(h.ifd, h.ep) }
     w.handles = .None
@@ -51,7 +51,7 @@ pub fn Watch.close(mut w: Watch) needs { std.sys.Fs, Mounts } {
 
 /// Changed folders, each true when the folder itself went, as its name may come back as another folder.
 /// `.None` when this scan must read every chart's time.
-fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs { std.sys.Fs, Mounts } {
+fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs { std.os.Libc, std.sys.Fs, Mounts } {
     if !w.lost && w.roots == roots {
         if std.os.linux() {
             if w.drain() is .Some(dirty) { return .Some(dirty) }
@@ -63,7 +63,7 @@ fn Watch.changed(mut w: Watch, roots: Vec<str>) -> Option<Map<str, bool>> needs 
     .None
 }
 
-fn Watch.start(mut w: Watch) -> bool needs { std.sys.Fs, Mounts } {
+fn Watch.start(mut w: Watch) -> bool needs { std.os.Libc, std.sys.Fs, Mounts } {
     if !std.os.linux() {
         for root in w.roots {
             let real = std.path.resolve(root) ?? root.clone()
@@ -83,7 +83,7 @@ fn Watch.fd(w: Watch) -> i32 { if w.handles is .Some(h) { h.ifd } else { -1 } }
 fn Watch.ep(w: Watch) -> i32 { if w.handles is .Some(h) { h.ep } else { -1 } }
 
 /// Before the folder is listed, so a change made during the listing still shows next time.
-fn Watch.add(mut w: Watch, path: str, real: str) needs { std.sys.Fs, std.sys.Stdio, Mounts } {
+fn Watch.add(mut w: Watch, path: str, real: str) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, Mounts } {
     if w.lost { return }
     if !std.os.linux() {
         if w.tree_paths.any({ root => holds(root, real) }) { return }
@@ -125,7 +125,7 @@ fn Watch.children(w: Watch, dir: str) -> Vec<str> {
     out
 }
 
-fn Watch.drop_tree(mut w: Watch, path: str) needs { std.sys.Fs } {
+fn Watch.drop_tree(mut w: Watch, path: str) needs { std.os.Libc, std.sys.Fs } {
     for p in w.dirs.keys() {
         if !holds(path, p) { continue }
         let folder = w.dirs.lookup(p) ?? continue
@@ -136,7 +136,7 @@ fn Watch.drop_tree(mut w: Watch, path: str) needs { std.sys.Fs } {
     }
 }
 
-fn Watch.clear(mut w: Watch) needs { std.sys.Fs, Mounts } {
+fn Watch.clear(mut w: Watch) needs { std.os.Libc, std.sys.Fs, Mounts } {
     for h in w.trees { Mounts.close_tree(h) }
     w.trees.clear()
     w.tree_paths.clear()
@@ -147,7 +147,7 @@ fn Watch.clear(mut w: Watch) needs { std.sys.Fs, Mounts } {
 }
 
 /// `.None` when events were lost.
-fn Watch.drain(mut w: Watch) -> Option<Map<str, bool>> needs { std.sys.Fs } {
+fn Watch.drain(mut w: Watch) -> Option<Map<str, bool>> needs { std.os.Libc, std.sys.Fs } {
     let dirty: Map<str, bool> = Map.new()
     let buf = Vec.zeroed_u8(16384)
     loop {

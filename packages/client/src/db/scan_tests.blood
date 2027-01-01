@@ -1,6 +1,6 @@
 namespace actuon_client.db
 
-bundle ScanHost = { std.sys.Host, Sqlite, Mounts, actuon_client.fs.Libc, std.tasks.PoolTasks }
+bundle ScanHost = { std.sys.Host, Sqlite, Mounts, std.os.Libc, actuon_client.fs.Libc, std.tasks.PoolTasks }
 
 const CHART: str = "#TITLE t\n#BPM 120\n#WAV01 a.wav\n#00111:01\n"
 
@@ -24,10 +24,8 @@ test "a scan stores every chart and skips them next time" {
         put("$root/.hidden/x.bms", CHART)?
         put("$root/p1/readme.txt", "x")?
         // Links back to the root must not walk it again.
-        provide { std.os.Libc } {
-            std.os.symlink(".", "$root/loop")?
-            std.os.symlink(".", "$root/p2/loop")?
-        }
+        std.os.symlink(".", "$root/loop")?
+        std.os.symlink(".", "$root/p2/loop")?
         let db = memory()?
         defer db.close()
         let control = ScanControl.new()

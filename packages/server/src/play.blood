@@ -209,7 +209,7 @@ fn would_wait(e: std.sys.IoError) -> bool {
     e.kind == .WouldBlock || e.kind == std.sys.IoKind.Other(std.os.EINTR)
 }
 
-fn Play.receive(mut p: Play) needs { std.sys.Net } {
+fn Play.receive(mut p: Play) needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(p.fd)
     try {
         if std.sys.Net.recv_upto(fd, mut p.inbox, MAX_MESSAGE + MAX_FRAME_HEAD)? == 0 { p.open = false }
@@ -217,7 +217,7 @@ fn Play.receive(mut p: Play) needs { std.sys.Net } {
     let _ = std.os.into_raw(move fd)
 }
 
-fn Play.flush(mut p: Play) needs { std.sys.Net } {
+fn Play.flush(mut p: Play) needs { std.os.Libc, std.sys.Net } {
     if p.outbox.is_empty() { return }
     let fd = std.os.from_raw(p.fd)
     try {
@@ -227,7 +227,7 @@ fn Play.flush(mut p: Play) needs { std.sys.Net } {
     let _ = std.os.into_raw(move fd)
 }
 
-fn raw_close(raw: i32) needs { std.sys.Net } {
+fn raw_close(raw: i32) needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     std.sys.Net.close_quiet(move fd)
 }
@@ -239,7 +239,7 @@ fn Ctx.join_play(ctx: Ctx, move joined: Joined) {
 }
 
 /// Every room connection on one task: they mostly wait, and there can be more of them than threads.
-fn serve_plays(ctx: Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+fn serve_plays(ctx: Ctx) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
     let waker = poll.waker(std.sys.Token { raw: JOINED_TOKEN })?
@@ -268,7 +268,7 @@ fn serve_plays(ctx: Ctx) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.s
     }
 }
 
-fn accept_plays(ctx: Ctx, mut poll: std.sys.Poller, mut plays: Map<i32, Play>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+fn accept_plays(ctx: Ctx, mut poll: std.sys.Poller, mut plays: Map<i32, Play>) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     while ctx.joins.try_recv() is .Ok(joined) {
         let Joined { fd, session, inbox } = joined
         let user = session.user
@@ -295,7 +295,7 @@ fn watch(mut poll: std.sys.Poller, fd: i32, was: std.sys.Interest, want: std.sys
 }
 
 /// Moves every connection on and drops the finished ones. Returns how long until one is due.
-fn turn_plays(ctx: Ctx, mut poll: std.sys.Poller, mut plays: Map<i32, Play>) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn turn_plays(ctx: Ctx, mut poll: std.sys.Poller, mut plays: Map<i32, Play>) -> Option<u64> needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let now = std.sys.Clock.now()
     let next = std.u64.MAX
     let gone: Vec<i32> = []

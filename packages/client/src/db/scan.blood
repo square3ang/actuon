@@ -107,7 +107,7 @@ fn insert_batch(db: Db, jobs: Vec<ScanJob>, control: ScanControl, mut stats: Sca
     db.commit()?
 }
 
-pub bundle ScanAccess = { Access, Mounts, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+pub bundle ScanAccess = { Access, Mounts, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 
 @derive(Copy, Eq)
 struct Known { mtime: i64, size: i64, unparsed: bool }

@@ -1,6 +1,6 @@
 namespace actuon_client.ui
 
-pub bundle Host = { Access, Assets, Videos, Ticks, Window, actuon_client.i18n.Access, actuon_client.db.Access, actuon_client.db.Mounts, actuon_client.fs.Sdl, actuon_client.lua.Access, actuon_client.skin_osu.Stbi, actuon_client.engine.Live, actuon_client.menu_sound.Access, std.tasks.PoolTasks, actuon_client.update.Native }
+pub bundle Host = { Access, Assets, Videos, Ticks, Window, actuon_client.i18n.Access, actuon_client.db.Access, actuon_client.db.Mounts, std.os.Libc, actuon_client.fs.Sdl, actuon_client.lua.Access, actuon_client.skin_osu.Stbi, actuon_client.engine.Live, actuon_client.menu_sound.Access, std.tasks.PoolTasks, actuon_client.update.Native }
 
 pub bundle Runtime = { Ui, std.sys.Env, actuon_client.web.Net, actuon_client.update.Native, actuon_client.i18n.Access, actuon_client.db.ScanAccess, actuon_client.engine.Access, actuon_client.keysounds.Access, actuon_client.menu_sound.Access }
 
@@ -173,7 +173,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.4", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.5", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
