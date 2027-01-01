@@ -318,6 +318,13 @@ fn App.draw_collection(mut a: App, x: f32, w: f32) needs { Ui } {
         if a.g.click_in(bx, y, bw, h) { if i == 0 { a.open_sort_drop() } else { a.open_mode_drop() } }
         right = bx - 8.0 * u
     }
+    if a.cfg.assist_of().is_any() {
+        let label = "${a.g.tr("Assist")} ON"
+        let bw = a.g.measure(label, size) + 24.0 * u
+        a.g.round(right - bw, y + 5.0 * u, bw, 30.0 * u, 15.0 * u, AMBER.alpha(36))
+        a.g.text_centered(label, right - bw / 2.0, centered_y(y, h, size), size, AMBER)
+        right -= bw + 8.0 * u
+    }
     let left = x + 6.0 * u
     if !(a.sel.shelf is .Root) || !a.sel.search.is_empty() {
         a.g.arrow(left + 8.0 * u, y + h / 2.0, 16.0 * u, 2.0 * u, if a.g.hit(left - 8.0 * u, y, 32.0 * u, h) { WHITE } else { DIM })

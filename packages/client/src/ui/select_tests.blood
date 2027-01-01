@@ -39,6 +39,25 @@ test "ranking stops with the last row at the bottom of the viewport" {
     }
 }
 
+test "play options save auto scratch independently of autoplay" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("actuon-options")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: dir.path().clone(), db }
+        a.key_select(KEY_O)
+        for _ in 0..6 { a.key_select(KEY_DOWN) }
+        a.key_select(KEY_RIGHT)
+        assert actuon_client.config.load(dir.path()).cfg.assist.auto_scratch && !a.sel.autoplay
+        a.key_select(KEY_RETURN)
+        assert !a.cfg.assist.auto_scratch
+        a.key_select(KEY_DOWN)
+        a.key_select(KEY_RETURN)
+        assert a.sel.autoplay && a.sel.options_open
+    }
+}
+
 test "shortcuts block the library underneath and dispatch only available commands" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let db = actuon_client.db.Db.open(":memory:")?

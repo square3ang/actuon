@@ -2,7 +2,7 @@
 namespace actuon_client.ui
 
 const ACTIONS: u64 = 7
-const QUICK_OPTIONS: u64 = 9
+const QUICK_OPTIONS: u64 = 10
 
 const SHORTCUTS: [(u32, str, str); 20] = [
     (KEY_F6, "F6, 0, /", "Search Songs"),
@@ -231,10 +231,11 @@ fn App.adjust_quick_option(mut a: App, dir: i32) needs { actuon_client.db.Access
         3 => a.cfg.hs_fix = cycle(a.cfg.hs_fix, HS_NAMES.len(), dir),
         4 => a.set_ln_mode(cycle(a.cfg.ln_mode, LN_NAMES.len(), dir)),
         5 => a.cfg.green_ms = std.num.clamp(a.cfg.green_ms.to_i64() + dir.to_i64() * 25, 50, 2000).to_u32(),
-        6 => a.sel.autoplay = !a.sel.autoplay,
+        6 => a.cfg.assist.auto_scratch = !a.cfg.assist.auto_scratch,
+        7 => a.sel.autoplay = !a.sel.autoplay,
         _ => return,
     }
-    if row <= 5 { a.save_config() }
+    if row <= 6 { a.save_config() }
     a.sfx(.Adjust)
 }
 
@@ -255,10 +256,10 @@ fn App.key_quick_options(mut a: App, sc: u32) needs { Ui } {
         KEY_LEFT => a.adjust_quick_option(-1),
         KEY_RIGHT => a.adjust_quick_option(1),
         KEY_RETURN => {
-            if a.sel.options_row <= 6 { return a.adjust_quick_option(1) }
+            if a.sel.options_row < QUICK_OPTIONS - 2 { return a.adjust_quick_option(1) }
             a.sel.options_open = false
             a.sfx(.OptionOpen)
-            if a.sel.options_row == 7 { a.open_item(.AssistExpandJudge) } else { a.scene = .Settings }
+            if a.sel.options_row == QUICK_OPTIONS - 2 { a.open_item(.AssistExpandJudge) } else { a.scene = .Settings }
         },
         _ => {},
     }
@@ -283,6 +284,7 @@ fn App.draw_quick_options(mut a: App, click: bool) needs { Ui } {
         (a.g.tr("Hi-Speed Fix"), HS_NAMES[a.cfg.hs_fix.to_u64()].clone()),
         (a.g.tr("LN Mode"), LN_NAMES[a.cfg.ln_mode.to_u64()].clone()),
         (a.g.tr("Green Number"), "${a.cfg.green_ms} ms"),
+        (a.g.tr("Auto Scratch"), on_off(a.cfg.assist.auto_scratch)),
         (a.g.tr("Autoplay"), on_off(a.sel.autoplay)),
         (a.g.tr("Assist Options..."), ">"),
         (a.g.tr("All Settings..."), ">"),
@@ -300,7 +302,7 @@ fn App.draw_quick_options(mut a: App, click: bool) needs { Ui } {
         let ty = ry + 10.0 * u
         let col = if on { INK } else { WHITE }
         let mark = if on { INK } else { SKY }
-        let steps = i <= 6
+        let steps = i < QUICK_OPTIONS - 2
         a.g.text_clip(label, x + 28.0 * u, ty, (if steps { left } else { right + lw - 20.0 * u }) - (x + 32.0 * u), s17, col)
         a.g.text_centered(">", right + lw / 2.0, ty, s16, mark)
         if steps {
