@@ -372,7 +372,7 @@ fn App.key_query(mut a: App, sc: u32) needs { actuon_client.db.Access, std.Log }
     if sc == KEY_F9 && !q.table && !a.cfg.ir_token.is_empty() { return a.open_ranking(!q.rivals) }
     if sc == KEY_RETURN && q.failed { return a.open_ranking(q.rivals) }
     if q.rows is .Some(rows) {
-        let last = rows.len().saturating_sub(1) / RANK_ROWS * RANK_ROWS
+        let last = rows.len().saturating_sub(RANK_ROWS)
         q.first = match sc {
             KEY_UP => q.first.saturating_sub(1),
             KEY_DOWN => std.num.min(last, q.first + 1),
@@ -408,6 +408,8 @@ fn App.draw_query(mut a: App, click: bool) needs { Ui } {
     let width = w - 32.0 * u
     let top = y + 88.0 * u
     if q.rows is .Some(rows) && !rows.is_empty() {
+        if a.g.scrollbar(mut q.bar_grab, left + width, top + 42.0 * u, 44.0 * u * RANK_ROWS.to_f32(), RANK_ROWS, count, q.first.to_f32()) is .Some(i) { q.first = i }
+        if count > RANK_ROWS { width -= 16.0 * u }
         let end = std.num.min(q.first + RANK_ROWS, rows.len())
         a.g.draw_ranking(rows, q.table, q.first, end, left, top, width)
         let cy = y + h - 34.0 * u

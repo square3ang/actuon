@@ -58,6 +58,7 @@ struct Query {
     rows: Option<Vec<actuon_client.ir.RankingEntry>> = .None
     failed: bool = false
     first: u64 = 0
+    bar_grab: Option<f32> = .None
 }
 
 struct CardArt { key: str, tex: Option<Texture>, used: u64, at: u64 }
@@ -111,6 +112,7 @@ struct SelectState {
     download_moved_ms: u64 = 0
     tables_busy: bool = false
     scroll: f32 = 0.0
+    bar_grab: Option<f32> = .None
     scroll_at_ns: u64 = 0
     preview_key: str = ""
     preview_since: u64 = 0

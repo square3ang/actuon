@@ -1,6 +1,25 @@
 namespace actuon_client.ui
 
-test "ranking pages reach the final partial page and stop at both ends" {
+test "scrollbar hides for short lists and keeps the grab point until release" {
+    let g = Gfx { mx: 50.0, my: 10.0, clicked: true, down: true }
+    let grab: Option<f32> = .None
+    assert g.scrollbar(mut grab, 50.0, 0.0, 200.0, 10, 10, 0.0).is_none()
+    assert g.clicked
+    assert g.scrollbar(mut grab, 50.0, 0.0, 200.0, 10, 20, 0.0) is .Some(0)
+    g.mx = 90.0
+    g.my = 60.0
+    assert g.scrollbar(mut grab, 50.0, 0.0, 200.0, 10, 20, 0.0) is .Some(5)
+    g.my = 250.0
+    assert g.scrollbar(mut grab, 50.0, 0.0, 200.0, 10, 20, 5.0) is .Some(10)
+    g.down = false
+    assert g.scrollbar(mut grab, 50.0, 0.0, 200.0, 10, 20, 10.0).is_none()
+    g.mx = 50.0
+    g.my = 1.0
+    g.clicked = true
+    assert g.scrollbar(mut grab, 50.0, 0.0, 200.0, 10, 20, 10.0) is .Some(0)
+}
+
+test "ranking stops with the last row at the bottom of the viewport" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let db = actuon_client.db.Db.open(":memory:")?
         defer db.close()
@@ -10,9 +29,9 @@ test "ranking pages reach the final partial page and stop at both ends" {
         a.sel.query = .Some(Query { title: "test", rows: .Some(rows) })
         a.key_select(KEY_PAGEDOWN)
         a.key_select(KEY_DOWN)
-        assert a.sel.query is .Some(q) && q.first == 10
+        assert a.sel.query is .Some(q) && q.first == 7
         a.key_select(KEY_UP)
-        assert a.sel.query is .Some(q) && q.first == 9
+        assert a.sel.query is .Some(q) && q.first == 6
         a.key_select(KEY_PAGEUP)
         assert a.sel.query is .Some(q) && q.first == 0
         a.key_select(KEY_ESCAPE)

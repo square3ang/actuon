@@ -351,6 +351,30 @@ fn App.empty_text(a: App) -> str {
     if !a.sel.search.is_empty() { a.g.tr("No matching charts.") } else if !a.cfg.roots.is_empty() { a.g.tr("Nothing here.") } else if a.cfg.beatoraja_select { a.g.tr("No library folders yet. Press 6 to add one.") } else { a.g.tr("No library folders yet. Press F10 to add one.") }
 }
 
+fn Gfx.scrollbar(mut g: Gfx, mut grab: Option<f32>, x: f32, y: f32, h: f32, visible: u64, count: u64, first: f32) -> Option<u64> {
+    if !g.down || g.clicked || g.hits_blocked || count <= visible { grab = .None }
+    if count <= visible { return .None }
+    let u = g.unit()
+    let last = (count - visible).to_f32()
+    let thumb = std.f32.max(36.0 * u, h * visible.to_f32() / count.to_f32())
+    let travel = h - thumb
+    let top = y + travel * first / last
+    let hot = g.hit(x - 10.0 * u, y, 20.0 * u, h)
+    if hot && g.clicked {
+        g.clicked = false
+        grab = .Some(if g.my >= top && g.my <= top + thumb { g.my - top } else { thumb / 2.0 })
+    }
+    let next: Option<u64> = .None
+    if grab is .Some(offset) {
+        let t = std.f32.clamp((g.my - y - offset) / travel, 0.0, 1.0)
+        top = y + t * travel
+        next = .Some((t * last).round().to_u64())
+    }
+    g.round(x - 7.0 * u, y, 14.0 * u, h, 7.0 * u, RULE)
+    g.round(x - 5.0 * u, top + 2.0 * u, 10.0 * u, thumb - 4.0 * u, 5.0 * u, if hot || grab.is_some() { DIM.alpha(200) } else { STEEL })
+    next
+}
+
 fn App.draw_wheel(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
     let u = a.g.unit()
     let width = a.g.w * 0.96 - wheel_x
@@ -358,11 +382,19 @@ fn App.draw_wheel(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
     let rows = visible_rows(a.g)
     let row_h = (bottom - top) / rows.to_f32()
     a.draw_collection(wheel_x, width)
+    let count = a.sel.rows.len()
     if a.sel.rows.is_empty() { return a.g.text_centered(a.empty_text(), a.g.w / 2.0, (top + bottom) / 2.0, a.g.scaled(18.0), DIM) }
     let target = a.sel.cursor.to_f32()
     if (a.sel.scroll - target).abs() > 5.0 { a.sel.scroll = target }
     a.sel.ease_scroll()
-    let start = std.f32.clamp(a.sel.scroll - ((rows - 1) / 2).to_f32(), 0.0, a.sel.rows.len().saturating_sub(rows).to_f32())
+    let center = (rows - 1) / 2
+    let last = count.saturating_sub(rows)
+    let start = std.f32.clamp(a.sel.scroll - center.to_f32(), 0.0, last.to_f32())
+    if a.g.scrollbar(mut a.sel.bar_grab, a.g.w * 0.984, top, bottom - top, rows, count, start) is .Some(i) && i != start.round().to_u64() {
+        start = i.to_f32()
+        a.move_cursor(if i == 0 { 0 } else if i == last { count - 1 } else { i + center })
+        a.sel.scroll = a.sel.cursor.to_f32()
+    }
     a.tick_card_art(rows - 1)
     if a.sel.highlight != a.sel.cursor {
         a.sel.highlight = a.sel.cursor
@@ -859,7 +891,12 @@ fn App.draw_commands(mut a: App, cmds: Vec<(u32, str)>) needs { Ui } {
 
 fn SelectState.sheet_open(s: SelectState) -> bool { s.shortcut.is_some() || s.actions_open || s.options_open || s.query.is_some() || s.quit_open }
 
-fn App.block_click_under_overlay(mut a: App) { if a.practice.open || a.sel.sheet_open() { a.g.clicked = false } }
+fn App.block_click_under_overlay(mut a: App) {
+    if a.practice.open || a.sel.sheet_open() {
+        a.g.clicked = false
+        a.sel.bar_grab = .None
+    }
+}
 
 fn App.draw_select(mut a: App) needs { Ui } {
     let overlay_click = a.g.clicked && (a.sel.sheet_open() || a.practice.open)
