@@ -173,7 +173,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.5", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.6", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
