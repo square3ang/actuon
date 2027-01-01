@@ -54,6 +54,7 @@ assert.equal(visit({ stored: "zh", languages: ["en"] }).went, "/zh/");
 for (const [page, lang] of [["index.html", "en"], ["ko/index.html", "ko"], ["ja/index.html", "ja"], ["zh/index.html", "zh-Hans"]]) {
   const html = readFileSync(new URL(page, root), "utf8");
   assert.ok(html.includes(`<html lang="${lang}">`), page);
+  assert.ok(html.includes('href="https://discord.gg/s4WFjHwbkB"'), `${page} Discord invite`);
   for (const file of ["base.css", "style.css", "lang.js", "icons.svg"]) {
     const hash = createHash("sha256").update(readFileSync(new URL(file, root))).digest("hex").slice(0, 8);
     const urls = [...html.matchAll(/(?:href|src)="\/([^"#?]+)([^"#]*)/g)].filter(m => m[1] === file);

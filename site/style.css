@@ -2,7 +2,7 @@
 header { min-block-size: 4.75rem; border: 0; gap: .55rem; }
 .logo { margin-inline-end: auto; }
 .logo img { width: 6.5rem; }
-header nav { display: flex; gap: .55rem; align-items: center; }
+header nav { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; }
 header nav a { padding-inline: .875rem; border-radius: 2rem; }
 header nav a:hover { background: var(--plate); }
 h1, h2 { line-height: 1.16; letter-spacing: -.035em; }
@@ -166,6 +166,9 @@ footer, .credits { font-size: var(--small); }
   dl div { grid-template-columns: 1fr; gap: .25rem; }
   .preview { column-gap: .2rem; }
   .preview label { font-size: .875rem; }
+}
+@media (max-width: 26rem) {
+  header nav:not(.langs) { order: 1; flex-basis: 100%; justify-content: space-between; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .preview img { animation: reveal 210ms cubic-bezier(.22, 1, .36, 1); }
