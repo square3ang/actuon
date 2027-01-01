@@ -257,5 +257,12 @@ test "notes fall to the judge line, long notes stretch, and past ones are gone" 
         assert places(ln)[1].y == 76.0 && places(ln)[0].y + places(ln)[0].h == 76.0
         play.snap.time_us = 60_000_000
         assert draw_play(s, mut st, play, mut v, cfg, 100.0, 100.0, Mouse {}).out.is_empty()
+        cfg.set_cover(0.25)
+        assert draw_play(s, mut st, play, mut v, cfg, 100.0, 100.0, Mouse {}).out.is_empty()
+        s.osu_progress = .Some((90.0, 10.0))
+        let covered = draw_play(s, mut st, play, mut v, cfg, 200.0, 150.0, Mouse {}).out
+        assert covered[0] is .Fill { at, color } && at == Rect { x: 20.0, w: 20.0, h: 30.0 } && color.a == 255
+        cfg.lane_cover_on = false
+        assert draw_play(s, mut st, play, mut v, cfg, 200.0, 150.0, Mouse {}).out.is_empty()
     }
 }

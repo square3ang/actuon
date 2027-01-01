@@ -318,7 +318,11 @@ fn App.draw_collection(mut a: App, x: f32, w: f32) needs { Ui } {
         if a.g.click_in(bx, y, bw, h) { if i == 0 { a.open_sort_drop() } else { a.open_mode_drop() } }
         right = bx - 8.0 * u
     }
-    if a.cfg.assist_of().is_any() {
+    let assist = a.cfg.assist_of()
+    if a.sel.on_song() && a.sel.rows[a.sel.cursor].song is .Some(song) && song.mode.to_u64() < MODES.len() {
+        assist.apply_mode(MODES[song.mode.to_u64()])
+    }
+    if assist.is_any() {
         let label = "${a.g.tr("Assist")} ON"
         let bw = a.g.measure(label, size) + 24.0 * u
         a.g.round(right - bw, y + 5.0 * u, bw, 30.0 * u, 15.0 * u, AMBER.alpha(36))

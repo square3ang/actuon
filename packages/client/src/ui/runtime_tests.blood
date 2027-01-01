@@ -54,6 +54,55 @@ test "canceling a stage ends the course before the next play" {
     }
 }
 
+test "Page Down lowers the cover edge and Page Up raises it" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db, scene: .Play }
+        a.press(KEY_PAGEDOWN)
+        assert a.cfg.cover_shown() == 0.02
+        a.press(KEY_PAGEUP)
+        assert a.cfg.cover_shown() == 0.0
+    }
+}
+
+test "live skin settings play the selected chart without recording or seeking on panel clicks" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let dir = std.test.TempDir.with_prefix("actuon-live-skin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = actuon_client.db.open_main(dir.path())?
+        defer db.close()
+        let a = App { data: "${dir.path()}/", db }
+        a.press(KEY_F3)
+        assert a.scene is .Select && !a.load.busy
+        db.exec("INSERT INTO song(path,folder,sha256,md5,title,artist) VALUES('selected.bms','f','sha','md','Preview','Artist')")?
+        a.cfg.roots = ["library"]
+        a.sel.search = "Preview"
+        a.reload()
+        a.press(KEY_F1)
+        a.press(KEY_F3)
+        assert a.scene is .Loading && a.load.start.live_skin && !a.load.start.record
+        assert a.load.start.params.autoplay && a.load.start.params.path == "selected.bms"
+        let play = preview_session(.Beat7, a.cfg)
+        a.scene = .Play
+        a.view = .Some(PlayView.new(play))
+        a.open_skinconf(.Beat7)
+        let before = a.wishes.len()
+        a.click_seek(500.0)
+        a.cfg.beatoraja_select = true
+        a.sel.start_held = true
+        a.sel.select_held = true
+        a.tick_pad(100)
+        assert a.sel.exit_since_ms == 0
+        a.press(KEY_TAB)
+        a.press(KEY_RIGHT)
+        assert a.skinconf.left && a.skinconf.reload && a.wishes.len() == before
+        assert actuon_client.skin_osu.scratch_right(actuon_client.skins.load_conf(a.data, "", 0))
+        a.finish_play(play, false)
+        assert a.scene is .Select && !a.skinconf.is_open() && !a.sel.autoplay && a.sel.shortcut.is_none()
+    }
+}
+
 test "editor preview does not record and stop returns to select" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let db = actuon_client.db.Db.open(":memory:")?

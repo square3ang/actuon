@@ -28,6 +28,19 @@ test "the section for the key count is found, with keys set before its Keys line
     assert modern(section("sss[General]\nVersion: 2.7\n[Mania]\nKeys: 4\n", "General"))
 }
 
+test "UE reuses the nearest mania section, keeps its span and prefers an exact section" {
+    let text = "[Mania]\nKeys: 8\nHitPosition: 310\n[Mania]\nKeys: 4\nColumnWidth: 30,30,30,30\nHitPosition: 400\nNoteImage1: special\n"
+    let mania = section(text, "Mania", .Some(6))
+    ue_columns(mut mania, 6)
+    assert list_at(mania, "ColumnWidth", 5, 0.0) > 0.0
+    let four = section(text, "Mania", .Some(4))
+    assert hit_position(four) == 400.0
+    let only = section("[Mania]\nKeys: 4\nColumnWidth: 30,30,30,30\nNoteImage1: special\n", "Mania", .Some(6))
+    ue_columns(mut only, 6)
+    assert list_at(only, "ColumnWidth", 5, 0.0) == 20.0 && only.lookup("NoteImage5") == .Some("special")
+    assert section("[Mania]\nKeys: 0\n", "Mania", .Some(4)).is_empty()
+}
+
 test "column lists fall back past their end, and bad colours whole" {
     let sec = section("[Mania]\nKeys: 8\nColumnWidth: 50,40\nColour1: nan,inf,-inf,nan\nColour2: 1,2,3", "Mania", .Some(8u8))
     assert list_at(sec, "ColumnWidth", 1, 30.0) == 40.0
@@ -56,6 +69,12 @@ test "a 7+1 chart takes the 8 key section, scratch first, @2x and frame 0 prefer
         // @2x counts 20 x 5, drawn at the narrowest column's width, 20.
         assert place(skin, 7) == actuon_client.skin.Rect { x: 100.0, y: 400.0, w: 40.0, h: 5.0 }
         assert place(skin, 0).x == 140.0
+        let line = false
+        for o in skin.objects {
+            if !o.keys.is_empty() && o.keys[0].y == 400.0 { line = o.lifted }
+            if o.kind is .Judge { assert !o.lifted }
+        }
+        assert line
         assert file_of(skin, skin.notes.lanes[7].note) == "mania-note1@2x.png"
         assert file_of(skin, skin.notes.lanes[0].note) == "mania-note2-0.png"
         for o in skin.objects { if o.kind is .Judge { for i in 4..6u64 { assert file_of(skin, o.judge_images[i].src) == "mania-hit0.png" } } }
@@ -93,7 +112,7 @@ test "double play takes the 16 key section, two stages of kinds and the 2P timer
         // Columns 8 and 9 start the second stage, so they are a 1 and a 2 again.
         assert file_of(skin, skin.notes.lanes[8].note) == "mania-note1.png" && file_of(skin, skin.notes.lanes[9].note) == "mania-note2.png"
         let scratch_2p = false
-        for o in skin.objects { if o.ops == [actuon_client.skin.KEY_HELD + 10] { scratch_2p = true } }
+        for o in skin.objects { if o.ops == [actuon_client.skin.KEY_HELD + 10] { scratch_2p = o.lifted } }
         assert scratch_2p
         let pms = made(dir, .Popn9)?
         assert place(pms, 0).x == 20.0 && file_of(pms, pms.notes.lanes[4].note) == "mania-noteS.png"

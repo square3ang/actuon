@@ -214,8 +214,8 @@ pub struct Skin {
     pub mtime: i64 = 0
     pub fadeout_ms: i32 = 0
     pub loadend_ms: i32 = 0
-    /// The format has no loading screen, so the built-in one stands in.
-    pub plain_loading: bool = false
+    /// Center of the osu! progress pie in skin coordinates.
+    pub osu_progress: Option<(f32, f32)> = .None
     pub scene_ms: i32 = 0
     pub input_ms: i32 = 0
     /// Kept alive so dynamic values stay callable; 0 for none. `close` frees it.

@@ -242,6 +242,14 @@ pub fn Assists.toggle(mut a: Assists, at: u64) {
 @derive(Copy, Eq, Show)
 pub struct Assist { pub battle: bool = false, pub auto_scratch: bool = false, pub picked: Assists = Assists {} }
 
+pub fn Assist.apply_mode(mut a: Assist, mode: actuon_core.Mode) {
+    if mode is .Beat4 | .Beat6 | .Popn9 {
+        a.auto_scratch = false
+        a.picked.auto_scratch = false
+        a.battle = false
+    }
+}
+
 /// Changes the notes or their judging: beatoraja's ASSIST rather than LIGHT ASSIST.
 pub fn Assist.judging(a: Assist) -> bool { a.battle || a.auto_scratch || a.picked.legacy || a.picked.no_mine || a.picked.expand_judge }
 

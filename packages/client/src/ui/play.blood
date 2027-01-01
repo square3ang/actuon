@@ -89,6 +89,7 @@ struct PlayStyle {
     meter_half: f32 = 110.0
     range_us: f32 = 120_000.0
     history: u64 = 24
+    progress: bool = true
     counts: bool = true
     compact: bool = false
     elapsed: bool = false
@@ -104,6 +105,7 @@ fn PlayStyle.from_conf(conf: actuon_client.skin_files.Conf) -> PlayStyle {
         stretch: actuon_client.skin_osu.stretch_of(conf),
         dim: actuon_client.skin_osu.dim_alpha(conf).to_u8(),
         gauge_color: actuon_client.skin_osu.gauge_color_on(conf),
+        progress: (conf.property.lookup("Progress bar") ?? "On") != "Off",
     }
     for (name, lo, hi) in actuon_client.skins.HEIGHTS {
         let .Some(offset) = conf.offset.lookup(name) else { continue }
@@ -163,25 +165,92 @@ struct PlayView {
     density: Vec<u32>
     density_max: u32
     timing: [i32; 24] = [0i32; 24]
+    windows: Vec<[i64; 2]>
+    hit_times: [i64; 24] = [0i64; 24]
     timing_n: u64 = 0
     timing_at: i64 = -1
+    hit_judges: [u8; 24] = [0u8; 24]
 }
 
 fn PlayView.new(s: actuon_client.session.Session) -> PlayView {
     let density = actuon_client.session.note_density(s.chart)
     let most: u32 = 1
     for d in density { most = std.num.max(most, d) }
-    PlayView { chart: s.chart.clone(), params: s.params.clone(), notes: actuon_client.scroll.NoteView.new(s.chart), density, density_max: most }
+    PlayView { chart: s.chart.clone(), params: s.params.clone(), notes: actuon_client.scroll.NoteView.new(s.chart), density, density_max: most, windows: actuon_core.scale_windows(actuon_core.NOTE_WINDOWS, s.chart.judgerank) }
+}
+
+fn PlayView.record_timing(mut v: PlayView, snap: actuon_client.session.Snapshot) {
+    if actuon_client.session.is_timed_hit(snap.last_judge) && snap.judge_at_us != v.timing_at {
+        v.timing_at = snap.judge_at_us
+        let at = v.timing_n % 24
+        v.hit_judges[at] = snap.last_judge
+        v.timing[at] = snap.last_fast_us
+        v.hit_times[at] = snap.judge_at_us
+        v.timing_n += 1
+    }
+}
+
+fn PlayView.progress_fraction(v: PlayView, t: i64) -> f32 {
+    if v.chart.last_time_us > 0 { std.f32.clamp(t.to_f32() / v.chart.last_time_us.to_f32(), 0.0, 1.0) } else { 0.0 }
+}
+
+fn Gfx.progress_pie(mut g: Gfx, cx: f32, cy: f32, r: f32, fraction: f32) {
+    g.disc(cx, cy, r, rgb(0x000000).alpha(180))
+    let pie = Vec.with_capacity<Vertex>(ARC_STEPS + 2)
+    pie.push(vert(cx, cy, WHITE))
+    for i in 0..=ARC_STEPS {
+        let (sn, cs) = std.f32.sin_cos(std.f32.TAU * fraction * i.to_f32() / ARC_STEPS.to_f32())
+        pie.push(vert(cx + sn * r, cy - cs * r, WHITE))
+    }
+    g.batch.fan(0, g.state, pie)
+    g.ring(cx, cy, r, r * 0.14, 0.0, std.f32.TAU, WHITE)
+}
+
+fn PlayView.osu_hud(mut v: PlayView, mut g: Gfx, sk: ShownSkin, snap: actuon_client.session.Snapshot) {
+    let .Some((x, y)) = sk.skin.osu_progress else { return }
+    let style = sk.osu_style
+    let u = g.h / 480.0
+    if style.progress {
+        let cx = std.f32.clamp(x, 10.0, sk.skin.w - 10.0) * g.w / sk.skin.w
+        g.progress_pie(cx, std.f32.clamp(y, 10.0, 470.0) * u, 8.0 * u, v.progress_fraction(snap.time_us))
+    }
+    if style.meter_half <= 0.0 { return }
+    v.record_timing(snap)
+    let half = std.f32.min(style.meter_half * u, g.w * 0.45)
+    let (cx, cy) = (g.w / 2.0, g.h - 10.0 * u)
+    v.osu_meter(mut g, style, snap.time_us, cx, cy, half, u)
+}
+
+fn PlayView.osu_meter(v: PlayView, mut g: Gfx, style: PlayStyle, now: i64, cx: f32, cy: f32, half: f32, u: f32) {
+    let colors = [rgb(0x66ccff), rgb(0x88ff66), rgb(0xffcc22)]
+    g.rect(cx - half, cy - 5.0 * u, half * 2.0, 10.0 * u, rgb(0x000000).alpha(155))
+    for i in 0..3u64 {
+        let w = half * std.f32.min(1.0, v.windows[2 - i][1].to_f32() / style.range_us)
+        g.rect(cx - w, cy - 1.5 * u, 2.0 * w, 3.0 * u, colors[2 - i])
+    }
+    g.rect(cx - u, cy - 6.0 * u, 2.0 * u, 12.0 * u, WHITE)
+    let n = std.num.min(v.timing_n, style.history)
+    if n == 0 { return }
+    let sum = 0.0f32
+    for i in 0..n {
+        let at = (v.timing_n - n + i) % 24
+        let error_us = v.timing[at].to_f32()
+        sum += error_us
+        let age = now - v.hit_times[at]
+        if age < 0 || age >= 5_000_000 { continue }
+        let px = cx - half * std.f32.clamp(error_us / style.range_us, -1.0, 1.0)
+        let col = if error_us.abs() <= v.windows[0][1].to_f32() { colors[0] } else if error_us.abs() <= v.windows[1][1].to_f32() { colors[1] } else { colors[2] }
+        g.rect(px - u, cy - 5.0 * u, 2.0 * u, 10.0 * u, col.alpha((255 - age * 255 / 5_000_000).to_u8()))
+    }
+    let avg = cx - half * std.f32.clamp(sum / n.to_f32() / style.range_us, -1.0, 1.0)
+    let tip = vert(avg, cy - 6.0 * u, WHITE)
+    g.batch.fan(0, g.state, [vert(avg - 4.0 * u, cy - 10.0 * u, WHITE), vert(avg + 4.0 * u, cy - 10.0 * u, WHITE), tip])
 }
 
 fn PlayView.draw(mut v: PlayView, mut g: Gfx, now: Moment, cfg: actuon_client.config.Config, status: str) needs { Access, Videos } {
     let snap = now.snap
     let t = snap.time_us - cfg.visual_offset_ms.to_i64() * 1000
-    if actuon_client.session.is_timed_hit(snap.last_judge) && snap.judge_at_us != v.timing_at {
-        v.timing_at = snap.judge_at_us
-        v.timing[v.timing_n % 24] = snap.last_fast_us
-        v.timing_n += 1
-    }
+    v.record_timing(snap)
     let l = Lanes.of(g, v.chart.mode, cfg, v.style.scratch_right)
     let lit = lit_keys(snap, v.params.autoplay)
     g.rect(0.0, 0.0, g.w, g.h, CANVAS)
@@ -440,19 +509,52 @@ fn Gfx.gauge_info(mut g: Gfx, l: Lanes, snap: actuon_client.session.Snapshot, cf
     g.text_right("C ${percent(cfg.lane_cover)}   L ${percent(cfg.lift)}   H ${percent(cfg.hidden)}", l.right, foot, size, MUTED)
 }
 
+fn PlayView.timing_meter(v: PlayView, mut g: Gfx, cx: f32, cy: f32, half: f32, u: f32) needs { Access } {
+    let label = (12.0 * u).round().to_u32()
+    let dim = rgb(0x77777f)
+    g.text_pop(g.tr("EARLY"), cx - half - 27.0 * u, cy - 8.0 * u, label, dim, 40.0 * u)
+    g.text_pop(g.tr("LATE"), cx + half + 23.0 * u, cy - 8.0 * u, label, dim, 32.0 * u)
+    let steps = std.num.clamp((half / (5.5 * u)).round().to_u64(), 6, 36)
+    for side in [-1.0f32, 1.0] {
+        for i in 1..=steps {
+            let x = cx + side * half * i.to_f32() / steps.to_f32()
+            let h = if i == steps { 6.0 * u } else { 3.0 * u }
+            g.rect((x - u).round(), cy - h, 2.0 * u, 2.0 * h, if i == steps { dim } else { dim.alpha(95) })
+        }
+    }
+    g.rect(cx - u, cy - 11.0 * u, 2.0 * u, 22.0 * u, WHITE.alpha(170))
+    let n = std.num.min(v.timing_n, v.style.history)
+    if n == 0 { return }
+    let sum = 0.0f32
+    for i in 0..n {
+        let at = (v.timing_n - n + i) % 24
+        let off = v.timing[at].to_f32() / v.style.range_us
+        sum += off
+        let x = cx - half * std.f32.clamp(off, -1.0, 1.0)
+        let judge = v.hit_judges[at]
+        let col = if judge == 0 { rgb(0x49e5d2) } else { JUDGE_COLORS[judge.to_u64()] }
+        let alpha = if i + 1 == n { 255u8 } else { (180 - (n - i) * 7).to_u8() }
+        g.rect(x - 1.5 * u, cy - 11.0 * u, 3.0 * u, 22.0 * u, col.alpha(alpha))
+    }
+    let avg = cx - half * std.f32.clamp(sum / n.to_f32(), -1.0, 1.0)
+    let tip = vert(avg, cy + 16.0 * u, dim)
+    g.batch.fan(0, g.state, [vert(avg - 7.0 * u, cy + 24.0 * u, dim), vert(avg + 7.0 * u, cy + 24.0 * u, dim), tip])
+}
+
 fn PlayView.judgment(v: PlayView, mut g: Gfx, l: Lanes, snap: actuon_client.session.Snapshot) needs { Access } {
     let cx = l.left + l.w / 2.0
-    let u = std.f32.min(g.unit() * v.style.judge_scale, l.judge_y / 220.0)
+    let u = std.f32.min(g.unit() * v.style.judge_scale, l.base_y / 220.0)
     let unit = g.h / 720.0
-    let y = std.f32.min(l.judge_y * 0.75, l.judge_y - 76.0 * u)
-    let judge = std.f32.clamp(y + v.style.judge_y * unit, 0.0, l.judge_y - 34.0 * u)
-    let combo = std.f32.clamp(y - 62.0 * u + v.style.combo_y * unit, 0.0, l.judge_y - 72.0 * u)
-    let fast_y = std.f32.clamp(y + 32.0 * u + v.style.fast_y * unit, 0.0, l.judge_y - 19.0 * u)
+    let y = std.f32.min(l.base_y * 0.75, l.base_y - 76.0 * u)
+    let judge = std.f32.clamp(y + v.style.judge_y * unit, 0.0, l.base_y - 34.0 * u)
+    let combo_gap = if v.style.meter_half > 0.0 { 125.0f32 } else { 62.0 }
+    let combo = std.f32.clamp(y - combo_gap * u + v.style.combo_y * unit, 0.0, l.base_y - 72.0 * u)
+    let fast_y = std.f32.clamp(y + 32.0 * u + v.style.fast_y * unit, 0.0, l.base_y - 19.0 * u)
     if v.style.meter_half > 0.0 {
-        let gap = if v.style.fast_slow { 54.0f32 } else { 38.0 }
-        let meter = std.f32.clamp(y + gap * u + v.style.meter_y * unit, 0.0, l.judge_y - 15.0 * u)
-        let half = if v.style.meter_half > 110.0 { 0.47f32 } else { 0.4 }
-        v.timing_meter(mut g, cx, meter, std.f32.min(l.w * half, v.style.meter_half * g.unit()), u)
+        let scale = std.f32.min(0.6 * u, l.w / 230.0)
+        let meter = std.f32.clamp(y - 48.0 * u + v.style.meter_y * unit, 11.0 * scale, l.base_y - 24.0 * scale)
+        let half = std.f32.min(l.w / 2.0 - 50.0 * scale, v.style.meter_half * 0.6 * g.unit())
+        v.timing_meter(mut g, cx, meter, half, scale)
     }
     let age = snap.time_us - snap.judge_at_us
     let j = snap.last_judge
@@ -600,19 +702,6 @@ fn PlayView.notes_graph(v: PlayView, mut g: Gfx, x: f32, top: f32, w: f32, h: f3
     }
 }
 
-fn PlayView.timing_meter(v: PlayView, mut g: Gfx, cx: f32, y: f32, half: f32, u: f32) {
-    g.rect(cx - half, y + 7.0 * u, 2.0 * half, u, MUTED.alpha(125))
-    g.rect(cx - u, y, 2.0 * u, 15.0 * u, WHITE)
-    let n = std.num.min(v.timing_n, v.style.history)
-    for i in 0..n {
-        let age = n - i - 1
-        let off = std.f32.clamp(v.timing[(v.timing_n - 1 - age) % 24].to_f32() / v.style.range_us, -1.0, 1.0)
-        let color = if off > 0.0 { CYAN } else if off < 0.0 { AMBER } else { WHITE }
-        let r = if age == 0 { 2.0 * u } else { u }
-        g.rect(cx - off * half - r, y + 2.0 * u, 2.0 * r, 11.0 * u, color.alpha((255 - age * 10).to_u8()))
-    }
-}
-
 fn Gfx.judge_counts(mut g: Gfx, sc: actuon_core.Score, x: f32, y: f32, w: f32, h: f32, compact: bool) needs { Access } {
     let u = g.unit()
     let full = !compact && w >= 122.0 * u && h > 150.0 * u
@@ -652,7 +741,7 @@ fn PlayView.draw_deck(mut v: PlayView, mut g: Gfx, snap: actuon_client.session.S
     let count_y = std.f32.min(ty - 6.0 * u, bottom - 64.0 * u + std.f32.max(min_shift, v.style.counts_y) * u) - count_h
     let score_h = if tower { count_y - 2.0 * gap } else { 154.0 * u }
     v.score_graph(mut g, snap.score, sx, if tower { gap } else { g.h - gap - score_h }, score_w, score_h)
-    let frac = if v.chart.last_time_us > 0 { std.f32.clamp(snap.time_us.to_f32() / v.chart.last_time_us.to_f32(), 0.0, 1.0) } else { 0.0 }
+    let frac = v.progress_fraction(snap.time_us)
     let left_us = std.num.max(v.chart.last_time_us, 0) - std.num.max(snap.time_us, 0)
     let time = if v.style.elapsed { clock_text(snap.time_us) } else { "-${clock_text(left_us.saturating_add(999_999))}" }
     g.text(time, sx, ty, g.scaled(22.0), WHITE)

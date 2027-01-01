@@ -4,6 +4,8 @@ namespace actuon_client.ui
 const SLOTS: [actuon_client.config.SkinSlot; 10] = [.Select, .Decide, .Result, .Beat7, .Beat5, .Beat14, .Beat10, .Popn9, .Beat4, .Beat6]
 
 struct SkinSlotsState {
+    paths: Vec<str> = []
+    drop_values: Vec<str> = []
     /// Every skin file found; `.None` until the listing task answers.
     files: Option<Vec<actuon_client.skins.SkinFile>> = .None
     asked: bool = false
@@ -80,11 +82,11 @@ fn App.open_slot_drop(mut a: App, at: u64) needs { Ui } {
     for i in 2..values.len() { labels.push(folder_and_name(values[i])) }
     a.skinslots.drop_slot = at
     a.skinslots.drop.show(mut a.g, labels, values.index_of(a.skin_of(at)) ?? 0)
+    a.skinslots.drop_values = move values
 }
 
 fn App.choose_slot(mut a: App, i: u64) needs { std.sys.Fs, std.Log } {
-    let values = slot_values(a.skinslots.choices(a.skinslots.drop_slot))
-    if i < values.len() { a.set_skin(a.skinslots.drop_slot, values[i].clone()) }
+    if a.skinslots.drop_values.get_cloned(i) is .Some(path) { a.set_skin(a.skinslots.drop_slot, path) }
 }
 
 fn App.change_slot(mut a: App, at: u64, dir: i32) needs { std.sys.Fs, std.Log } {

@@ -32,7 +32,8 @@ test "built-in play choices are bounded and keep the defaults for unknown values
 fn small_view(mode: actuon_core.Mode) -> PlayView {
     let chart = actuon_core.Chart { mode, title: "T", bpm: 120.0, min_bpm: 100.0, max_bpm: 200.0, total_notes: 1, last_time_us: 1_000_000, notes: [actuon_core.Note { time_us: 0, wav: 0, lane: 0, kind: .Normal }] }
     let notes = actuon_client.scroll.NoteView.new(chart)
-    PlayView { chart, params: actuon_client.session.Params { path: "" }, notes, density: Vec.filled(64, 1u32), density_max: 1 }
+    let windows = actuon_core.scale_windows(actuon_core.NOTE_WINDOWS, chart.judgerank)
+    PlayView { chart, params: actuon_client.session.Params { path: "" }, notes, density: Vec.filled(64, 1u32), density_max: 1, windows }
 }
 
 test "scores group thousands, and ranks follow ninths of the max EX" {
@@ -68,21 +69,55 @@ test "density bars cover the same pixel width at fractional display scales" {
     assert bars == 64
 }
 
-test "timing marks sit between judgment text and the lifted line with fast left and slow right" {
-    let g = Gfx {}
-    let l = Lanes.of(g, .Beat7, actuon_client.config.Config { lift: 0.3 }, false)
+test "osu progress tracks song time and the meter records each hit once" {
+    let g = Gfx { w: 1280.0, h: 720.0 }
     let v = small_view(.Beat7)
-    v.timing[0] = 60_000
-    v.timing[1] = -60_000
-    v.timing_n = 2
+    let sk = ShownSkin { skin: actuon_client.skin.Skin { w: 800.0, osu_progress: .Some((750.0, 40.0)) } }
+    let snap = actuon_client.session.Snapshot { time_us: 500_000, last_judge: 1, judge_at_us: 490_000, last_fast_us: 60_000 }
+    v.osu_hud(mut g, sk, snap)
+    assert v.progress_fraction(snap.time_us) == 0.5
+    assert g.batch.verts[0].x > 1180.0 && g.batch.verts[0].y < 75.0
+    assert g.batch.verts[g.batch.verts.len() - 1].x == 557.5
+    v.osu_hud(mut g, sk, snap)
+    assert v.timing_n == 1 && v.timing[0] == 60_000
+    snap.judge_at_us = 500_000
+    snap.last_fast_us = -60_000
+    v.osu_hud(mut g, sk, snap)
+    assert g.batch.verts[g.batch.verts.len() - 1].x == 640.0
+    let conf = actuon_client.skin_files.Conf {}
+    conf.property.insert("Progress bar", "Off")
+    conf.property.insert("Timing meter", "Off")
+    sk.osu_style = PlayStyle.from_conf(conf)
+    g.batch.reset()
+    v.osu_hud(mut g, sk, snap)
+    assert g.batch.verts.is_empty()
+}
+
+test "timing marks sit above judgment text with fast left and slow right" {
+    let g = Gfx {}
+    let l = Lanes.of(g, .Beat7, actuon_client.config.Config { lift: 0.3, lane_cover: 0.2 }, false)
+    let v = small_view(.Beat7)
+    v.record_timing(actuon_client.session.Snapshot { judge_at_us: 1, last_judge: 1, last_fast_us: 60_000 })
+    v.record_timing(actuon_client.session.Snapshot { judge_at_us: 2, last_judge: 2, last_fast_us: -60_000 })
     provide { Gpu, Fonts, Surfaces } {
         v.judgment(mut g, l, actuon_client.session.Snapshot {})
     }
     let cx = l.left + l.w / 2.0
-    for p in g.batch.verts { assert p.y > l.judge_y * 0.75 + 50.0 * g.unit() && p.y < l.judge_y }
-    assert g.batch.verts[8].x < cx
-    assert g.batch.verts[12].x > cx
+    for p in g.batch.verts { assert p.y > l.base_y * 0.75 - 56.0 * g.unit() && p.y < l.base_y * 0.75 - 32.0 * g.unit() }
+    let end = g.batch.verts.len() - 3
+    assert near(g.batch.verts[end + 2].x, cx) && g.batch.verts[end + 2].y > g.batch.verts[end - 2].y
+    assert g.batch.verts[end - 8].x < cx && g.batch.verts[end - 4].x > cx
+    assert g.batch.verts[end - 4].y == g.batch.verts[end - 8].y
+    assert near(g.batch.verts[end - 2].y - g.batch.verts[end - 4].y, 13.2 * g.unit())
+    assert g.batch.verts[end - 8].r == JUDGE_COLORS[1].r && g.batch.verts[end - 8].g == JUDGE_COLORS[1].g
+    assert g.batch.verts[end - 4].r == JUDGE_COLORS[2].r && g.batch.verts[end - 4].g == JUDGE_COLORS[2].g
     let before = g.batch.verts[0].y
+    g.batch.reset()
+    let plain = Lanes.of(g, .Beat7, actuon_client.config.Config {}, false)
+    provide { Gpu, Fonts, Surfaces } {
+        v.judgment(mut g, plain, actuon_client.session.Snapshot {})
+    }
+    assert g.batch.verts[0].y == before
     g.batch.reset()
     v.style.meter_y = -35.0
     provide { Gpu, Fonts, Surfaces } {

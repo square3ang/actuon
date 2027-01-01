@@ -50,7 +50,7 @@ fn is_play(t: i32) -> bool {
 }
 
 /// Other types are never drawn, so their options would do nothing.
-fn offers_options(t: i32) -> bool { t <= TYPE_RESULT }
+fn offers_options(t: i32) -> bool { t <= TYPE_RESULT || is_play(t) }
 
 fn skip_space(b: [u8], from: u64) -> u64 {
     let i = from
@@ -116,9 +116,18 @@ fn type_of_file(path: str) -> Option<i32> needs { Access } {
     (try std.num.parse_i32(std.text.trim(text[at..end]).clone())).ok()
 }
 
-fn has_type(path: str, want: i32) -> bool needs { Access } {
-    if actuon_client.skin_osu.is_ini(path) { return is_play(want) && actuon_client.skin_osu.has_mania(path) }
-    type_of_file(path) == .Some(want)
+fn ue_source(want: i32, t: i32) -> Option<actuon_core.Mode> {
+    if want != TYPE_BEAT4 && want != TYPE_BEAT6 { return .None }
+    if want == t { return .None }
+    for mode in [actuon_core.Mode.Beat7, .Beat5, .Popn9, .Beat4, .Beat6, .Beat14, .Beat10] {
+        if play_type(mode) == t { return .Some(mode) }
+    }
+    .None
+}
+
+fn skin_type(path: str, want: i32) -> Option<i32> needs { Access } {
+    if !actuon_client.skin_osu.is_ini(path) { return type_of_file(path) }
+    if is_play(want) && actuon_client.skin_osu.has_mania(path) { .Some(want) } else { .None }
 }
 
 /// The skin files of a folder and the folders right under it, its own first.
@@ -155,6 +164,9 @@ pub fn all_files(root: str, stop: Atomic<bool>) -> Vec<SkinFile> needs { Access 
                 if actuon_client.skin_osu.has_mania(path) { for t in OSU_TYPES { out.push(SkinFile { path: path.clone(), type: t }) } }
             } else if type_of_file(path) is .Some(t) {
                 out.push(SkinFile { path: path.clone(), type: t })
+                for want in [TYPE_BEAT4, TYPE_BEAT6] {
+                    if ue_source(want, t).is_some() { out.push(SkinFile { path: path.clone(), type: want }) }
+                }
             }
         }
     }
@@ -169,11 +181,16 @@ pub fn find(root: str, want: i32) -> Option<str> needs { Access } {
     let st = actuon_client.fs.stat(root)?
     let dir = root.clone()
     if !st.is_dir {
-        if has_type(root, want) { return .Some(root.clone()) }
+        if skin_type(root, want) is .Some(t) && (t == want || ue_source(want, t).is_some()) { return .Some(root.clone()) }
         dir = (try std.path.parent(root)).ok()?
     }
-    for path in files_in(dir) { if has_type(path, want) { return .Some(path.clone()) } }
-    .None
+    let fallback: Option<str> = .None
+    for path in files_in(dir) {
+        let .Some(t) = skin_type(path, want) else { continue }
+        if t == want { return .Some(path.clone()) }
+        if ue_source(want, t).is_some() && (fallback.is_none() || t == 0) { fallback = .Some(path.clone()) }
+    }
+    fallback
 }
 
 const SECRET: [u64; 4] = [0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3]
@@ -322,6 +339,10 @@ pub fn options(root: str, want: i32) -> Vec<actuon_client.skin_files.Choice> nee
     if actuon_client.skin_osu.is_ini(path) {
         out = actuon_client.skin_osu.choices()
         if offers_scratch_side(want) { out.push(actuon_client.skin_osu.scratch_side_choice()) }
+        for o in builtin_choices() {
+            if o.name == "Timing meter" || o.name == "Timing range" || o.name == "Timing history" { out.push(o.clone()) }
+        }
+        out.push(actuon_client.skin_files.Choice { kind: .Property, name: "Progress bar", def: "On", choices: ["On", "Off"] })
         return out
     }
     if !offers_options(want) { return out }
@@ -335,17 +356,47 @@ pub fn options(root: str, want: i32) -> Vec<actuon_client.skin_files.Choice> nee
     out
 }
 
+fn fit_ue(mut notes: actuon_client.skin.NoteSet, source: actuon_core.Mode, count: u64) -> bool {
+    let keys: Vec<actuon_client.skin.LaneArt> = []
+    let left = std.f32.INFINITY
+    let right = -std.f32.INFINITY
+    for lane in 0..source.keys() / source.players() {
+        if source.scratch_of(lane).is_some() { continue }
+        let art = notes.lanes[lane.to_u64()]
+        let .Some(p) = art.place else { continue }
+        if p.w <= 0.0 || p.y <= 0.0 { continue }
+        left = std.f32.min(left, p.x)
+        right = std.f32.max(right, p.x + p.w)
+        keys.push(art.clone())
+    }
+    if keys.is_empty() || !(right - left).is_finite() { return false }
+    let width = (right - left) / count.to_f32()
+    for i in 0..notes.lanes.len() {
+        if i >= count { notes.lanes[i] = actuon_client.skin.LaneArt {}; continue }
+        let art = keys[i % keys.len()].clone()
+        let .Some(p) = art.place else { return false }
+        art.place = .Some(actuon_client.skin.Rect { x: left + width * i.to_f32(), w: width, ..p })
+        notes.lanes[i] = move art
+    }
+    true
+}
+
 /// The song reaches a Lua script as it loads. The UI then loads `Skin.images`, and `close` frees the scripts.
 pub fn load(from: actuon_client.skin.Load, song: actuon_client.lua.Song) -> actuon_client.skin.Skin needs { Access } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
     let path = from.path
+    let source: Option<actuon_core.Mode> = if from.mode is .Beat4 | .Beat6 && !actuon_client.skin_osu.is_ini(path) { ue_source(play_type(from.mode), type_of_file(path) ?? -1) } else { .None }
     let skin = if actuon_client.skin_osu.is_ini(path) {
         actuon_client.skin_osu.load(from)?
     } else if is_lr2(path) || actuon_client.skin_files.ends_with_ci(path, ".csv") {
-        actuon_client.skin_lr2.load(from)?
+        actuon_client.skin_lr2.load(actuon_client.skin.Load { mode: source ?? from.mode, ..from.clone() })?
     } else if is_json(path) {
         actuon_client.skin_json.load(from)?
     } else {
         actuon_client.lua.load(from, song)?
+    }
+    if source is .Some(mode) && !fit_ue(mut skin.notes, mode, from.mode.keys().to_u64()) {
+        close(move skin)
+        fail .BadSkin
     }
     skin.path = path.clone()
     skin.mtime = mtime_of(path) ?? 0

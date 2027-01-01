@@ -51,6 +51,7 @@ struct Start {
     table_name: str = ""
     table_level: str = ""
     record: bool = true
+    live_skin: bool = false
     /// Shows the skin's decide screen first.
     decide: bool = false
 }
@@ -86,6 +87,7 @@ struct App {
     skinconf: SkinConfState = SkinConfState {}
     skinslots: SkinSlotsState = SkinSlotsState {}
     skin_preview: Option<SkinPreview> = .None
+    preview_id: u64 = 0
     preview_dirty: bool = false
     practice: PracticeState = PracticeState {}
     versus: VersusState = VersusState {}
@@ -292,6 +294,12 @@ fn App.finish_play(mut a: App, s: actuon_client.session.Session, natural: bool) 
     a.pause = PauseState {}
     a.ending = .None
     if !natural || s.snap.failed { a.sfx(.PlayStop) }
+    if a.load.start.live_skin {
+        a.close_skinconf()
+        a.drop_view()
+        a.scene = .Select
+        return
+    }
     let practised = s.params.practice.is_some()
     let continues = a.course.is_some() && a.stage_done(s, natural)
     if !continues && !practised { a.capture(s, natural) }
@@ -361,7 +369,7 @@ fn App.draw_loading(mut a: App) needs { Ui } {
     let elapsed = now - a.load.at
     let frac = a.load.fraction()
     if a.load.skin_at != 0 && std.mem.take(mut a.play_skin) is .Some(sk) {
-        let plain = sk.skin.plain_loading
+        let plain = sk.skin.osu_progress.is_some()
         if !plain {
             a.skin_state.load_frac = frac
             a.paint_loading(mut sk, elapsed.to_i64())
@@ -410,8 +418,8 @@ fn App.key_play(mut a: App, sc: u32) needs { Ui } {
         KEY_RIGHT => a.seek_by(5_000_000),
         KEY_UP => a.cfg.green_ms += 25,
         KEY_DOWN => a.cfg.green_ms = std.num.max(a.cfg.green_ms, 75) - 25,
-        KEY_PAGEUP => a.move_cover(0.02),
-        KEY_PAGEDOWN => a.move_cover(-0.02),
+        KEY_PAGEUP => a.move_cover(-0.02),
+        KEY_PAGEDOWN => a.move_cover(0.02),
         KEY_HOME => a.cfg.set_lift(a.cfg.lift + 0.02),
         KEY_END => a.cfg.set_lift(a.cfg.lift - 0.02),
         KEY_INSERT => a.cfg.set_hidden(a.cfg.hidden + 0.02),
@@ -423,7 +431,7 @@ fn App.key_play(mut a: App, sc: u32) needs { Ui } {
 fn App.seek_by(mut a: App, us: i64) { if a.is_autoplay() { a.wishes.push(.Seek(std.num.max(a.now.snap.time_us + us, 0))) } }
 
 fn App.click_seek(mut a: App, x: f32) {
-    if !a.is_autoplay() || a.g.w <= 0.0 { return }
+    if a.load.start.live_skin || !a.is_autoplay() || a.g.w <= 0.0 { return }
     if a.view is .Some(v) { a.wishes.push(.Seek((x.to_f64() / a.g.w.to_f64() * v.chart.last_time_us.to_f64()).to_i64())) }
 }
 
@@ -443,6 +451,13 @@ fn App.key(mut a: App, sc: u32, ns: u64, down: bool, repeat: bool) needs { Ui } 
         return
     }
     if a.pad(sc.to_u16(), down, repeat) { return }
+    if a.scene is .Play && a.load.start.live_skin {
+        if !down { return }
+        if sc == KEY_TAB {
+            if !repeat { a.skinconf.left = !a.skinconf.left }
+        } else { a.key_skinconf(sc) }
+        return
+    }
     if a.scene is .Play {
         if !down || repeat { return }
         return if a.pause.open { a.key_pause(sc) } else { a.key_play(sc) }

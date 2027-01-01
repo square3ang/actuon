@@ -84,7 +84,7 @@ fn row(en: str) -> Option<u64> {
 }
 
 // Sorted by the English text, in bytes.
-const ROWS: [[str; 4]; 526] = [
+const ROWS: [[str; 4]; 531] = [
     ["0 Search", "0 검색", "0 検索", "0 搜索"],
     ["10-Key", "10키", "10鍵", "10键"],
     ["10-Key Play", "10키 플레이", "10鍵プレイ", "10 键游玩"],
@@ -216,6 +216,7 @@ const ROWS: [[str; 4]; 526] = [
     ["Downloading {d}%", "다운로드 중 {d}%", "ダウンロード中 {d}%", "正在下载 {d}%"],
     ["Downloading...", "다운로드 중...", "ダウンロード中...", "正在下载..."],
     ["During Play", "플레이 중 단축키", "プレイ中の操作", "游玩时的快捷键"],
+    ["EARLY", "EARLY", "EARLY", "EARLY"],
     ["END", "끝", "終了", "结束"],
     ["EX Hard Clear", "EX 하드 클리어", "EXハードクリア", "EX 困难通关"],
     ["EX Score", "EX 점수", "EXスコア", "EX 分数"],
@@ -302,6 +303,7 @@ const ROWS: [[str; 4]; 526] = [
     ["Key beams", "키 빔", "キービーム", "按键光束"],
     ["L Scoreboard: Left", "L 점수판: 왼쪽", "L スコアボード: 左", "L 计分板：左"],
     ["L Scoreboard: Right", "L 점수판: 오른쪽", "L スコアボード: 右", "L 计分板：右"],
+    ["LATE", "LATE", "LATE", "LATE"],
     ["LENGTH", "길이", "長さ", "时长"],
     ["LEVEL", "레벨", "レベル", "等级"],
     ["LIBRARY", "라이브러리", "ライブラリ", "曲库"],
@@ -318,6 +320,7 @@ const ROWS: [[str; 4]; 526] = [
     ["Lift", "리프트", "リフト", "LIFT"],
     ["Light Assist Easy", "라이트 어시스트 이지", "ライトアシストイージー", "轻度辅助简单通关"],
     ["Like beatoraja, this counts visual aids as assists. Only the assist lamp is saved.", "beatoraja와 마찬가지로 화면 표시 보조도 어시스트로 처리해요. 어시스트 램프만 기록돼요.", "beatorajaと同様、表示補助もアシスト扱いになり、アシストランプのみ記録されます。", "与 beatoraja 一样，显示辅助也算作辅助。开启后只记录辅助通关灯。"],
+    ["Live Skin Settings", "스킨 실시간 설정", "スキンのリアルタイム設定", "实时皮肤设置"],
     ["Loading table...", "난이도표 불러오는 중...", "難易度表を読み込み中...", "正在加载难度表..."],
     ["Loading tables...", "난이도표 불러오는 중...", "難易度表を読み込み中...", "正在加载难度表..."],
     ["Loading...", "불러오는 중...", "読み込み中...", "加载中..."],
@@ -420,6 +423,7 @@ const ROWS: [[str; 4]; 526] = [
     ["Preview", "미리보기", "プレビュー", "预览"],
     ["Preview unavailable", "미리보기를 불러올 수 없어요", "プレビューを表示できません", "无法预览"],
     ["Previous", "이전", "前へ", "上一页"],
+    ["Progress bar", "곡 진행률", "曲の進行状況", "歌曲进度"],
     ["Put each skin in a separate folder here, then choose it in Skin settings.", "스킨마다 별도 폴더를 만들어 여기에 넣고 스킨 설정에서 선택하세요.", "スキンをフォルダごとに分けてここに置き、スキン設定で選んでください。", "将每款皮肤分别放在这里的独立文件夹中，然后在皮肤设置中选择。"],
     ["QUIT", "그만두기", "終了", "退出"],
     ["Queue: #{d}", "대기 순서: {d}번째", "順番待ち: {d} 番目", "排队第 {d} 位"],
@@ -512,6 +516,7 @@ const ROWS: [[str; 4]; 526] = [
     ["TABLE", "난이도표", "難易度表", "难度表"],
     ["TITLE", "제목", "タイトル", "标题"],
     ["Tab Change chart", "Tab 채보 바꾸기", "Tab 譜面を変更", "Tab 更换谱面"],
+    ["Tab: Move panel   Esc: Back", "Tab: 패널 이동   Esc: 돌아가기", "Tab: パネル移動   Esc: 戻る", "Tab：移动面板   Esc：返回"],
     ["Table", "난이도표", "難易度表", "难度表"],
     ["Table Standings", "난이도표 순위", "難易度表順位", "难度表排名"],
     ["Table URLs must start with http:// or https://", "난이도표 주소는 http:// 또는 https://로 시작해야 해요", "難易度表のURLは http:// または https:// で始めてください", "难度表地址须以 http:// 或 https:// 开头"],

@@ -36,6 +36,7 @@ SCREENS = {
     "settings_audio": (tab(4, "Return"), [], EXACT),
     "settings_display": (tab(5, "Return"), [], EXACT),
     "settings_skin": (tab(6, "Return"), [], EXACT),
+    "live_skin": (["Return", "Return", "Down", "F3"], [], MOVING),
     "settings_timing": (tab(7, "Return"), [], EXACT),
     "settings_edit": (tab(7, "Return", "Return"), [], EXACT),
     "settings_scores": (tab(8, "Return"), [], EXACT),
@@ -43,6 +44,7 @@ SCREENS = {
     "settings_controls": (tab(10, "Return"), [], EXACT),
     "settings_capture": (tab(10, "Return", "Down", "Return"), [], EXACT),
     "play": ([], [chart, "--auto"], MOVING),
+    "play_osu": ([], [chart, "--auto"], MOVING),
     "play_video": ([], [], MOVING),
     "play_double": ([], [os.path.join(root, "tests/charts/double.bme"), "--auto"], MOVING),
     "result": ([], [chart, "--auto"], EXACT),
@@ -72,8 +74,13 @@ def render(name):
                 f.write("#TITLE Video\n#BPM 120\n#BMP01 video.mpg\n#00004:01\n#00111:01\n#00411:01\n")
             args = [song, "--auto"]
             wait = 6500
+        config = {"roots": [os.path.join(root, "tests/charts")], "tables": [], "ir_url": SIGNED_IN["ir_url"]}
+        if name == "play_osu":
+            config["skin"] = os.path.join(data, "skin.ini")
+            with open(config["skin"], "w") as f:
+                f.write("[Mania]\nKeys: 8\nColumnStart: 120\n")
         with open(os.path.join(cfg, "config.json"), "w") as f:
-            json.dump({"roots": [os.path.join(root, "tests/charts")], "tables": [], "ir_url": SIGNED_IN["ir_url"], **(SIGNED_IN if name.startswith("versus") else {})}, f)
+            json.dump({**config, **(SIGNED_IN if name.startswith("versus") else {})}, f)
         # xvfb-run -a races when several start at once, so each screen gets its own display.
         display = str(100 + list(SCREENS).index(name))
         cmd = ["xvfb-run", "-n", display, "-s", "-screen 0 1280x720x24", binary, *args, "--null-audio", "--shot", path, "--shot-after-ms", str(wait)]

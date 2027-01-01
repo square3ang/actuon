@@ -6,6 +6,8 @@ struct SkinConfState {
     conf: actuon_client.skin_files.Conf = actuon_client.skin_files.Conf {}
     cursor: u64 = 0
     first: u64 = 0
+    left: bool = false
+    reload: bool = false
     root: str = ""
     slot: actuon_client.config.SkinSlot = .Select
 }
@@ -22,6 +24,18 @@ fn App.open_skinconf(mut a: App, slot: actuon_client.config.SkinSlot) needs { Ui
 }
 
 fn App.close_skinconf(mut a: App) { a.skinconf = SkinConfState {} }
+
+fn App.draw_live_skin(mut a: App) needs { Ui } {
+    let u = a.g.unit()
+    let w = std.f32.min(480.0 * u, a.g.w * 0.48)
+    let x = if a.skinconf.left { 0.0f32 } else { a.g.w - w }
+    let bottom = a.g.h - 46.0 * u
+    a.g.rect(x, 0.0, w, a.g.h, WELL.alpha(243))
+    if a.g.wheel != 0.0 { a.key_skinconf(if a.g.wheel > 0.0 { KEY_UP } else { KEY_DOWN }) }
+    a.draw_skinconf(x, w, bottom)
+    a.g.text_clip(a.g.tr("Tab: Move panel   Esc: Back"), x + 20.0 * u, bottom + 8.0 * u, w - 40.0 * u, a.g.scaled(14.0), DIM)
+    if !a.skinconf.is_open() { a.ending = .Some(false) }
+}
 
 fn SkinConfState.picked(s: SkinConfState, o: actuon_client.skin_files.Choice) -> str {
     let map = if o.kind is .Property { s.conf.property.clone() } else { s.conf.file.clone() }
@@ -51,7 +65,15 @@ fn App.change_skinconf(mut a: App, row: u64, dir: i32) needs { std.sys.Fs, std.L
         if o.kind is .Property { a.skinconf.conf.property.insert(o.name.clone(), next) } else { a.skinconf.conf.file.insert(o.name.clone(), next) }
     }
     a.sfx(.Adjust)
-    if (try actuon_client.skins.save_conf(a.data, a.skinconf.root, actuon_client.skins.slot_type(a.skinconf.slot), a.skinconf.conf)) is .Err(err) { std.Log.error("skin settings not saved: $err") }
+    if (try actuon_client.skins.save_conf(a.data, a.skinconf.root, actuon_client.skins.slot_type(a.skinconf.slot), a.skinconf.conf)) is .Err(err) {
+        std.Log.error("skin settings not saved: $err")
+        a.skinconf.conf = actuon_client.skins.load_conf(a.data, a.skinconf.root, actuon_client.skins.slot_type(a.skinconf.slot))
+        return
+    }
+    if a.scene is .Play {
+        a.skinconf.reload = true
+        return
+    }
     if a.skinconf.root.is_empty() && a.skin_preview is .Some(p) && p.slot == a.skinconf.slot && p.root.is_empty() {
         if std.mem.take(mut a.skin_preview) is .Some(preview) {
             preview.view.style = PlayStyle.from_conf(a.skinconf.conf)

@@ -8,6 +8,76 @@ struct SkinPreview {
     view: PlayView
     state: actuon_client.skin.State
     since: u64
+    loading: bool = false
+}
+
+struct PreviewJob {
+    id: u64
+    root: str
+    slot: actuon_client.config.SkinSlot
+    mode: actuon_core.Mode
+    song: actuon_client.lua.Song
+    aspect: f32
+    cached: Set<str>
+}
+
+enum PreviewPart {
+    Art(str, Option<Pixels>),
+    Ready(Option<ShownSkin>),
+}
+
+fn Jobs.load_previews(j: Jobs, data: str) needs { actuon_client.skins.Access, Surfaces, std.Log } {
+    loop {
+        let job = j.previews.recv() ?? return
+        if j.preview_id.load(.Acquire) != job.id { continue }
+        let shown = read_skin(data, job.root, job.slot, job.mode, job.song, job.aspect)
+        if shown is .Some(sk) {
+            for image in sk.skin.images {
+                if j.preview_id.load(.Acquire) != job.id { break }
+                let .Some(path) = image.path else { continue }
+                if !job.cached.insert(path.clone()) { continue }
+                let pixels: Option<Pixels> = if is_video(path) { .None } else { read_skin_image(path) }
+                if j.preview_parts.send((job.id, PreviewPart.Art(path.clone(), move pixels))).is_err() { break }
+            }
+        }
+        let lua = if shown is .Some(sk) { sk.skin.lua } else { 0u64 }
+        if j.preview_id.load(.Acquire) != job.id || j.preview_parts.send((job.id, PreviewPart.Ready(move shown))).is_err() {
+            if lua != 0 { actuon_client.lua.Lua.close(lua) }
+        }
+    }
+}
+
+fn App.update_skin_preview(mut a: App, j: Jobs) needs { Ui } {
+    if j.preview_id.load(.Acquire) != a.preview_id {
+        j.preview_id.store(a.preview_id, .Release)
+        if a.skin_preview is .Some(p) && p.loading {
+            let cached: Set<str> = Set.new()
+            for path in a.skin_art.keys() { let _ = cached.insert(path.clone()) }
+            let _ = j.previews.try_send(PreviewJob { id: a.preview_id, root: p.root.clone(), slot: p.slot, mode: p.play.chart.mode, song: p.state.song(p.slot != .Result), aspect: a.g.w / a.g.h, cached })
+        }
+    }
+    let began = Ticks.ms()
+    while Ticks.ms() - began < 3 {
+        let .Ok((id, part)) = j.preview_parts.try_recv() else { break }
+        match move part {
+            .Art(path, pixels) => if id == a.preview_id && !a.skin_art.contains(path) {
+                let media: Media = if is_video(path) { load_video(mut a.g, path) } else if pixels is .Some(img) && a.g.texture_fitted(img) is .Some(t) { .Image(t) } else { .None }
+                a.skin_art.insert(move path, media)
+            },
+            .Ready(shown) => {
+                if id != a.preview_id { close_skin(mut shown); continue }
+                let .Some(p) = std.mem.take(mut a.skin_preview) else { close_skin(mut shown); continue }
+                if std.mem.take(mut shown) is .Some(sk) {
+                    a.bind_skin_art(mut sk)
+                    p.shown = .Some(move sk)
+                }
+                p.since = Ticks.ms()
+                p.loading = false
+                a.skin_preview = .Some(move p)
+                a.prune_skin_art()
+            },
+        }
+    }
 }
 
 fn preview_session(mode: actuon_core.Mode, cfg: actuon_client.config.Config) -> actuon_client.session.Session {
@@ -28,13 +98,18 @@ fn preview_session(mode: actuon_core.Mode, cfg: actuon_client.config.Config) -> 
 
 fn App.close_skin_preview(mut a: App) needs { actuon_client.lua.Lua, Videos } {
     if std.mem.take(mut a.skin_preview) is .Some(p) {
+        a.preview_id += 1
         close_skin(mut p.shown)
         a.prune_skin_art()
     }
 }
 
 fn App.open_skin_preview(mut a: App, slot: actuon_client.config.SkinSlot, root: str) needs { Ui } {
-    if std.mem.take(mut a.skin_preview) is .Some(old) { close_skin(mut old.shown) }
+    a.preview_id += 1
+    if std.mem.take(mut a.skin_preview) is .Some(old) {
+        close_skin(mut old.shown)
+        if old.loading || root.is_empty() { a.prune_skin_art() }
+    }
     a.preview_dirty = false
     let mode: actuon_core.Mode = match slot {
         .Beat4 => .Beat4, .Beat5 => .Beat5, .Beat6 => .Beat6, .Beat10 => .Beat10,
@@ -51,13 +126,11 @@ fn App.open_skin_preview(mut a: App, slot: actuon_client.config.SkinSlot, root: 
         state.clear = .Max
         state.show_clear = true
     }
-    let shown = a.load_skin(slot, mode, state.song(slot != .Result), .Some(root.clone()))
     let view = PlayView.new(play)
     if root.is_empty() {
         view.style = PlayStyle.from_conf(actuon_client.skins.load_conf(a.data, "", actuon_client.skins.play_type(mode)))
     }
-    a.skin_preview = .Some(SkinPreview { slot, root: root.clone(), shown, play, view, state, since: Ticks.ms() })
-    a.prune_skin_art()
+    a.skin_preview = .Some(SkinPreview { slot, root: root.clone(), shown: .None, play, view, state, since: Ticks.ms(), loading: !root.is_empty() })
 }
 
 fn App.preview_root(a: App, slot: actuon_client.config.SkinSlot) -> str {
@@ -70,7 +143,7 @@ fn App.preview_root(a: App, slot: actuon_client.config.SkinSlot) -> str {
         let at = a.skinslots.drop.cursor
         if at == 0 { return a.cfg.skin.clone() }
         if at == 1 { return "" }
-        return a.skinslots.choices(a.skinslots.drop_slot).get_cloned(at - 2) ?? ""
+        return a.skinslots.drop_values.get_cloned(at) ?? ""
     }
     a.cfg.skin_for(slot)
 }
@@ -93,7 +166,7 @@ fn App.draw_skin_preview(mut a: App, x: f32, w: f32, bottom: f32) needs { Ui } {
     a.g.rect(left, y, width, h, BG)
     let failed = !root.is_empty() && p.shown.is_none()
     if failed {
-        a.g.text_centered(a.g.tr("Preview unavailable"), x + w / 2.0, y + h / 2.0 - 10.0 * u, a.g.scaled(16.0), DIM)
+        a.g.text_centered(a.g.tr(if p.loading { "Loading..." } else { "Preview unavailable" }), x + w / 2.0, y + h / 2.0 - 10.0 * u, a.g.scaled(16.0), DIM)
     } else {
         a.g.clip(0.0, 0.0, a.g.w, a.g.h)
         let first = a.g.batch.verts.len()
@@ -129,6 +202,12 @@ fn App.paint_preview(mut a: App, mut p: SkinPreview) needs { Ui } {
         if t < p.play.snap.time_us { p.play.seek(t) }
         let _ = p.play.step(actuon_client.session.Tick { now_us: t }, [])
     }
+    let snap = p.play.snap.clone()
+    // Perfect autoplay never shows FAST/SLOW or moves the timing marks.
+    if a.skinconf.is_open() && snap.last_judge == 0 {
+        snap.last_judge = 1
+        snap.last_fast_us = if snap.score.combo % 2 == 0 { 24_000 } else { -18_000 }
+    }
     if std.mem.take(mut p.shown) is .Some(sk) {
         let mouse = actuon_client.skin.Mouse {}
         let drawn = match p.slot {
@@ -148,6 +227,7 @@ fn App.paint_preview(mut a: App, mut p: SkinPreview) needs { Ui } {
             _ => actuon_client.skin.draw_play(sk.skin, mut p.state, p.play, mut p.view.notes, a.cfg, w, h, mouse),
         }
         a.paint(mut sk, drawn, ms, true)
+        p.view.osu_hud(mut a.g, sk, snap)
         p.shown = .Some(move sk)
     } else if p.slot is .Select | .Decide | .Result {
         let demo = App { data: "", db: a.db, g: std.mem.replace(mut a.g, Gfx {}) }
@@ -170,12 +250,7 @@ fn App.paint_preview(mut a: App, mut p: SkinPreview) needs { Ui } {
         demo.g.hits_blocked = blocked
         a.g = move demo.g
     } else {
-        let now = Moment { snap: p.play.snap.clone(), states: p.play.note_states().to_vec() }
-        // Perfect autoplay never shows FAST/SLOW or moves the timing marks.
-        if a.skinconf.is_open() && now.snap.last_judge == 0 {
-            now.snap.last_judge = 1
-            now.snap.last_fast_us = if now.snap.score.combo % 2 == 0 { 24_000 } else { -18_000 }
-        }
+        let now = Moment { snap, states: p.play.note_states().to_vec() }
         p.view.draw(mut a.g, now, a.cfg, "")
     }
 }
@@ -186,6 +261,32 @@ test "preview lanes stay within the selected play mode" {
         assert s.chart.mode == mode && s.chart.notes.all({ n => n.lane < mode.keys() })
         let _ = s.step(actuon_client.session.Tick { now_us: 2000000 }, [])
         assert s.snap.score.ex_score() > 0
+    }
+}
+
+test "only the latest preview can attach its skin or images" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let tmp = std.test.TempDir.with_prefix("skin-preview")?
+        defer tmp.close()?
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "${tmp.path()}/", db }
+        let j = Jobs.new()
+        defer Jobs.close(move j)
+        std.sys.write_text(tmp.join("skin.ini")?, "[Mania]\nKeys: 8\nHitPosition: 350\n")?
+        a.open_skin_preview(.Beat7, "old")
+        a.update_skin_preview(j)
+        let old = a.preview_id
+        a.open_skin_preview(.Beat7, tmp.path())
+        let _ = j.preview_parts.try_send((old, PreviewPart.Art("old.png", .None)))
+        let _ = j.preview_parts.try_send((old, PreviewPart.Ready(.None)))
+        a.update_skin_preview(j)
+        assert !a.skin_art.contains("old.png") && a.skin_preview is .Some(p) && p.loading
+        j.previews.close()
+        j.load_previews(a.data)
+        a.update_skin_preview(j)
+        assert a.skin_preview is .Some(p) && !p.loading && p.shown is .Some(sk) && sk.skin.osu_progress.is_some()
+        a.close_skin_preview()
     }
 }
 

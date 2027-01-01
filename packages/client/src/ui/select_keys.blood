@@ -91,6 +91,12 @@ fn App.key_select(mut a: App, sc: u32) needs { Ui } {
         KEY_PAGEDOWN => a.move_cursor(std.num.min(a.sel.cursor + 15, n.saturating_sub(1))),
         KEY_RETURN => a.open_row(),
         KEY_ESCAPE => a.go_back(),
+        KEY_F3 => if a.sel.song() is .Some(song) && !a.versus.picking {
+            let start = a.song_start(song)
+            start.live_skin = true
+            start.params.autoplay = true
+            a.start_play(move start)
+        },
         KEY_F4 => {
             a.sel.sort = cycle(a.sel.sort, SORT_COUNT, 1)
             a.reload()
@@ -245,6 +251,7 @@ fn App.pad(mut a: App, code: u16, down: bool, repeat: bool) -> bool needs { Ui }
     if code.to_u32() == KEY_5 && !bound { a.sel.detail_held = down && a.scene is .Select && !a.sel.searching }
     let panel = a.sel.panel()
     if panel != was { a.sel.pad_scroll = 0 }
+    if a.scene is .Play && a.load.start.live_skin { return false }
     if a.sel.query.is_some() || a.sel.searching {
         a.sel.pad_scroll = 0
         return false
@@ -312,7 +319,7 @@ fn App.start_tap(mut a: App, now_ms: u64) {
 fn App.tick_pad(mut a: App, now_ms: u64) needs { Ui } {
     if !a.cfg.beatoraja_select { return }
     if a.scene is .Select { return a.tick_pad_scroll(now_ms) }
-    if !(a.scene is .Play) || a.pause.open { return }
+    if !(a.scene is .Play) || a.pause.open || a.load.start.live_skin { return }
     if a.sel.start_held && a.sel.select_held {
         if a.sel.exit_since_ms == 0 { a.sel.exit_since_ms = now_ms }
         if now_ms - a.sel.exit_since_ms >= PLAY_EXIT_HOLD_MS {

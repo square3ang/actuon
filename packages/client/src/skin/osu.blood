@@ -26,6 +26,8 @@ pub fn has_mania(path: str) -> bool needs { std.sys.Fs } {
 
 /// Mania repeats its section per key count, and `Keys` may come anywhere in one. The last value of a key wins.
 fn section(text: str, name: str, keys: Option<u8> = .None) -> Map<str, str> {
+    let nearest: Map<str, str> = Map.new()
+    let distance = 32i64
     // As osu!, what comes before any header counts as [General].
     let cur: Option<Map<str, str>> = if name == "General" { .Some(Map.new()) } else { .None }
     for raw in text.split("\n") {
@@ -34,7 +36,16 @@ fn section(text: str, name: str, keys: Option<u8> = .None) -> Map<str, str> {
             let same = line[1..line.len() - 1] == name
             // Only mania repeats a section as a new one.
             if same && keys.is_none() && cur.is_some() { continue }
-            if cur is .Some(done) { if serves(done, keys) { return done.clone() } }
+            if std.mem.take(mut cur) is .Some(done) {
+                if serves(done, keys) { return done.clone() }
+                if keys is .Some(want) && (want == 4 || want == 6) {
+                    let n = std.num.parse_i64(done.lookup("Keys") ?? "") ?? 0
+                    if n > 0 && n <= 18 && (n - want.to_i64()).abs() < distance {
+                        nearest = move done
+                        distance = (n - want.to_i64()).abs()
+                    }
+                }
+            }
             cur = if same { .Some(Map.new()) } else { .None }
             continue
         }
@@ -46,7 +57,11 @@ fn section(text: str, name: str, keys: Option<u8> = .None) -> Map<str, str> {
         }
     }
     if cur is .Some(last) && serves(last, keys) { return last.clone() }
-    Map.new()
+    if cur is .Some(last) && keys is .Some(want) && (want == 4 || want == 6) {
+        let n = std.num.parse_i64(last.lookup("Keys") ?? "") ?? 0
+        if n > 0 && n <= 18 && (n - want.to_i64()).abs() < distance { return last.clone() }
+    }
+    nearest
 }
 
 fn serves(sec: Map<str, str>, keys: Option<u8>) -> bool {
@@ -146,14 +161,14 @@ fn Build.note_image(mut b: Build, col: u64, suffix: str, kind: str) -> Option<Im
 
 fn at_rest(x: f32, y: f32, w: f32, h: f32, c: [f32; 4] = WHITE) -> Vec<actuon_client.skin.Key> { [actuon_client.skin.Key { x, y, w, h, r: c[0], g: c[1], b: c[2], a: c[3] }] }
 
-fn Build.rect(mut b: Build, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
+fn Build.rect(mut b: Build, x: f32, y: f32, w: f32, h: f32, c: [f32; 4], lifted: bool = false) {
     let solid = actuon_client.skin.Color { r: actuon_client.skin.byte(c[0]), g: actuon_client.skin.byte(c[1]), b: actuon_client.skin.byte(c[2]) }
-    b.skin.objects.push(actuon_client.skin.Object { src: solid_src(solid), keys: at_rest(x, y, w, h, c) })
+    b.skin.objects.push(actuon_client.skin.Object { src: solid_src(solid), keys: at_rest(x, y, w, h, c), lifted })
 }
 
 fn solid_src(c: actuon_client.skin.Color) -> actuon_client.skin.Src { actuon_client.skin.Src { solid: .Some(c) } }
 
-fn Build.sprite(mut b: Build, img: Image, x: f32, y: f32, w: f32, h: f32) { b.skin.objects.push(actuon_client.skin.Object { src: img.src(), keys: at_rest(x, y, w, h) }) }
+fn Build.sprite(mut b: Build, img: Image, x: f32, y: f32, w: f32, h: f32, lifted: bool = false) { b.skin.objects.push(actuon_client.skin.Object { src: img.src(), keys: at_rest(x, y, w, h), lifted }) }
 
 /// LegacyManiaColumnElement: the middle of an odd count is special, the rest alternate from the edges.
 fn column_kind(col: u64, n: u64) -> str { if n % 2 == 1 && col == n / 2 { "S" } else if std.num.min(col, n - 1 - col) % 2 == 0 { "1" } else { "2" } }
@@ -192,7 +207,7 @@ fn Build.keys(mut b: Build, mode: actuon_core.Mode, l: Layout) needs { std.sys.F
             let suffix = if down { "D" } else { "" }
             let .Some(img) = b.image("KeyImage$i$suffix", "mania-key$kind$suffix", false) else { continue }
             let h = img.h / UNIT
-            b.skin.objects.push(actuon_client.skin.Object { src: img.src(), ops: [if down { held } else { 0 - held }], keys: at_rest(l.xs[i], STAGE_H - h, l.ws[i], h) })
+            b.skin.objects.push(actuon_client.skin.Object { src: img.src(), lifted: true, ops: [if down { held } else { 0 - held }], keys: at_rest(l.xs[i], STAGE_H - h, l.ws[i], h) })
         }
     }
 }
@@ -326,6 +341,7 @@ fn Build.accuracy(mut b: Build, font: Font, prefix: str, overlap: f32, y: f32) n
         b.sprite(img, right, y, img.w * scale, img.h * scale)
     }
     right -= (w - gap) * 3.0
+    b.skin.osu_progress = .Some((right - 13.0, y + h / 2.0))
     let whole = font.number(actuon_client.skin.ACC_WHOLE, 3, gap, at_rest(right, y, w, h))
     whole.digit_cells = true
     b.skin.objects.push(whole)
@@ -368,6 +384,7 @@ fn Build.lighting(mut b: Build, general: Map<str, str>, mode: actuon_core.Mode, 
             b.skin.objects.push(actuon_client.skin.Object {
                 src: img.src(),
                 blend: 2,
+                lifted: true,
                 timer: 50 + code,
                 loop_ms: -1,
                 keys: [actuon_client.skin.Key { time: 0, a: 0.0, ..shown }, shown, actuon_client.skin.Key { time: 200, a: 0.0, ..shown }],
@@ -376,7 +393,7 @@ fn Build.lighting(mut b: Build, general: Map<str, str>, mode: actuon_core.Mode, 
         if long is .Some(img) {
             let s = light_scale(b.mania, general, "LightingLWidth", i, l.ws[i])
             let (w, h) = (img.w * s / UNIT, img.h * s / UNIT)
-            b.skin.objects.push(actuon_client.skin.Object { src: img.src(), blend: 2, timer: 70 + code, keys: at_rest(cx - w / 2.0, hit - h / 2.0, w, h) })
+            b.skin.objects.push(actuon_client.skin.Object { src: img.src(), lifted: true, blend: 2, timer: 70 + code, keys: at_rest(cx - w / 2.0, hit - h / 2.0, w, h) })
         }
     }
 }
@@ -432,14 +449,14 @@ fn Build.columns(mut b: Build, mode: actuon_core.Mode, l: Layout) needs { std.sy
         let .Some(img) = light else { continue }
         let tint = colour(b.mania, "ColourLight${i + 1}", WHITE)
         let h = img.h / UNIT
-        b.skin.objects.push(actuon_client.skin.Object { src: img.src(), timer: 100 + actuon_client.skin.lane_timer(mode, l.order[i]), keys: at_rest(l.xs[i], light_y - h, l.ws[i], h, tint) })
+        b.skin.objects.push(actuon_client.skin.Object { src: img.src(), lifted: true, timer: 100 + actuon_client.skin.lane_timer(mode, l.order[i]), keys: at_rest(l.xs[i], light_y - h, l.ws[i], h, tint) })
     }
     let line = colour(b.mania, "ColourColumnLine", WHITE)
     for i in 0..n + 1 {
         let w = list_at(b.mania, "ColumnLineWidth", i, 2.0) * 0.74 / UNIT
         if w <= 0.0 { continue }
         let x = if i < n { l.xs[i] } else { l.x + l.w }
-        b.rect(x - w / 2.0, 0.0, w, hit, line)
+        b.rect(x - w / 2.0, 0.0, w, hit, line, true)
     }
 }
 
@@ -455,29 +472,58 @@ fn Build.stage(mut b: Build, mode: actuon_core.Mode, l: Layout, conf: actuon_cli
     if b.image("StageHint", "mania-stage-hint", false) is .Some(img) {
         // LegacyHitTarget's height scale, centred on the hit line.
         let h = img.h * 0.9 * 1.6025 / UNIT
-        b.sprite(img, l.x, hit - h / 2.0, l.w, h)
+        b.sprite(img, l.x, hit - h / 2.0, l.w, h, true)
     }
     if flag(b.mania, "JudgementLine", true) {
         let line = colour(b.mania, "ColourJudgementLine", WHITE)
-        b.rect(l.x, hit, l.w, 1.0 / UNIT, line)
+        b.rect(l.x, hit, l.w, 1.0 / UNIT, line, true)
     }
-    if b.image("StageBottom", "mania-stage-bottom", true) is .Some(img) { b.sprite(img, l.x + l.w / 2.0 - img.w / 2.0, STAGE_H - img.h, img.w, img.h) }
+    if b.image("StageBottom", "mania-stage-bottom", true) is .Some(img) { b.sprite(img, l.x + l.w / 2.0 - img.w / 2.0, STAGE_H - img.h, img.w, img.h, true) }
 }
 
 /// `aspect` is the window's width over height. Narrower than 4:3 squashes instead, as the stage is placed from the left and would fall off the right.
 pub fn canvas_width(aspect: f32) -> f32 { STAGE_H * std.f32.max(aspect, 4.0 / 3.0) }
 
-/// A key count the ini has no section for takes every default, as in lazer.
+fn ue_columns(mut mania: Map<str, str>, count: u64) {
+    let source = std.num.parse_u64(mania.lookup("Keys") ?? "") ?? return
+    if source == count || source == 0 || source > 18 { return }
+    let span = 0.0f32
+    for i in 0..source {
+        span += list_at(mania, "ColumnWidth", i, 30.0)
+        if i + 1 < source { span += list_at(mania, "ColumnSpacing", i, 0.0) }
+    }
+    let width = if span.is_finite() && span > 0.0 { span / count.to_f32() } else { 30.0f32 }
+    let widths: Vec<str> = []
+    for i in 0..count {
+        widths.push("$width")
+        if i < source { continue }
+        let col = i % source
+        for suffix in ["", "D"] {
+            if mania.lookup("KeyImage$col$suffix") is .Some(path) { mania.insert("KeyImage$i$suffix", path.clone()) }
+        }
+        for suffix in ["", "H", "L", "T"] {
+            if mania.lookup("NoteImage$col$suffix") is .Some(path) { mania.insert("NoteImage$i$suffix", path.clone()) }
+        }
+        for key in ["Colour", "ColourLight"] {
+            if mania.lookup("$key${col + 1}") is .Some(c) { mania.insert("$key${i + 1}", c.clone()) }
+        }
+    }
+    mania.insert("ColumnWidth", std.text.join(widths, ","))
+    mania.insert("ColumnSpacing", "0")
+}
+
 pub fn load(from: actuon_client.skin.Load) -> actuon_client.skin.Skin needs { std.sys.Fs, Stbi } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
     let text = read_ini(from.path)?
     let general = section(text, "General")
     let fonts = section(text, "Fonts")
     let b = Build {
-        skin: actuon_client.skin.Skin { w: canvas_width(from.aspect), h: STAGE_H, plain_loading: true },
+        skin: actuon_client.skin.Skin { w: canvas_width(from.aspect), h: STAGE_H },
         mania: section(text, "Mania", .Some(from.mode.keys())),
         walk: actuon_client.skin_files.Walk.new(std.path.parent(from.path) ?? "."),
     }
+    if from.mode is .Beat4 | .Beat6 { ue_columns(mut b.mania, from.mode.keys().to_u64()) }
     let l = layout_of(b.mania, actuon_client.scroll.lane_order(from.mode, scratch_right(from.conf)))
+    b.skin.osu_progress = .Some((b.skin.w - 24.0, 24.0))
     b.stage(from.mode, l, from.conf)
     let keys_under = flag(b.mania, "KeysUnderNotes", false)
     if keys_under { b.keys(from.mode, l) }

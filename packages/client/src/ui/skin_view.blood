@@ -3,6 +3,7 @@ namespace actuon_client.ui
 
 struct ShownSkin {
     skin: actuon_client.skin.Skin
+    osu_style: PlayStyle = PlayStyle {}
     /// In `Skin.images` order; `App.skin_art` owns them.
     media: Vec<Media> = []
 }
@@ -45,28 +46,36 @@ fn read_skin_image(path: str) -> Option<Pixels> needs { Surfaces, std.sys.Fs } {
     decode((try std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_FILE)).ok()?, MAX_SKIN_IMAGE_PX)
 }
 
-fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_core.Mode, song: actuon_client.lua.Song, preview_root: Option<str> = .None) -> Option<ShownSkin> needs { Ui } {
-    let root = preview_root ?? a.cfg.skin_for(slot)
+fn read_skin(data: str, root: str, slot: actuon_client.config.SkinSlot, mode: actuon_core.Mode, song: actuon_client.lua.Song, aspect: f32) -> Option<ShownSkin> needs { actuon_client.skins.Access, std.Log } {
     if root.is_empty() { return .None }
     let want = actuon_client.skins.slot_type(slot)
     let .Some(path) = actuon_client.skins.find(root, want) else {
         std.Log.warn("no skin of the needed type under $root")
         return .None
     }
-    let from = actuon_client.skin.Load { path, mode, conf: actuon_client.skins.load_conf(a.data, root, want), aspect: a.g.w / a.g.h, cache: "${a.data}cache" }
+    let from = actuon_client.skin.Load { path, mode, conf: actuon_client.skins.load_conf(data, root, want), aspect, cache: "${data}cache" }
     let skin = actuon_client.skins.load(from, song) ?? {
         std.Log.error("skin load failed: ${from.path}")
         return .None
     }
-    a.load_skin_art(skin)
-    let media: Vec<Media> = []
-    for i in 0..skin.images.len() {
-        let m: Media = if skin.images[i].path is .Some(file) { a.skin_art.lookup(file) ?? Media.None } else { .None }
-        skin.images[i].size = m.size()
-        media.push(m)
+    let osu_style = if skin.osu_progress.is_some() { PlayStyle.from_conf(from.conf) } else { PlayStyle {} }
+    .Some(ShownSkin { skin, osu_style })
+}
+
+fn App.bind_skin_art(a: App, mut sk: ShownSkin) {
+    for i in 0..sk.skin.images.len() {
+        let m: Media = if sk.skin.images[i].path is .Some(file) { a.skin_art.lookup(file) ?? Media.None } else { .None }
+        sk.skin.images[i].size = m.size()
+        sk.media.push(m)
     }
-    if preview_root.is_none() { a.hear_skin(skin.lua) }
-    .Some(ShownSkin { skin, media })
+}
+
+fn App.load_skin(mut a: App, slot: actuon_client.config.SkinSlot, mode: actuon_core.Mode, song: actuon_client.lua.Song) -> Option<ShownSkin> needs { Ui } {
+    let sk = read_skin(a.data, a.cfg.skin_for(slot), slot, mode, song, a.g.w / a.g.h)?
+    a.load_skin_art(sk.skin)
+    a.bind_skin_art(mut sk)
+    a.hear_skin(sk.skin.lua)
+    .Some(move sk)
 }
 
 fn close_skin(mut slot: Option<ShownSkin>) needs { actuon_client.lua.Lua } {

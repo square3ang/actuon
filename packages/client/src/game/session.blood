@@ -186,6 +186,7 @@ pub fn load(move params: Params) -> Loaded needs { std.sys.Fs } fails { LoadErro
 fn apply_options(mut chart: actuon_core.Chart, mut p: Params) {
     if !actuon_core.apply_ln_mode(mut chart, p.rec.ln_mode) { p.rec.ln_mode = .Ln }
     // As in beatoraja, these assist only a chart they change.
+    p.assist.apply_mode(chart.mode)
     if p.assist.picked.no_mine && chart.has_mine { actuon_core.drop_mines(mut chart) } else { p.assist.picked.no_mine = false }
     if p.assist.picked.legacy && chart.has_ln { actuon_core.legacy_notes(mut chart) } else { p.assist.picked.legacy = false }
     if p.assist.battle && !actuon_core.battle(mut chart) {

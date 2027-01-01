@@ -162,6 +162,13 @@ fn Frame.notes(mut f: Frame, s: Skin, st: State, play: actuon_client.session.Ses
             f.fill(k.x * f.sx, k.y * f.sy, k.w * f.sx, k.h * f.sy, WHITE.alpha(70))
         }
     }
+    if s.osu_progress.is_some() && st.cover > 0.0 && s.notes.bounds() is .Some(area) {
+        let (x, w) = (area.x * f.sx, area.w * f.sx)
+        let h = area.h * st.cover * f.sy
+        let edge = std.f32.min(h, 2.0 * s.h * f.sy / 720.0)
+        f.fill(x, 0.0, w, h, WELL)
+        f.fill(x, h - edge, w, edge, ACCENT)
+    }
 }
 
 /// As beatoraja, the head waits on the line until the end passes, held or not.
@@ -186,20 +193,25 @@ fn Frame.long_note(mut f: Frame, s: Skin, st: State, chart: actuon_core.Chart, s
     f.blit(s, st, art.ln_end, l.frames[3], if s.notes.ln_end_flip { Key { y: end_y, h: -k.h, ..k } } else { Key { y: end_y - k.h, ..k } }, Ink {})
 }
 
-fn Frame.assist_lines(mut f: Frame, s: Skin, chart: actuon_core.Chart, sc: actuon_client.scroll.Scroll, open: f32, aids: actuon_client.config.Assists) {
-    if !aids.judge_area && !aids.bpm_guide { return }
+fn NoteSet.bounds(notes: NoteSet) -> Option<Rect> {
     let (left, right, base) = (std.f32.INFINITY, 0.0 - std.f32.INFINITY, 0.0f32)
-    for l in s.notes.lanes {
+    for l in notes.lanes {
         if l.place is .Some(p) {
             left = std.f32.min(left, p.x)
             right = std.f32.max(right, p.x + p.w)
             base = p.y
         }
     }
-    if left >= right { return }
-    let judge_y = base - f.lift_px
-    let lane_h = base * open
-    let (x, w) = (left * f.sx, (right - left) * f.sx)
+    if left >= right { return .None }
+    .Some(Rect { x: left, w: right - left, h: base })
+}
+
+fn Frame.assist_lines(mut f: Frame, s: Skin, chart: actuon_core.Chart, sc: actuon_client.scroll.Scroll, open: f32, aids: actuon_client.config.Assists) {
+    if !aids.judge_area && !aids.bpm_guide { return }
+    let .Some(area) = s.notes.bounds() else { return }
+    let judge_y = area.h - f.lift_px
+    let lane_h = area.h * open
+    let (x, w) = (area.x * f.sx, area.w * f.sx)
     if aids.judge_area {
         let (near, far) = sc.judge_area(chart)
         f.fill(x, (judge_y - far * lane_h) * f.sy, w, (far - near) * lane_h * f.sy, Color { r: 176, g: 212, b: 255, a: 40 })

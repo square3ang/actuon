@@ -1,10 +1,10 @@
 // The sheets over song select: song actions, quick options, held panels, rankings and quitting.
 namespace actuon_client.ui
 
-const ACTIONS: u64 = 7
+const ACTIONS: u64 = 8
 const QUICK_OPTIONS: u64 = 10
 
-const SHORTCUTS: [(u32, str, str); 20] = [
+const SHORTCUTS: [(u32, str, str); 21] = [
     (KEY_F6, "F6, 0, /", "Search Songs"),
     (KEY_F4, "F4 / 2", "SORT"),
     (KEY_1, "1", "KEY MODE"),
@@ -15,6 +15,7 @@ const SHORTCUTS: [(u32, str, str); 20] = [
     (KEY_6, "6", "Key Config"),
     (KEY_F10, "F10", "Settings"),
     (KEY_V, "V", "Versus"),
+    (KEY_F3, "F3", "Live Skin Settings"),
     (KEY_RETURN, "Enter / Right", "Open"),
     (KEY_TAB, "Tab", "Song Actions"),
     (KEY_P, "P", "Practice"),
@@ -29,6 +30,7 @@ const SHORTCUTS: [(u32, str, str); 20] = [
 
 fn App.shortcut_enabled(mut a: App, sc: u32) -> bool needs { actuon_client.db.Access, std.Log } {
     match sc {
+        KEY_F3 => a.sel.on_song() && !a.versus.picking,
         KEY_TAB | KEY_P | KEY_F | KEY_7 | KEY_8 => a.sel.on_song(),
         KEY_4 => a.selected_replays() > 1,
         KEY_R => a.selected_replays() > 0,
@@ -47,8 +49,9 @@ fn App.key_shortcuts(mut a: App, sc: u32, row: u64) needs { Ui } {
             return a.sfx(.Back)
         },
         KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT => {
-            let step = if sc == KEY_UP { n - 1 } else if sc == KEY_DOWN { 1 } else { n / 2 }
-            a.sel.shortcut = .Some((row + step) % n)
+            let rows = (n + 1) / 2
+            let next = if sc == KEY_UP { (row + n - 1) % n } else if sc == KEY_DOWN { (row + 1) % n } else if row >= rows { row - rows } else { std.num.min(row + rows, n - 1) }
+            a.sel.shortcut = .Some(next)
             return a.sfx(.Move)
         },
         _ => {},
@@ -70,15 +73,15 @@ fn App.draw_shortcuts(mut a: App, row: u64, click: bool) needs { Ui } {
     let y = a.draw_sheet(a.g.tr("Shortcuts"), x, w, h)
     if click && a.g.dismisses(x, y, w, h) { return a.key_shortcuts(KEY_ESCAPE, row) }
     let col = (w - 48.0 * u) / 2.0
-    let n = SHORTCUTS.len() / 2
+    let n = (SHORTCUTS.len() + 1) / 2
     for i in 0..SHORTCUTS.len() {
         let (key, hint, name) = SHORTCUTS[i]
         let rx = x + 16.0 * u + (i / n).to_f32() * (col + 16.0 * u)
-        let ry = y + (66.0 + (i % n).to_f32() * 39.0) * u
+        let ry = y + (66.0 + (i % n).to_f32() * 35.0) * u
         let enabled = a.shortcut_enabled(key)
-        let hover = enabled && a.g.hit(rx, ry, col, 37.0 * u)
+        let hover = enabled && a.g.hit(rx, ry, col, 34.0 * u)
         let on = row == i
-        if on || hover { a.g.round(rx, ry, col, 37.0 * u, 11.0 * u, if on && enabled { ACCENT } else { SLAB }) }
+        if on || hover { a.g.round(rx, ry, col, 34.0 * u, 11.0 * u, if on && enabled { ACCENT } else { SLAB }) }
         let ink = if !enabled { DIM.alpha(135) } else if on { INK } else { WHITE }
         let kw = a.g.measure(hint, a.g.scaled(14.0)) + 16.0 * u
         let label = if key == KEY_RETURN && enabled { a.primary_label() } else if key == KEY_F7 && a.cfg.roots.is_empty() { a.g.tr("Add Folder") } else { a.g.tr(name) }
@@ -108,7 +111,8 @@ fn App.run_action(mut a: App, row: u64) needs { Ui } {
         3 => a.toggle_favorite(song),
         4 => a.open_ranking(),
         5 => a.open_chart_page(),
-        _ => a.open_song_folder(song.folder),
+        6 => a.open_song_folder(song.folder),
+        _ => a.key_select(KEY_F3),
     }
 }
 
@@ -131,6 +135,7 @@ fn App.key_actions(mut a: App, sc: u32) needs { Ui } {
             a.sfx(.Adjust)
         },
         KEY_RETURN => a.run_action(a.sel.actions_row),
+        KEY_F3 => a.run_action(7),
         _ => {},
     }
 }
@@ -205,13 +210,14 @@ fn App.draw_actions(mut a: App, click: bool) needs { Ui } {
         a.g.tr("IR Ranking"),
         a.g.tr("Open IR Page"),
         a.g.tr("Open Folder"),
+        a.g.tr("Live Skin Settings"),
     ]
     for i in 0..labels.len() {
         let ry = y + 66.0 * u + i.to_f32() * row_h
         let hover = a.g.hit(x + 14.0 * u, ry, w - 28.0 * u, row_h - 4.0 * u)
         let on = i == a.sel.actions_row
         if on || hover { a.g.round(x + 14.0 * u, ry, w - 28.0 * u, row_h - 4.0 * u, 14.0 * u, if on { ACCENT } else { SLAB }) }
-        let hints = ["Enter", "P", "R", "F", "F9", "7", "8"]
+        let hints = ["Enter", "P", "R", "F", "F9", "7", "8", "F3"]
         let kw = a.g.measure(hints[i], a.g.scaled(14.0)) + 16.0 * u
         a.g.key_hint(hints[i], x + w - kw - 28.0 * u, ry + 21.0 * u, kw, if on { INK } else { DIM })
         a.g.text_clip(labels[i], x + 28.0 * u, ry + 10.0 * u, w - 68.0 * u - kw, a.g.scaled(17.0), if on { INK } else if i == 2 && replays == 0 { DIM } else { WHITE })

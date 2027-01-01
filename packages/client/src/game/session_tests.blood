@@ -71,6 +71,23 @@ test "paused time takes releases only" {
     assert s.was_paused
 }
 
+test "auto scratch only assists modes with a scratch lane" {
+    let cfg = actuon_client.config.Config { assist: actuon_client.config.Assists { auto_scratch: true } }
+    for mode in [actuon_core.Mode.Beat4, .Beat6, .Popn9, .Beat5, .Beat7, .Beat10, .Beat14] {
+        let chart = chart_of(ONE_NOTE)
+        chart.mode = mode
+        let p = Params { path: "", assist: cfg.assist_of() }
+        apply_options(mut chart, mut p)
+        let scratch = mode.scratch_of(mode.keys() - 1).is_some()
+        assert p.assist.is_any() == scratch && p.assist.auto_scratch == scratch
+        assert p.assist.picked.auto_scratch == scratch && cfg.assist.auto_scratch
+    }
+    let guide = cfg.assist_of()
+    guide.picked.bpm_guide = true
+    guide.apply_mode(.Beat6)
+    assert guide.is_any() && !guide.judging()
+}
+
 test "auto-scratch keysounds play from the schedule, not from the lagged judge step" {
     // BGM at 2 s, a key note at 2.5 s and a scratch note at 3 s.
     let text = "#BPM 120\n#WAV01 a.wav\n#WAV02 b.wav\n#WAV03 c.wav\n#00101:01\n#00111:0002\n#00116:0003\n"

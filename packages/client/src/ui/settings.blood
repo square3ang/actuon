@@ -436,10 +436,12 @@ fn App.open_folder(mut a: App, path: str) needs { Ui } {
     if !(actuon_client.fs.open_folder(path) ?? false) { a.say("Could not open the folder: {t}", [path.clone()]) }
 }
 
-fn App.skin_paths(a: App) -> Vec<str> needs { std.sys.Fs } {
+fn App.skin_paths(mut a: App) -> Vec<str> needs { std.sys.Fs } {
+    if !a.skinslots.paths.is_empty() { return a.skinslots.paths.clone() }
     let root = actuon_client.skins.skins_dir(a.data)
     let paths: Vec<str> = [""]
     for name in actuon_client.skins.names(root) { paths.push(std.path.join(root, name)) }
+    a.skinslots.paths = paths.clone()
     paths
 }
 
@@ -679,7 +681,7 @@ fn App.pick_choice(mut a: App, it: SettingsItem, i: u64) needs { Ui } {
 
 fn SettingsItem.has_drop(it: SettingsItem) -> bool { it is .AudioFrames | .AudioDevice | .Skin | .BgmSet | .SoundSet | .RemoveRoot }
 
-fn App.setting_paths(a: App, it: SettingsItem) -> (Vec<str>, str) needs { Ui } {
+fn App.setting_paths(mut a: App, it: SettingsItem) -> (Vec<str>, str) needs { Ui } {
     let paths: Vec<str> = [""]
     match it {
         .AudioFrames => {
