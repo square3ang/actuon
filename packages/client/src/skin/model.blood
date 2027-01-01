@@ -183,12 +183,28 @@ pub struct LaneArt {
 
 pub struct NoteSet {
     pub lanes: Vec<LaneArt> = no_lanes()
+    pub ue_gap: u8 = 0
     /// osu! draws the tail upside down.
     pub ln_end_flip: bool = false
     /// osu!: the body runs from the tail's middle to the head's, and every LN has a tail.
     pub ln_osu: bool = false
     /// osu!: skin pixels the whole body image spans from the tail down, cut by the LN's length; 0 stretches it.
     pub ln_body_span: f32 = 0.0
+}
+
+// UE charts omit the middle BMS channel: 13 for 4K, 14 for 6K.
+fn skin_lane(lane: u8, gap: u8) -> u8 {
+    if gap != 0 && lane >= gap { lane + 1 } else { lane }
+}
+
+pub fn NoteSet.fit_ue(mut notes: NoteSet, count: u8) -> bool {
+    let gap = count / 2
+    for lane in 0..count {
+        let .Some(p) = notes.lanes[skin_lane(lane, gap).to_u64()].place else { return false }
+        if p.w <= 0.0 || p.y <= 0.0 { return false }
+    }
+    notes.ue_gap = gap
+    true
 }
 
 fn no_lanes() -> Vec<LaneArt> {

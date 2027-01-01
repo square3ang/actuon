@@ -119,7 +119,8 @@ fn type_of_file(path: str) -> Option<i32> needs { Access } {
 fn ue_source(want: i32, t: i32) -> Option<actuon_core.Mode> {
     if want != TYPE_BEAT4 && want != TYPE_BEAT6 { return .None }
     if want == t { return .None }
-    for mode in [actuon_core.Mode.Beat7, .Beat5, .Popn9, .Beat4, .Beat6, .Beat14, .Beat10] {
+    for mode in [actuon_core.Mode.Beat7, .Beat5, .Popn9, .Beat6, .Beat14, .Beat10] {
+        if want == TYPE_BEAT6 && mode is .Beat5 | .Beat10 { continue }
         if play_type(mode) == t { return .Some(mode) }
     }
     .None
@@ -181,14 +182,20 @@ pub fn find(root: str, want: i32) -> Option<str> needs { Access } {
     let st = actuon_client.fs.stat(root)?
     let dir = root.clone()
     if !st.is_dir {
-        if skin_type(root, want) is .Some(t) && (t == want || ue_source(want, t).is_some()) { return .Some(root.clone()) }
+        if skin_type(root, want) == .Some(want) { return .Some(root.clone()) }
         dir = (try std.path.parent(root)).ok()?
     }
     let fallback: Option<str> = .None
+    let best = 3i32
     for path in files_in(dir) {
         let .Some(t) = skin_type(path, want) else { continue }
         if t == want { return .Some(path.clone()) }
-        if ue_source(want, t).is_some() && (fallback.is_none() || t == 0) { fallback = .Some(path.clone()) }
+        let .Some(source) = ue_source(want, t) else { continue }
+        let priority = if source is .Beat5 { 0i32 } else if source is .Beat7 { 1 } else { 2 }
+        if priority < best || (priority == best && path == root) {
+            best = priority
+            fallback = .Some(path.clone())
+        }
     }
     fallback
 }
@@ -356,31 +363,6 @@ pub fn options(root: str, want: i32) -> Vec<actuon_client.skin_files.Choice> nee
     out
 }
 
-fn fit_ue(mut notes: actuon_client.skin.NoteSet, source: actuon_core.Mode, count: u64) -> bool {
-    let keys: Vec<actuon_client.skin.LaneArt> = []
-    let left = std.f32.INFINITY
-    let right = -std.f32.INFINITY
-    for lane in 0..source.keys() / source.players() {
-        if source.scratch_of(lane).is_some() { continue }
-        let art = notes.lanes[lane.to_u64()]
-        let .Some(p) = art.place else { continue }
-        if p.w <= 0.0 || p.y <= 0.0 { continue }
-        left = std.f32.min(left, p.x)
-        right = std.f32.max(right, p.x + p.w)
-        keys.push(art.clone())
-    }
-    if keys.is_empty() || !(right - left).is_finite() { return false }
-    let width = (right - left) / count.to_f32()
-    for i in 0..notes.lanes.len() {
-        if i >= count { notes.lanes[i] = actuon_client.skin.LaneArt {}; continue }
-        let art = keys[i % keys.len()].clone()
-        let .Some(p) = art.place else { return false }
-        art.place = .Some(actuon_client.skin.Rect { x: left + width * i.to_f32(), w: width, ..p })
-        notes.lanes[i] = move art
-    }
-    true
-}
-
 /// The song reaches a Lua script as it loads. The UI then loads `Skin.images`, and `close` frees the scripts.
 pub fn load(from: actuon_client.skin.Load, song: actuon_client.lua.Song) -> actuon_client.skin.Skin needs { Access } fails { actuon_client.skin_files.SkinError, std.sys.IoError } {
     let path = from.path
@@ -394,7 +376,7 @@ pub fn load(from: actuon_client.skin.Load, song: actuon_client.lua.Song) -> actu
     } else {
         actuon_client.lua.load(from, song)?
     }
-    if source is .Some(mode) && !fit_ue(mut skin.notes, mode, from.mode.keys().to_u64()) {
+    if source.is_some() && !skin.notes.fit_ue(from.mode.keys()) {
         close(move skin)
         fail .BadSkin
     }

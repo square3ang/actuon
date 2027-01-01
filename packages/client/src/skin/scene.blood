@@ -70,7 +70,7 @@ pub fn draw_select(s: Skin, mut st: State, list: BarList, now_ms: i64, w: f32, h
 pub fn draw_play(s: Skin, mut st: State, play: actuon_client.session.Session, mut view_: actuon_client.scroll.NoteView, cfg: actuon_client.config.Config, w: f32, h: f32, mouse: Mouse) -> Drawn needs { actuon_client.lua.Access } {
     st.bpm = play.chart.bpm_at(play.snap.time_us)
     st.set_lane(cfg)
-    st.update(play.snap)
+    st.update(play.snap, s.notes.ue_gap)
     let now_ms = st.scene_ms(st.snap.time_us)
     show_facts(s, st, now_ms)
     let f = Frame.new(s, st, now_ms, w, h, mouse)
@@ -116,7 +116,8 @@ fn Frame.notes(mut f: Frame, s: Skin, st: State, play: actuon_client.session.Ses
     let first = v.advance(chart, t)
     let lanes: Vec<Option<Lane>> = []
     let farthest: f32 = 0.0
-    for art in s.notes.lanes {
+    for lane in 0..chart.mode.keys() {
+        let art = s.notes.lanes[skin_lane(lane, s.notes.ue_gap).to_u64()]
         let l = f.lane(st, art, cfg.open_lane())
         if l is .Some(x) && x.lane_h > 0.0 { farthest = std.f32.max(farthest, (x.judge_y + x.place.h) / x.lane_h) }
         lanes.push(l)
@@ -152,7 +153,7 @@ fn Frame.notes(mut f: Frame, s: Skin, st: State, play: actuon_client.session.Ses
         }
         if y > l.hidden_y || note.kind is .LnEnd { continue }
         let k = l.key(y)
-        let art = s.notes.lanes[note.lane.to_u64()]
+        let art = s.notes.lanes[skin_lane(note.lane, s.notes.ue_gap).to_u64()]
         if note.kind is .Mine {
             if states[i] == 0 && !mine_rows.seen(note.lane, k.y * f.sy) { f.blit(s, st, art.mine, l.frames[1], k, Ink {}) }
         } else if states[i] == 0 {
@@ -175,7 +176,7 @@ fn Frame.notes(mut f: Frame, s: Skin, st: State, play: actuon_client.session.Ses
 fn Frame.long_note(mut f: Frame, s: Skin, st: State, chart: actuon_core.Chart, sc: actuon_client.scroll.Scroll, note: actuon_core.Note, l: Lane) {
     if note.pair < 0 || chart.notes[note.pair.to_u64()].time_us < sc.t { return }
     let end = chart.notes[note.pair.to_u64()]
-    let art = s.notes.lanes[note.lane.to_u64()]
+    let art = s.notes.lanes[skin_lane(note.lane, s.notes.ue_gap).to_u64()]
     let y = std.f32.min(l.judge_y - sc.share(note.time_us, note.y) * l.lane_h, l.judge_y)
     let end_y = l.judge_y - sc.share(end.time_us, end.y) * l.lane_h
     let k = l.key(y)

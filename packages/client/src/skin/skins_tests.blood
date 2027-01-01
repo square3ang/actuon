@@ -111,17 +111,20 @@ test "UE uses a play skin only, excludes scratch and leaves other slots alone" {
         actuon_client.skin_files.put_text(tmp.path(), "play.json", "{\"type\":0}")?
         assert find(tmp.path(), TYPE_BEAT4) == .Some(std.path.join(tmp.path(), "play.json"))
         assert find(tmp.path(), 1).is_none()
+        actuon_client.skin_files.put_text(tmp.path(), "five.json", "{\"type\":1}")?
+        assert find(tmp.path(), TYPE_BEAT4) == .Some(std.path.join(tmp.path(), "five.json"))
+        assert find(std.path.join(tmp.path(), "play.json"), TYPE_BEAT4) == .Some(std.path.join(tmp.path(), "five.json"))
+        assert find(tmp.path(), TYPE_BEAT6) == .Some(std.path.join(tmp.path(), "play.json"))
         actuon_client.skin_files.put_text(tmp.path(), "four.json", "{\"type\":100}")?
         assert find(tmp.path(), TYPE_BEAT4) == .Some(std.path.join(tmp.path(), "four.json"))
     }
     let notes = actuon_client.skin.NoteSet {}
-    assert !fit_ue(mut notes, .Beat7, 4)
+    assert !notes.fit_ue(4)
     for i in 0..8u64 {
         notes.lanes[i].place = .Some(actuon_client.skin.Rect { x: i.to_f32() * 24.0, w: 24.0, y: 300.0 })
     }
-    assert fit_ue(mut notes, .Beat7, 4)
-    assert notes.lanes[3].place is .Some(r) && r.x == 126.0 && r.w == 42.0
-    assert notes.lanes[4].place.is_none()
+    assert notes.fit_ue(4) && notes.ue_gap == 2
+    assert notes.lanes[3].place is .Some(r) && r.x == 72.0 && r.w == 24.0
 }
 
 test "each screen offers only its own file's options" {

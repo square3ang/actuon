@@ -182,7 +182,7 @@ fn State.fold_hits(mut st: State) {
 pub fn State.scene_ms(st: State, us: i64) -> i64 { (us - st.start_us) / 1000 }
 
 /// All timer times are scene ms.
-pub fn State.update(mut st: State, move snap: actuon_client.session.Snapshot) {
+pub fn State.update(mut st: State, move snap: actuon_client.session.Snapshot, ue_gap: u8 = 0) {
     st.snap = snap
     let time_us = st.snap.time_us
     let now = st.scene_ms(time_us)
@@ -201,7 +201,10 @@ pub fn State.update(mut st: State, move snap: actuon_client.session.Snapshot) {
         if st.timers[143] < 0 { st.timers[143] = now }
         if st.timers[48] < 0 && st.snap.score.max_combo >= st.total_notes && st.total_notes > 0 { st.timers[48] = now }
     }
-    for lane in 0..st.mode.keys() { st.update_lane(lane, now) }
+    for lane in 0..st.mode.keys() {
+        let code = if ue_gap == 0 { lane_timer(st.mode, lane).to_u64() } else { skin_lane(lane, ue_gap).to_u64() + 1 }
+        st.update_lane(lane, now, code)
+    }
     let bpm = if st.bpm > 0.0 { st.bpm } else { st.max_bpm }
     if bpm > 0.0 {
         let beat = std.f64.max((60_000.0 / bpm).floor(), 1.0).to_i64()
@@ -209,9 +212,8 @@ pub fn State.update(mut st: State, move snap: actuon_client.session.Snapshot) {
     }
 }
 
-fn State.update_lane(mut st: State, lane: u8, now: i64) {
+fn State.update_lane(mut st: State, lane: u8, now: i64, code: u64) {
     let l = lane.to_u64()
-    let code = lane_timer(st.mode, lane).to_u64()
     let (on, off) = (100 + code, 120 + code)
     if st.snap.flash_at_us[l] != st.flash_seen[l] {
         st.flash_seen[l] = st.snap.flash_at_us[l]

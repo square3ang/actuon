@@ -28,17 +28,22 @@ test "the section for the key count is found, with keys set before its Keys line
     assert modern(section("sss[General]\nVersion: 2.7\n[Mania]\nKeys: 4\n", "General"))
 }
 
-test "UE reuses the nearest mania section, keeps its span and prefers an exact section" {
-    let text = "[Mania]\nKeys: 8\nHitPosition: 310\n[Mania]\nKeys: 4\nColumnWidth: 30,30,30,30\nHitPosition: 400\nNoteImage1: special\n"
-    let mania = section(text, "Mania", .Some(6))
-    ue_columns(mut mania, 6)
-    assert list_at(mania, "ColumnWidth", 5, 0.0) > 0.0
-    let four = section(text, "Mania", .Some(4))
-    assert hit_position(four) == 400.0
-    let only = section("[Mania]\nKeys: 4\nColumnWidth: 30,30,30,30\nNoteImage1: special\n", "Mania", .Some(6))
-    ue_columns(mut only, 6)
-    assert list_at(only, "ColumnWidth", 5, 0.0) == 20.0 && only.lookup("NoteImage5") == .Some("special")
-    assert section("[Mania]\nKeys: 0\n", "Mania", .Some(4)).is_empty()
+test "UE preserves the larger stage, prefers five columns for four keys and respects native sections" {
+    provide { std.sys.Host, Stbi } {
+        let tmp = std.test.TempDir.with_prefix("ue-mania")?
+        defer tmp.close()?
+        let text = "[Mania]\nKeys: 8\nColumnStart: 10\n[Mania]\nKeys: 5\nColumnStart: 50\nColumnWidth: 20,25,30,35,40\n"
+        actuon_client.skin_files.put_text(tmp.path(), "skin.ini", text)?
+        let four = made(tmp.path(), .Beat4)?
+        assert four.notes.ue_gap == 2 && place(four, 3).x == 125.0 && place(four, 4).w == 40.0
+        let six = made(tmp.path(), .Beat6)?
+        assert six.notes.ue_gap == 3 && place(six, 7).x == 10.0 && place(six, 6).x == 220.0
+        assert section(text, "Mania", .Some(6)).is_empty()
+        actuon_client.skin_files.put_text(tmp.path(), "skin.ini", "$text[Mania]\nKeys: 4\nColumnStart: 25\n")?
+        let native = made(tmp.path(), .Beat4)?
+        assert native.notes.ue_gap == 0 && place(native, 0).x == 25.0
+        assert section("[Mania]\nKeys: 4\n[Mania]\nKeys: 19\n", "Mania", .Some(6), true).is_empty()
+    }
 }
 
 test "column lists fall back past their end, and bad colours whole" {

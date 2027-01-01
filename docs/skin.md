@@ -7,9 +7,9 @@ Select a chart and press **F3**, or choose **Live Skin Settings** from Song Acti
 The chart loops in autoplay without recording. Use Up/Down to select an option and Left/Right to change it.
 Changes save immediately. Tab moves the panel to the other side. Esc returns to the selected chart.
 
-UE charts (4K and 6K) can use other play skins. osu!mania uses the nearest key count when an exact section
-is missing. LR2 and beatoraja skins spread the notes across the first player's key area, excluding scratch.
-Decorations baked into images keep their original layout.
+UE charts use their native skin layout when available. Otherwise 4K prefers a 5-key layout and uses keys
+1, 2, 4 and 5. On a 7-key layout, 6K uses keys 1, 2, 3, 5, 6 and 7. The remaining lanes, including
+scratch, stay empty. Column positions and widths stay as authored.
 
 For the built-in play skin, open **Settings → Skin → Options** beside the key mode, or select the row and press **O**.
 Use Left/Right to adjust a value. Each mode saves its own choices. Height controls move the judgment, combo, FAST/SLOW,
