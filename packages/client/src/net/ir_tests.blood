@@ -227,10 +227,13 @@ test "a standing with places out of range is refused" {
     }
 }
 
-test "rows" {
-    let rows = rows_in("{\"scores\":[{\"name\":\"x\",\"ex\":5,\"miss\":1},{\"name\":\"y\",\"ex\":5,\"miss\":1,\"verified\":false}]}")?
-    assert rows == ["1. x   EX 5   BP 1", "2. y   EX 5   BP 1   (unverified)"]
-    assert rows_in("{\"players\":[{\"name\":\"z\",\"ex\":9,\"clears\":2,\"played\":3}]}")? == ["1. z   EX 9   clears 2   played 3"]
+test "rankings preserve score details and reject invalid rows" {
+    let rows = rows_in(std.bytes.of_str(r#"{"scores":[{"name":"x","ex":5,"miss":1,"clear":7,"you":true},{"name":"y","ex":4,"verified":false}]}"#), false)?
+    assert rows[0].you && rows[0].clear == 7 && rows[0].miss == 1 && !rows[1].verified
+    let players = rows_in(std.bytes.of_str(r#"{"players":[{"name":"z","ex":9,"clears":2,"played":3}]}"#), true)?
+    assert players[0].clears == 2 && players[0].played == 3
+    assert (try rows_in(std.bytes.of_str(r#"{"scores":[{"name":"x","ex":1,"clear":11}]}"#), false)).is_err()
+    assert (try rows_in(std.bytes.of_str(r#"{"players":[{"name":"z","ex":9,"clears":4,"played":3}]}"#), true)).is_err()
 }
 
 test "a score in a room waits out a busy server for longer" {

@@ -447,7 +447,7 @@ fn App.key(mut a: App, sc: u32, ns: u64, down: bool, repeat: bool) needs { Ui } 
         if !down || repeat { return }
         return if a.pause.open { a.key_pause(sc) } else { a.key_play(sc) }
     }
-    if !down || (a.sel.quit_open && repeat) { return }
+    if !down || (repeat && (a.sel.quit_open || sc == KEY_F1)) { return }
     match a.scene {
         .Select => a.key_select(sc),
         .Result => a.key_result(sc),

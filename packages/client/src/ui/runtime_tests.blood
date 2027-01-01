@@ -103,10 +103,10 @@ test "IR replies belong to the requested server, selection, query and play" {
         a.apply_reply(mut o, .Board(a.ir(), "new", actuon_client.ir.Board { ok: true, total: 3 }))
         assert a.sel.board is .Some(b) && b.ok && b.total == 3
         a.ask("scores", "/scores", .None)
-        a.apply_reply(mut o, .Query(0, .Some(["stale"])))
-        assert a.sel.query is .Some(q) && q.lines.is_none()
-        a.apply_reply(mut o, .Query(1, .Some(["current"])))
-        assert a.sel.query is .Some(q) && q.lines is .Some(lines) && lines[0] == "current"
+        a.apply_reply(mut o, .Query(0, .Some([])))
+        assert a.sel.query is .Some(q) && q.rows.is_none()
+        a.apply_reply(mut o, .Query(1, .Some([actuon_client.ir.RankingEntry { name: "current", ex: 5 }])))
+        assert a.sel.query is .Some(q) && q.rows is .Some(rows) && rows[0].name == "current"
         a.res.sha256 = "new"
         a.res.shown_at = 100
         a.apply_reply(mut o, .Upload("new", 99, actuon_client.ir.Board {}))

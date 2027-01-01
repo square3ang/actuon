@@ -1,5 +1,47 @@
 namespace actuon_client.ui
 
+test "ranking pages reach the final partial page and stop at both ends" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        let rows: Vec<actuon_client.ir.RankingEntry> = []
+        for i in 0..17 { rows.push(actuon_client.ir.RankingEntry { name: "$i", ex: 17 - i }) }
+        a.sel.query = .Some(Query { title: "test", rows: .Some(rows) })
+        a.key_select(KEY_PAGEDOWN)
+        a.key_select(KEY_DOWN)
+        assert a.sel.query is .Some(q) && q.first == 10
+        a.key_select(KEY_UP)
+        assert a.sel.query is .Some(q) && q.first == 9
+        a.key_select(KEY_PAGEUP)
+        assert a.sel.query is .Some(q) && q.first == 0
+        a.key_select(KEY_ESCAPE)
+        assert a.sel.query.is_none()
+    }
+}
+
+test "shortcuts block the library underneath and dispatch only available commands" {
+    provide { Host, std.sys.Host, std.Log.Null } {
+        let db = actuon_client.db.Db.open(":memory:")?
+        defer db.close()
+        let a = App { data: "", db }
+        a.key_select(KEY_F1)
+        a.key_select(KEY_P)
+        assert a.sel.sheet_open() && !a.practice.open
+        a.key_select(KEY_RIGHT)
+        a.key_select(KEY_RETURN)
+        assert a.sel.sheet_open()
+        a.key_select(KEY_ESCAPE)
+        assert !a.sel.sheet_open() && !a.sel.quit_open
+        a.key_select(KEY_F1)
+        a.key_select(KEY_F5)
+        assert a.sel.autoplay && !a.sel.sheet_open()
+        a.key_select(KEY_F1)
+        a.key_select(KEY_F7)
+        assert a.scene is .Settings && a.set.item is .AddRoot
+    }
+}
+
 test "search includes missing table charts once and queues their own links in order" {
     provide { Host, std.sys.Host, std.Log.Null } {
         let dir = std.test.TempDir.with_prefix("actuon-queue")?

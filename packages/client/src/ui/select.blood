@@ -51,7 +51,14 @@ struct ChartDownload { id: str, title: str, url: str, own_url: str }
 fn Row.download_id(row: Row) -> str { if row.target.is_empty() { row.sha.clone() } else { row.target.clone() } }
 
 /// `lines` is `.None` until the server answers.
-struct Query { title: str, rivals: bool = false, lines: Option<Vec<str>> = .None, failed: bool = false }
+struct Query {
+    title: str
+    table: bool = false
+    rivals: bool = false
+    rows: Option<Vec<actuon_client.ir.RankingEntry>> = .None
+    failed: bool = false
+    first: u64 = 0
+}
 
 struct CardArt { key: str, tex: Option<Texture>, used: u64, at: u64 }
 
@@ -147,6 +154,7 @@ struct SelectState {
     pad_scroll_at_ms: u64 = 0
     drop: Drop = Drop {}
     drop_kind: SelectDrop = .None
+    shortcut: Option<u64> = .None
     actions_open: bool = false
     actions_row: u64 = 0
     options_open: bool = false
@@ -804,21 +812,24 @@ fn App.open_chart_page(mut a: App) needs { Ui } {
 
 fn App.ask(mut a: App, title: str, path: str, body: Option<str> = .None, rivals: bool = false) {
     a.sel.query_id += 1
-    a.sel.query = .Some(Query { title: title.clone(), rivals })
+    a.sel.query = .Some(Query { title: title.clone(), table: body.is_some(), rivals })
     a.wishes.push(.Query { id: a.sel.query_id, path: path.clone(), body: body.clone() })
 }
 
-fn App.open_ranking(mut a: App) needs { actuon_client.db.Access, std.Log } {
+fn App.open_ranking(mut a: App, rivals: bool = false) needs { actuon_client.db.Access, std.Log } {
     if a.cfg.ir_url.is_empty() || a.sel.cursor >= a.sel.rows.len() {
         a.sel.status = a.g.tr("Set an IR server in Settings first")
         return
     }
     let row = a.sel.rows[a.sel.cursor].clone()
     // With a token the list narrows to rivals only when asked: full ranking is the default view.
-    if row.song is .Some(song) { return a.ask(a.g.tr("Ranking"), "/scores/${song.sha256}?limit=50") }
+    if row.song is .Some(song) {
+        let path = if rivals { "/scores/${song.sha256}/rivals" } else { "/scores/${song.sha256}?limit=1000" }
+        return a.ask(row.label, path, .None, rivals)
+    }
     if !(row.kind is .Level | .Table) { return }
     match try a.table_charts(row) {
-        .Ok(hashes) => a.ask(a.g.tr("Table Standings"), "/table-ranking", .Some("{\"sha256\":${std.json.encode(hashes)}}")),
+        .Ok(hashes) => a.ask(row.label, "/table-ranking", .Some("{\"sha256\":${std.json.encode(hashes)}}")),
         .Err(err) => std.Log.error("table charts not read: $err"),
     }
 }

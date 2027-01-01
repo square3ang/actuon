@@ -65,18 +65,18 @@ fn App.key_practice(mut a: App, sc: u32) needs { Ui } {
     }
 }
 
-fn App.draw_practice(mut a: App) needs { Ui } {
-    if !a.practice.open { return }
+fn App.draw_practice(mut a: App, click: bool) needs { Ui } {
     let u = a.g.unit()
     let w = 460.0 * u
     let row_h = 52.0 * u
-    let h = 140.0 * u + row_h * PRACTICE_ROWS.to_f32()
+    let h = 188.0 * u + row_h * PRACTICE_ROWS.to_f32()
     let since = Ticks.ms() - a.practice.opened_at
     let x = (a.g.w - w) / 2.0
     let y = (a.g.h - h) / 2.0 + (1.0 - space(since)) * 32.0 * u
     a.g.rect(0.0, 0.0, a.g.w, a.g.h, WELL.alpha((180.0 * fade(since)).to_u8()))
     a.g.round(x, y, w, h, 28.0 * u, PLATE)
     a.g.text(a.g.tr("PRACTICE"), x + 32.0 * u, y + 24.0 * u, a.g.scaled(32.0), WHITE)
+    if click && !a.g.hit(x, y, w, h) { return a.key_practice(KEY_ESCAPE) }
     let judge = if a.practice.judgerank == 0 { a.g.tr("CHART") } else { "${a.practice.judgerank}%" }
     let rows: Vec<(str, str)> = [
         (a.g.tr("START"), clock_text(a.practice.start_ms * 1000)),
@@ -90,7 +90,21 @@ fn App.draw_practice(mut a: App) needs { Ui } {
         let on = i == a.practice.row
         if on { a.g.round(x + 18.0 * u, ry, w - 36.0 * u, row_h - 4.0 * u, 16.0 * u, SLAB) }
         a.g.text(rows[i].0, x + 34.0 * u, ry + 13.0 * u, a.g.scaled(17.0), if on { WHITE } else { DIM })
-        a.g.text_right(rows[i].1, x + w - 34.0 * u, ry + 11.0 * u, a.g.scaled(20.0), if on { SKY } else { WHITE })
+        a.g.text_centered(rows[i].1, x + w - 146.0 * u, ry + 11.0 * u, a.g.scaled(18.0), if on { SKY } else { WHITE })
+        for side in 0..2 {
+            let bx = x + w - (270.0 - side.to_f32() * 208.0) * u
+            let hot = a.g.hit(bx, ry, 40.0 * u, 48.0 * u)
+            a.g.text_centered(if side == 0 { "−" } else { "+" }, bx + 20.0 * u, ry + 9.0 * u, a.g.scaled(22.0), if hot { WHITE } else { SKY })
+            if hot && click {
+                a.practice.row = i
+                return a.adjust_practice(if side == 0 { -1 } else { 1 })
+            }
+        }
     }
-    a.g.text_centered(a.g.tr("Use Left/Right to adjust the value. Press Enter to start."), x + w / 2.0, y + h - 40.0 * u, a.g.scaled(15.0), DIM)
+    a.g.text_centered(a.g.tr("Use Left/Right to adjust the value. Press Enter to start."), x + w / 2.0, y + h - 96.0 * u, a.g.scaled(15.0), DIM)
+    a.g.clicked = click
+    let right = x + w - 24.0 * u
+    if a.g.shortcut_button(mut right, y + h - 42.0 * u, a.g.tr("Start"), "Enter", SKY) { return a.key_practice(KEY_RETURN) }
+    if a.g.shortcut_button(mut right, y + h - 42.0 * u, a.g.tr("Back"), "Esc", DIM) { a.key_practice(KEY_ESCAPE) }
+    a.g.clicked = false
 }

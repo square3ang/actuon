@@ -107,6 +107,7 @@ Keep `~/actuon-release.key` off GitHub and CI. Source builds without an update k
 
 | Key | Action |
 | --- | --- |
+| <kbd>F1</kbd> | Open Shortcuts in song select. Click a command or select it with the arrow keys and press Enter. |
 | <kbd>F4</kbd> <kbd>F5</kbd> | Sort, autoplay |
 | <kbd>F6</kbd> <kbd>F7</kbd> <kbd>F8</kbd> | Search, rescan, update difficulty tables |
 | <kbd>F9</kbd> <kbd>F10</kbd> | IR ranking and rivals, settings. Random, gauge and its auto shift, HS fix, LN mode, judge algorithm, score target and the assists are under Settings, Play and Assist (CN and HCN plays have their own scores and replays, and stay off the IR; an assisted play keeps only an assist lamp, which stays off the IR) |

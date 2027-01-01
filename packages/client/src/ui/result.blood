@@ -369,16 +369,17 @@ fn App.draw_result_actions(mut a: App) needs { Ui } {
     a.g.text_centered(guide, kx + key_w / 2.0, y + 17.0 * u, s14, INK)
 
     let retry = a.g.tr("Play Again")
-    let rw = a.g.measure(retry, s16) + 80.0 * u
+    let rw = a.g.measure(retry, s16) + 112.0 * u
     let reroll = a.can_retry() && a.can_reroll()
     let new_label = a.g.tr("New Layout")
-    let nw = a.g.measure(new_label, s16) + 48.0 * u
+    let nw = a.g.measure(new_label, s16) + 122.0 * u
     let gap = 12.0 * u
     let left = pad + rw + (if reroll { gap + nw } else { 0.0 })
-    if a.res.timing.hits > 0 { a.draw_timing(left + 24.0 * u, y - 6.0 * u, x - pad - left - 48.0 * u, 66.0 * u) }
+    if a.res.timing.hits > 0 && x - pad - left > 240.0 * u { a.draw_timing(left + 24.0 * u, y - 6.0 * u, x - pad - left - 48.0 * u, 66.0 * u) }
     if !a.can_retry() { return }
     a.g.round(pad, y, rw, h, h / 2.0, if a.g.hit(pad, y, rw, h) { RULE } else { SLAB })
     a.g.text(retry, pad + 56.0 * u, y + 16.0 * u, s16, WHITE)
+    a.g.key_hint("R", pad + rw - 42.0 * u, y + h / 2.0, 26.0 * u, DIM)
     let (cx, cy) = (pad + 35.0 * u, y + h / 2.0)
     a.g.ring(cx, cy, 9.0 * u, 2.0 * u, -2.85, 2.48, WHITE)
     a.g.stroke(cx - 8.0 * u, cy - 10.0 * u, cx - 8.0 * u, cy - 2.0 * u, 2.0 * u, WHITE)
@@ -387,7 +388,8 @@ fn App.draw_result_actions(mut a: App) needs { Ui } {
     if reroll {
         let nx = pad + rw + gap
         a.g.round(nx, y, nw, h, h / 2.0, if a.g.hit(nx, y, nw, h) { HOVER } else { RULE })
-        a.g.text_centered(new_label, nx + nw / 2.0, y + 16.0 * u, s16, WHITE)
+        a.g.text(new_label, nx + 20.0 * u, y + 16.0 * u, s16, WHITE)
+        a.g.key_hint("Shift+R", nx + nw - 86.0 * u, y + h / 2.0, 70.0 * u, DIM)
         if a.g.click_in(nx, y, nw, h) { a.result_retry(true) }
     }
 }
@@ -399,6 +401,8 @@ fn App.draw_result(mut a: App) needs { Ui } {
     }
     if a.result_skin.is_some() {
         a.draw_skinned_result()
+        let right = a.g.w - 12.0 * a.g.unit()
+        if a.res.timing.hits > 0 && a.g.shortcut_button(mut right, 32.0 * a.g.unit(), a.g.tr("Timing"), "T", WHITE) { a.key_result(KEY_T) }
         if a.res.timing_shown { a.draw_timing(a.g.w * 0.2, a.g.h * 0.72, a.g.w * 0.6, a.g.h * 0.16) }
         return
     }

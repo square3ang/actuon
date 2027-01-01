@@ -173,7 +173,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.7", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.8", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -191,7 +191,7 @@ enum Reply {
     Board(actuon_client.ir.Server, str, actuon_client.ir.Board),
     Page(actuon_client.ir.Server, str, bool, u64, Option<actuon_client.ir.Page>),
     Upload(str, u64, actuon_client.ir.Board),
-    Query(u64, Option<Vec<str>>),
+    Query(u64, Option<Vec<actuon_client.ir.RankingEntry>>),
     Account(actuon_client.ir.Server, str, actuon_client.ir.AccountAction, Option<actuon_client.ir.AccountReply>),
     AccountFailed(actuon_client.ir.Server, str),
     Pushed(actuon_client.ir.Synced),
@@ -867,7 +867,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
         if a.scene is .Select { a.sync_select_skin() }
         let motion = a.begin_scene()
         match a.scene {
-            .Select => { a.draw_select(); a.draw_practice() },
+            .Select => a.draw_select(),
             .Settings => a.draw_settings(),
             .Result => { a.draw_result(); a.draw_versus_result() },
             .Versus => a.draw_versus(),
@@ -1101,9 +1101,9 @@ fn App.apply_reply(mut a: App, mut o: Online, move reply: Reply) needs { Ui } {
             a.res.board = .Some(move b)
             if sha == a.sel.board_sha { a.drop_board() }
         },
-        .Query(id, lines) => if id == a.sel.query_id && std.mem.take(mut a.sel.query) is .Some(q) {
-            q.failed = lines.is_none()
-            q.lines = move lines
+        .Query(id, rows) => if id == a.sel.query_id && std.mem.take(mut a.sel.query) is .Some(q) {
+            q.failed = rows.is_none()
+            q.rows = move rows
             a.sel.query = .Some(move q)
         },
         .AccountFailed(s, why) => {

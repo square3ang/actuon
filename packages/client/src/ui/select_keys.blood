@@ -65,6 +65,7 @@ fn App.filter_mode(mut a: App, at: u8) needs { actuon_client.db.Access, std.Log 
 }
 
 fn App.key_select(mut a: App, sc: u32) needs { Ui } {
+    if a.sel.shortcut is .Some(i) { return a.key_shortcuts(sc, i) }
     if a.sel.quit_open { return a.key_quit(sc) }
     if a.practice.open { return a.key_practice(sc) }
     if a.sel.query.is_some() { return a.key_query(sc) }
@@ -74,6 +75,12 @@ fn App.key_select(mut a: App, sc: u32) needs { Ui } {
     }
     if a.sel.actions_open { return a.key_actions(sc) }
     if a.sel.options_open { return a.key_quick_options(sc) }
+    if sc == KEY_F1 {
+        if a.sel.searching { let _ = a.key_searching(KEY_RETURN) }
+        a.sel.pad_scroll = 0
+        a.sel.shortcut = .Some(0)
+        return a.sfx(.OptionOpen)
+    }
     if a.sel.searching && a.key_searching(sc) { return }
     a.key_sound(sc)
     let n = a.sel.rows.len()
@@ -98,7 +105,7 @@ fn App.key_select(mut a: App, sc: u32) needs { Ui } {
             a.sel.options_open = true
             a.sel.options_row = 0
         },
-        KEY_F7 => a.start_scan(),
+        KEY_F7 => if a.cfg.roots.is_empty() { a.open_item(.AddRoot) } else { a.start_scan() },
         KEY_F8 => a.start_table_fetch(a.cfg.tables.clone()),
         KEY_F9 => a.open_ranking(),
         KEY_F10 => a.scene = .Settings,
@@ -249,6 +256,10 @@ fn App.pad(mut a: App, code: u16, down: bool, repeat: bool) -> bool needs { Ui }
         return bound
     }
     // Unbound keys go on to `key_select`, so Esc, Enter and the arrows still work here.
+    if a.sel.shortcut is .Some(row) {
+        if pressed && at is .Some(i) { a.key_shortcuts(overlay_key(i), row) }
+        return bound
+    }
     if a.practice.open {
         a.sel.pad_scroll = 0
         if down && at is .Some(i) { a.key_practice(overlay_key(i)) }

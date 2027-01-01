@@ -165,6 +165,7 @@ fn App.draw_header(mut a: App) needs { Ui } {
         if a.sel.searching { let _ = a.key_searching(KEY_RETURN) }
         a.key_select(KEY_F10)
     }
+    if a.g.shortcut_button(mut right, cy, a.g.tr("Shortcuts"), "F1", DIM) { a.click_key = .Some(KEY_F1) }
     a.draw_search(x, right)
     if a.sel.download is .Some(d) && d.total > 0 && !d.extracting {
         a.g.rect(0.0, bar_h - 2.0 * u, a.g.w * std.num.min(d.done, d.total).to_f32() / d.total.to_f32(), 2.0 * u, ACCENT)
@@ -714,11 +715,17 @@ fn App.draw_dock(mut a: App, dock_y: f32) needs { Ui } {
     a.draw_dock_values(x + w, right, cy, size)
 }
 
+fn App.primary_label(a: App) -> str {
+    if a.sel.on_song() && !a.versus.picking { return if a.sel.autoplay { a.g.tr("Autoplay") } else { a.g.tr("Play") } }
+    if a.sel.cursor < a.sel.rows.len() && a.sel.rows[a.sel.cursor].kind is .Missing { return a.download_label(a.sel.rows[a.sel.cursor], true) }
+    a.g.tr("Open")
+}
+
 /// Answers its left edge.
 fn App.draw_play_button(mut a: App, cy: f32, size: u32) -> f32 needs { Ui } {
     let u = a.g.unit()
     let has_row = a.sel.cursor < a.sel.rows.len()
-    let label = if a.sel.on_song() && !a.versus.picking { if a.sel.autoplay { a.g.tr("Autoplay") } else { a.g.tr("Play") } } else if has_row && a.sel.rows[a.sel.cursor].kind is .Missing { a.download_label(a.sel.rows[a.sel.cursor], true) } else { a.g.tr("Open") }
+    let label = a.primary_label()
     let pw = a.g.measure(label, size)
     let w = std.f32.max(pw + 134.0 * u, 216.0 * u)
     let x = a.g.w * 0.96 - w
@@ -850,12 +857,12 @@ fn App.draw_commands(mut a: App, cmds: Vec<(u32, str)>) needs { Ui } {
     }
 }
 
-fn SelectState.sheet_open(s: SelectState) -> bool { s.actions_open || s.options_open || s.query.is_some() || s.quit_open }
+fn SelectState.sheet_open(s: SelectState) -> bool { s.shortcut.is_some() || s.actions_open || s.options_open || s.query.is_some() || s.quit_open }
 
 fn App.block_click_under_overlay(mut a: App) { if a.practice.open || a.sel.sheet_open() { a.g.clicked = false } }
 
 fn App.draw_select(mut a: App) needs { Ui } {
-    let overlay_click = a.g.clicked && a.sel.sheet_open()
+    let overlay_click = a.g.clicked && (a.sel.sheet_open() || a.practice.open)
     if !a.sel.sheet_open() { a.sel.sheet_at = Ticks.ms() }
     a.block_click_under_overlay()
     let drop_click = a.sel.drop.capture(mut a.g)
@@ -889,6 +896,8 @@ fn App.draw_select(mut a: App) needs { Ui } {
         a.draw_panel()
     }
     a.g.hits_blocked = false
+    if a.practice.open { return a.draw_practice(overlay_click) }
+    if a.sel.shortcut is .Some(i) { return a.draw_shortcuts(i, overlay_click) }
     a.draw_actions(overlay_click)
     a.draw_quick_options(overlay_click)
     a.draw_query(overlay_click)

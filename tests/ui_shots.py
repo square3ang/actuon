@@ -17,6 +17,8 @@ def tab(i, *more):
 
 SCREENS = {
     "select_root": ([], [], EXACT),
+    "select_shortcuts": (["F1"], [], EXACT),
+    "select_actions": (["Return", "Return", "Down", "Tab"], [], EXACT),
     "select_library": (["Return"], [], EXACT),
     "select_songs": (["Return", "Return", "Down"], [], EXACT),
     "select_options": (["F4", "F5"], [], EXACT),
