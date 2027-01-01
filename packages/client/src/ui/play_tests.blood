@@ -1,5 +1,12 @@
 namespace actuon_client.ui
 
+test "clear lamps use the selected language and handle unknown values" {
+    let g = Gfx { lang: .Ko }
+    assert g.lamp_name(8) == "풀 콤보"
+    assert g.lamp_name(255) == "미플레이"
+    for i in 0..10 { assert g.lamp_name(i.to_u8()) != CLEAR_NAMES[i] }
+}
+
 test "built-in play choices are bounded and keep the defaults for unknown values" {
     let conf = actuon_client.skin_files.Conf {}
     for o in actuon_client.skins.builtin_choices() {

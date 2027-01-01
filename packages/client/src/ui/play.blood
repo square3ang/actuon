@@ -29,7 +29,7 @@ fn Gfx.pace_target_name(g: Gfx, target: u8) -> str {
         2 => g.tr("Target: AAA"),
         3 => g.tr("Target: AA"),
         4 => g.tr("Target: A"),
-        _ => g.tr("Target: my best"),
+        _ => g.tr("Target: Personal Best"),
     }
 }
 
@@ -475,7 +475,7 @@ fn PlayView.score_graph(v: PlayView, mut g: Gfx, sc: actuon_core.Score, x: f32, 
     let top = y + (if tall { 90.0f32 } else { 42.0 }) * u
     let bot = y + h - (if tall { 114.0f32 } else { 30.0 }) * u
     let gh = bot - top
-    let heading = g.tr("EX score")
+    let heading = g.tr("EX Score")
     if tall {
         g.text_centered(heading, cx, y + 6.0 * u, g.scaled(15.0), MUTED)
         g.text_pop(score_text(ex), cx, y + 26.0 * u, g.scaled(36.0), WHITE, w)
@@ -566,7 +566,7 @@ fn PlayView.readouts(v: PlayView, mut g: Gfx, snap: actuon_client.session.Snapsh
     let sc = snap.score
     let row = h / 3.0
     let big = row >= 72.0 * u && w >= 140.0 * u
-    let combo = g.tr("Max combo")
+    let combo = g.tr("Max Combo")
     let labels: Vec<str> = ["BPM", combo, "BP"]
     let values: Vec<str> = ["${v.chart.bpm_at(snap.time_us).to_u32()}", score_text(sc.max_combo), score_text(sc.miss_count())]
     for i in 0..3u64 {

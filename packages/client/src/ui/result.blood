@@ -1,6 +1,6 @@
 namespace actuon_client.ui
 
-const CLEAR_NAMES: [str; 11] = ["No play", "Failed", "Assist easy", "Light assist", "Easy clear", "Normal clear", "Hard clear", "EX hard clear", "Full combo", "Perfect", "MAX"]
+const CLEAR_NAMES: [str; 11] = ["Unplayed", "Failed", "Assist Easy", "Light Assist Easy", "Easy Clear", "Normal Clear", "Hard Clear", "EX Hard Clear", "Full Combo", "Perfect", "MAX"]
 /// Covers the widest window a hit can land in.
 const TIMING_BINS: u64 = 61
 const TIMING_BIN_US: i32 = 5_000
@@ -219,7 +219,7 @@ fn App.draw_record(mut a: App) needs { Ui } {
         right -= a.g.measure(label, size) + 28.0 * u
     }
     if a.res.recorded {
-        let lamp = "${a.g.tr("Best lamp")}  ${CLEAR_NAMES[std.num.min(a.res.prev_clear, 10).to_u64()]}"
+        let lamp = "${a.g.tr("Best Lamp")}  ${a.g.lamp_name(a.res.prev_clear)}"
         a.g.text_right(lamp, right, 26.0 * u, size, DIM)
         right -= a.g.measure(lamp, size) + 28.0 * u
         if !a.res.assisted { return a.g.text_right("${a.g.tr("Best")}  ${score_text(a.res.prev_ex)}", right, 26.0 * u, size, DIM) }
@@ -261,7 +261,7 @@ fn App.draw_headline(mut a: App, age: u64, ex: u32) needs { Ui } {
     let (grade_y, grade_h) = grade_box(if compact { result_list_bottom(a.versus.view.players.len()) } else { 214.0 })
     a.g.rank(rank_of(ex, a.res.notes), cx, grade_y * u, std.f32.min(grade_h * u, w * 0.36) * (0.75 + 0.25 * space(age)), ACCENT)
     let rate: f64 = if a.res.notes == 0 { 0.0 } else { ex.to_f64() * 50.0 / a.res.notes.to_f64() }
-    a.g.text_centered(CLEAR_NAMES[a.res.clear.index()], cx, if compact { 502.0 * u } else { 484.0 * u }, a.g.scaled(24.0), if a.res.clear is .Failed { DANGER } else { SKY })
+    a.g.text_centered(a.g.lamp_name(a.res.clear.index().to_u8()), cx, if compact { 502.0 * u } else { 484.0 * u }, a.g.scaled(24.0), if a.res.clear is .Failed { DANGER } else { SKY })
     a.g.text_centered("${std.text.fmt_f64_fixed(rate, 2)}%", cx, if compact { 542.0 * u } else { 524.0 * u }, a.g.scaled(16.0), WHITE)
 }
 
@@ -279,7 +279,7 @@ fn App.draw_judges(mut a: App, age: u64, ex: u32) needs { Ui } {
         a.g.text_right(diff, right, 159.0 * u, s20, if delta < 0 { DANGER } else { ACCENT })
         score_right -= a.g.measure(diff, s20) + 16.0 * u
     }
-    a.g.text(a.g.tr("EX score"), x, 149.0 * u, s17, WHITE)
+    a.g.text(a.g.tr("EX Score"), x, 149.0 * u, s17, WHITE)
     let score = score_text(ex)
     let large = a.g.measure(score, a.g.scaled(48.0)) < score_right - x - 92.0 * u
     a.g.text_right(score, score_right, if large { 130.0 * u } else { 139.0 * u }, a.g.scaled(if large { 48.0f32 } else { 32.0f32 }), WHITE)
@@ -300,18 +300,18 @@ fn App.draw_judges(mut a: App, age: u64, ex: u32) needs { Ui } {
         }
         a.g.text_right(score_text(v[0] + v[1]), right, y - 17.0 * u, s24, col)
     }
-    a.g.text(a.g.tr("Max combo"), x, 469.0 * u, s17, WHITE)
+    a.g.text(a.g.tr("Max Combo"), x, 469.0 * u, s17, WHITE)
     a.g.text_right(score_text(sc.max_combo), right, 463.0 * u, s24, WHITE)
     a.g.text("BP", x, 514.0 * u, s17, WHITE)
     a.g.text_right(score_text(sc.miss_count()), right, 508.0 * u, s24, WHITE)
-    a.g.text("${a.g.tr("Empty poor")}  ${sc.count(.Ms)}", x + w * 0.3, 515.0 * u, s14, DIM)
+    a.g.text("${a.g.tr("Empty POOR")}  ${sc.count(.Ms)}", x + w * 0.3, 515.0 * u, s14, DIM)
 
     let gauge_w = w * 0.4
     a.g.text("${a.g.tr("Gauge")}  ${dec(a.res.snap.gauge, 1)}%", x + w * 0.3, 463.0 * u, s12, DIM)
     a.g.rect(x + w * 0.3, 485.0 * u, gauge_w, 4.0 * u, RULE)
     a.g.rect(x + w * 0.3, 485.0 * u, gauge_w * std.f32.clamp(a.res.snap.gauge / 100.0, 0.0, 1.0), 4.0 * u, if a.res.clear is .Failed { DANGER } else { ACCENT })
     if early > 0 || late > 0 {
-        a.g.text(a.g.tr("Hit timing"), x, 554.0 * u, s17, WHITE)
+        a.g.text(a.g.tr("Hit Timing"), x, 554.0 * u, s17, WHITE)
         a.g.text_right("SLOW $late", right, 555.0 * u, s14, DANGER)
         let early_right = right - a.g.measure("SLOW $late", s14) - 24.0 * u
         a.g.text_right("FAST $early", early_right, 555.0 * u, s14, SKY)
@@ -356,7 +356,7 @@ fn App.draw_result_actions(mut a: App) needs { Ui } {
     let h = 54.0 * u
     let (s14, s16) = (a.g.scaled(14.0), a.g.scaled(16.0))
     let guide = a.guide_key(a.cfg.p1[0], "Enter")
-    let label = if a.versus.in_round { a.g.tr("Room") } else { a.g.tr("Song select") }
+    let label = if a.versus.in_round { a.g.tr("Room") } else { a.g.tr("Song Select") }
     let key_w = a.g.measure(guide, s14) + 14.0 * u
     let label_w = a.g.measure(label, s16)
     let w = std.f32.max(232.0 * u, label_w + key_w + 76.0 * u)
@@ -368,10 +368,10 @@ fn App.draw_result_actions(mut a: App) needs { Ui } {
     a.g.outline(kx, y + 16.0 * u, key_w, 22.0 * u, 5.0 * u, u, INK.alpha(100))
     a.g.text_centered(guide, kx + key_w / 2.0, y + 17.0 * u, s14, INK)
 
-    let retry = a.g.tr("Play again")
+    let retry = a.g.tr("Play Again")
     let rw = a.g.measure(retry, s16) + 80.0 * u
     let reroll = a.can_retry() && a.can_reroll()
-    let new_label = a.g.tr("New layout")
+    let new_label = a.g.tr("New Layout")
     let nw = a.g.measure(new_label, s16) + 48.0 * u
     let gap = 12.0 * u
     let left = pad + rw + (if reroll { gap + nw } else { 0.0 })
@@ -404,7 +404,7 @@ fn App.draw_result(mut a: App) needs { Ui } {
     }
     let ex = a.res.snap.score.ex_score()
     let age = Ticks.ms() - a.scene_shown_at
-    a.draw_frame(a.g.tr("Play result"))
+    a.draw_frame(a.g.tr("Results"))
     a.draw_record()
     let body = a.g.slide(0.0, a.g.body_inset())
     a.draw_headline(age, ex)

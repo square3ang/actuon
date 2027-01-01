@@ -16,7 +16,7 @@ fn App.open_skinconf(mut a: App, slot: actuon_client.config.SkinSlot) needs { Ui
     let root = a.cfg.skin_for(slot)
     let want = actuon_client.skins.slot_type(slot)
     a.skinconf = SkinConfState { rows: actuon_client.skins.options(root, want), slot }
-    if !a.skinconf.is_open() { return a.say("This skin has no settings.") }
+    if !a.skinconf.is_open() { return a.say("This skin has no configurable options.") }
     a.skinconf.conf = actuon_client.skins.load_conf(a.data, root, want)
     a.skinconf.root = root
 }

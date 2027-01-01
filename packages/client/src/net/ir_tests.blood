@@ -28,10 +28,10 @@ test "a ranking that cannot be fetched fails instead of hanging" {
 }
 
 test "every refusal explains itself" {
-    assert account_refusal(409, .Register) == "That name is taken"
+    assert account_refusal(409, .Register) == "That name is already in use"
     assert account_refusal(401, .Login) == "Wrong name or password"
-    assert account_refusal(401, .Rename) == "Sign in again first"
-    assert account_refusal(500, .Rename) == "The IR server refused"
+    assert account_refusal(401, .Rename) == "Please sign in again"
+    assert account_refusal(500, .Rename) == "The IR server rejected the request"
 }
 
 test "sync uploads only what the server lacks, once per improvement" {

@@ -48,7 +48,7 @@ fn App.join_room(mut a: App) needs { Window } {
     a.versus.joining = false
     a.versus.message = ""
     if !actuon_client.room.is_code(a.text) {
-        a.versus.message = a.g.tr("No room has that code")
+        a.versus.message = a.g.tr("No room found for this code")
         return
     }
     a.versus.in_room = true
@@ -113,7 +113,7 @@ fn App.key_versus(mut a: App, sc: u32) needs { Window } {
     match sc {
         KEY_TAB => if hosting {
             a.versus.picking = true
-            a.sel.status = a.g.tr("Open a chart to play it in the room. Esc goes back to the room.")
+            a.sel.status = a.g.tr("Choose a chart for the room. Press Esc to return to the room.")
             a.scene = .Select
         },
         KEY_RETURN => if hosting { a.wishes.push(.StartRoom) },
@@ -189,7 +189,7 @@ fn App.start_round(mut a: App) needs { Ui } {
         return
     }
     let .Some(song) = a.versus.chart else {
-        a.versus.message = a.g.tr("You do not have this chart")
+        a.versus.message = a.g.tr("This chart is missing from your library")
         return
     }
     a.versus.in_round = true
@@ -256,7 +256,7 @@ fn sorted_players(v: actuon_client.room.View) -> Vec<actuon_client.room.Player> 
 fn App.draw_play_board(mut a: App) needs { Ui } {
     if !a.versus.in_round { return }
     let u = a.g.unit()
-    if a.versus.view.status is .Lost { a.g.text_centered(a.g.tr("Connection to the room was lost"), a.g.w / 2.0, 12.0 * u, a.g.scaled(14.0), AMBER) }
+    if a.versus.view.status is .Lost { a.g.text_centered(a.g.tr("Lost connection to the room"), a.g.w / 2.0, 12.0 * u, a.g.scaled(14.0), AMBER) }
     let n = a.versus.view.players.len()
     if n < 2 { return }
     if a.play_skin is .Some(sk) {
@@ -341,9 +341,9 @@ fn App.draw_versus(mut a: App) needs { Ui } {
     let text = match status {
         .Connecting | .Joined => a.g.tr("Connecting..."),
         .Full => a.g.tr("That room is full"),
-        .NotFound => a.g.tr("No room has that code"),
+        .NotFound => a.g.tr("No room found for this code"),
         .Failed => a.g.tr("Could not reach the room"),
-        .Lost => a.g.tr("Connection to the room was lost"),
+        .Lost => a.g.tr("Lost connection to the room"),
     }
     a.g.text_centered(a.g.tr("Room"), a.g.w / 2.0, a.g.h / 2.0 - 71.0 * u, a.g.scaled(32.0), WHITE)
     a.g.text_centered(text, a.g.w / 2.0, a.g.h / 2.0 - 6.0 * u, a.g.scaled(20.0), if status is .Connecting { SKY } else { AMBER })
@@ -360,9 +360,9 @@ fn App.draw_lounge(mut a: App) needs { Ui } {
     let rx = if song.is_some() { a.g.w * 0.498 } else { (a.g.w - rw) / 2.0 }
     a.g.text(a.g.tr("Lounge"), rx, 211.0 * u, a.g.scaled(32.0), WHITE)
     a.draw_lounge_row(false, rx, 276.0 * u, rw, if song is .Some(s) { s.title.clone() } else { a.g.tr("No chart yet") })
-    a.draw_lounge_row(true, rx, 372.0 * u, rw, a.g.tr("Room code"))
+    a.draw_lounge_row(true, rx, 372.0 * u, rw, a.g.tr("Room Code"))
     a.g.end_slide(body)
-    a.draw_help_line(if a.versus.join_row { a.g.tr("Type the code the host shares, then press Enter.") } else { a.g.tr("Opens a room for the selected chart, or with none for now. Others join with its code.") }, a.versus.message)
+    a.draw_help_line(if a.versus.join_row { a.g.tr("Enter the host's room code and press Enter.") } else { a.g.tr("Create a room with the selected chart or choose one later. Share the room code so others can join.") }, a.versus.message)
     let cmds: Vec<(u32, str)> = if a.versus.joining {
         [(KEY_RETURN, a.g.tr("Enter Join")), (KEY_ESCAPE, a.g.tr("Esc Back"))]
     } else {
@@ -379,7 +379,7 @@ fn App.draw_lounge_row(mut a: App, join: bool, rx: f32, ry: f32, rw: f32, value:
     let joining = a.versus.joining
     let hover = !joining && a.g.hit(rx, ry, rw, rh)
     a.g.round(rx, ry, rw, rh, 22.0 * u, if on { if hover { HOVER } else { ACCENT } } else if hover { SLAB } else { PLATE })
-    let label = if join { a.g.tr("Join a room") } else { a.g.tr("Create a room") }
+    let label = if join { a.g.tr("Join a Room") } else { a.g.tr("Create a Room") }
     let label_w = a.g.measure(label, s20)
     a.g.text(label, rx + 26.0 * u, ry + 26.0 * u, s20, if on { INK } else { WHITE })
     let fx = rx + label_w + 50.0 * u
@@ -410,7 +410,7 @@ fn App.draw_room(mut a: App) needs { Ui } {
     let v = a.versus.view.clone()
     let code_w = a.g.measure(v.code, a.g.scaled(32.0))
     a.g.text_right(v.code, a.g.w * 0.96, 13.0 * u, a.g.scaled(32.0), ACCENT)
-    a.g.text_right(a.g.tr("Room code"), a.g.w * 0.96 - 16.0 * u - code_w, 26.0 * u, a.g.scaled(14.0), DIM)
+    a.g.text_right(a.g.tr("Room Code"), a.g.w * 0.96 - 16.0 * u - code_w, 26.0 * u, a.g.scaled(14.0), DIM)
 
     let body = a.g.slide(0.0, a.g.body_inset())
     let rx = a.g.w * 0.498
@@ -429,9 +429,9 @@ fn App.draw_room(mut a: App) needs { Ui } {
     a.g.text_centered(if v.host { a.g.tr("Start") } else { a.g.tr("Waiting for the host") }, rx + rw / 2.0, sy + 15.0 * u, a.g.scaled(16.0), if active { INK } else { DIM })
     if active && a.g.click_in(rx, sy, rw, h) { a.click_key = .Some(KEY_RETURN) }
     a.g.end_slide(body)
-    a.draw_help_line(a.g.tr("Everyone plays with the same seed, in LN mode, with no assist options."), if v.order_failed { a.g.tr("The room did not take that") } else { a.versus.message.clone() })
+    a.draw_help_line(a.g.tr("Everyone uses the same seed and LN mode. Assists are disabled."), if v.order_failed { a.g.tr("The room rejected the request") } else { a.versus.message.clone() })
 
-    let board = if a.cfg.versus_panel_left { a.g.tr("L Score board: left") } else { a.g.tr("L Score board: right") }
+    let board = if a.cfg.versus_panel_left { a.g.tr("L Scoreboard: Left") } else { a.g.tr("L Scoreboard: Right") }
     let cmds: Vec<(u32, str)> = []
     if v.host {
         cmds.push((KEY_RETURN, a.g.tr("Enter Start")))
@@ -478,7 +478,7 @@ fn App.draw_room_chart(mut a: App, chart: Option<actuon_client.db.Song>) needs {
         a.g.round(x, 122.0 * u, w, 460.0 * u, 30.0 * u, PLATE)
         let missing = !a.versus.view.sha256.is_empty()
         let title = if missing { a.versus.view.title.clone() } else { a.g.tr("No chart yet") }
-        let hint = if missing { a.g.tr("You do not have this chart") } else if a.versus.view.host { a.g.tr("Tab opens song select to pick one.") } else { "" }
+        let hint = if missing { a.g.tr("This chart is missing from your library") } else if a.versus.view.host { a.g.tr("Press Tab to choose a chart.") } else { "" }
         a.g.text_clip(title, x + 24.0 * u, 306.0 * u, w - 48.0 * u, a.g.scaled(24.0), WHITE)
         a.g.text_clip(hint, x + 24.0 * u, 352.0 * u, w - 48.0 * u, s16, if missing { AMBER } else { DIM })
         return

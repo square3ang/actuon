@@ -16,6 +16,7 @@ test "settings rail and rows follow the original order" {
             let it = SETTINGS_ITEMS[at]
             assert it.index() == at && it.section() == SETTINGS_SECTIONS[i]
             assert !it.help().is_empty() && !it.name().is_empty()
+            assert actuon_client.i18n.Lang.Ko.tr(it.help()) != it.help()
             at += 1
         }
     }
@@ -83,7 +84,7 @@ test "settings adjustments, current values and dropdowns follow the selected ite
         a.cfg.roots = ["/one", "/two"]
         a.open_item(.RemoveRoot)
         a.key_settings(KEY_RETURN)
-        assert a.set.drop.cursor == 0 && a.set.drop.labels[2] == "Remove all folders"
+        assert a.set.drop.cursor == 0 && a.set.drop.labels[2] == "Remove All Folders"
         a.key_settings(KEY_ESCAPE)
         assert a.cfg.roots.len() == 2 && !a.set.drop.open
     }

@@ -37,7 +37,7 @@ test "a newer release is visible outside settings and installation prompts a res
         assert a.update_notice && a.notice_until >= before + 8000
         assert a.notice.contains("9.9.9")
         a.apply_reply(mut o, .Installed("9.9.9"))
-        assert o.installed && a.notice == a.g.tr("Restart to use the new version")
+        assert o.installed && a.notice == a.g.tr("Restart to apply the update")
         a.show_notice("Screenshot saved")
         assert !a.update_notice
     }

@@ -30,10 +30,10 @@ fn App.start_course(mut a: App, id: i64) needs { Ui } {
             a.course = .Some(run)
             a.launch_stage()
         },
-        .Ok(.None) => a.sel.status = a.g.tr("Course has charts missing from the library"),
+        .Ok(.None) => a.sel.status = a.g.tr("Some charts in this course are missing from your library"),
         .Err(err) => {
             std.Log.warn("course: $err")
-            a.sel.status = a.g.tr("Could not start course")
+            a.sel.status = a.g.tr("Could not start the course")
         },
     }
 }

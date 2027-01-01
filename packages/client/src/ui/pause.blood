@@ -102,7 +102,7 @@ fn App.draw_pause(mut a: App) needs { Ui } {
     let y = a.g.h / 2.0 - h / 2.0 + (1.0 - space(since)) * 32.0 * u
     a.g.round(x, y, w, h, 28.0 * u, PLATE)
     a.g.text_centered(a.g.tr("PAUSED"), cx, y + 26.0 * u, a.g.scaled(32.0), WHITE)
-    if recorded { a.g.text_centered(a.g.tr("Resuming will leave this play unrecorded"), cx, y + 72.0 * u, a.g.scaled(16.0), AMBER) }
+    if recorded { a.g.text_centered(a.g.tr("This play will not be recorded if you resume"), cx, y + 72.0 * u, a.g.scaled(16.0), AMBER) }
     // Measured from where the mouse last counted, so sensor jitter never adds up to a move.
     let moved = (a.g.mx - a.pause.last_mx).abs() + (a.g.my - a.pause.last_my).abs() > 8.0 * u
     if moved {

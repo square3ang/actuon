@@ -45,10 +45,10 @@ pub fn run() -> u8 needs { Runtime, actuon_client.crash.Tty, actuon_client.input
     a.load_logo()
     if (try db.exec("DELETE FROM unparsed")) is .Err(err) { std.Log.warn("cannot retry unreadable charts: $err") }
     a.set_ln_mode(a.cfg.ln_mode)
-    if crashed { a.sel.status = a.g.tr("The last run crashed: see crash-last.txt in the data folder") }
+    if crashed { a.sel.status = a.g.tr("The game crashed last time. See crash-last.txt in the data folder.") }
     match loaded.file {
-        .SetAside => a.sel.status = a.g.tr("Settings could not be read: moved to config.json.bad"),
-        .Stuck => a.sel.status = a.g.tr("Settings could not be read or moved: changes this run are not saved"),
+        .SetAside => a.sel.status = a.g.tr("Could not read the settings file. Renamed it to config.json.bad."),
+        .Stuck => a.sel.status = a.g.tr("Could not read or move the settings file. Changes will not be saved this session."),
         .Read => {},
     }
     a.editor_command = command
@@ -173,7 +173,7 @@ fn MenuAudio.switch_music(mut m: MenuAudio, e: actuon_client.engine.Engine, soun
     }
 }
 
-const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.6", key: .None }
+const BUILD: actuon_client.update.Build = actuon_client.update.Build { version: "0.4.7", key: .None }
 
 enum Request {
     Board(actuon_client.ir.Server, str),
@@ -540,7 +540,7 @@ fn App.event_loop(mut a: App, e: actuon_client.engine.Engine, preview: actuon_cl
     let input = actuon_client.input.Input.new()
     let direct = input.start_direct()
     if !direct && std.os.target() is .Linux && a.sel.status.is_empty() {
-        a.sel.status = a.g.tr("Reading /dev/input needs the input group: run sudo usermod -aG input $$USER, then log in again.")
+        a.sel.status = a.g.tr("To read /dev/input, join the input group: run sudo usermod -aG input $$USER, then sign out and back in.")
     }
     defer actuon_client.input.Input.close(move input)
     let judge = actuon_client.judge.Judge.new()
@@ -806,7 +806,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
                 },
                 .MenuSound(i, id) => menu.effects[i] = id,
                 .MenuMusic(id) => menu.music = id,
-                .Screenshot(ok) => a.show_notice(a.g.tr(if ok { "Screenshot saved" } else { "Screenshot failed" })),
+                .Screenshot(ok) => a.show_notice(a.g.tr(if ok { "Screenshot saved" } else { "Could not save the screenshot" })),
                 .Picture { key, card, image } => a.take_picture(key, card, image),
                 .Parsed(state, art) => if !a.load.canceled {
                     a.skin_state = move state
@@ -947,7 +947,7 @@ fn App.frames(mut a: App, e: actuon_client.engine.Engine, preview: actuon_client
             let name = if Window.local_time(mut t) { shot_name(t) } else { "actuon-${Ticks.ns()}.png" }
             if !saved || surface == 0 || j.shots.try_send((surface, std.path.join(dir, name))).is_err() {
                 if surface != 0 { Surfaces.destroy(surface) }
-                a.show_notice(a.g.tr("Screenshot failed"))
+                a.show_notice(a.g.tr("Could not save the screenshot"))
             }
         } else if !a.g.present() { a.failed = true; break }
         a.apply_mouse()
@@ -1008,7 +1008,7 @@ fn App.dispatch(mut a: App, mut o: Online, j: Jobs, wish: Wish) needs { Ui, std.
         .Query { id, path, body } => { let _ = j.ranks.try_send(.Query(a.ir(), id, path.clone(), body.clone())) },
         .Account { name, secret, action } => if !o.account {
             o.account = true
-            a.say("Talking to the IR server...")
+            a.say("Contacting the IR server...")
             let _ = j.ranks.try_send(.Account(a.ir(), name.clone(), secret.clone(), action))
         },
         .Sync { upload } => if o.sync.is_none() {
@@ -1036,7 +1036,7 @@ fn App.dispatch(mut a: App, mut o: Online, j: Jobs, wish: Wish) needs { Ui, std.
                 }
                 Shared.release(move job)
             }
-            a.finish_download(false, a.g.tr("Could not start download"))
+            a.finish_download(false, a.g.tr("Could not start the download"))
         },
         .DropDownload => drop_download(std.mem.take(mut o.download)),
         .CheckUpdate | .InstallUpdate => if !o.updating && !o.installed {
@@ -1120,11 +1120,11 @@ fn App.apply_reply(mut a: App, mut o: Online, move reply: Reply) needs { Ui } {
                 a.save_config()
                 a.drop_board()
                 a.say("Signed in as {s}", [name])
-            } else { a.say("Your IR name is now {s}", [name]) }
+            } else { a.say("Your new IR name is {s}", [name]) }
         },
         .Pushed(stats) => {
             o.sync = .None
-            a.say("Uploaded {d} replays, {d} unverified scores, {d} failed", ["${stats.accepted}", "${stats.claimed}", "${stats.failed}"])
+            a.say("Uploaded {d} replays and {d} unverified scores. Failed: {d}", ["${stats.accepted}", "${stats.claimed}", "${stats.failed}"])
             a.drop_board()
         },
         .Pulled(n) => {
@@ -1136,15 +1136,15 @@ fn App.apply_reply(mut a: App, mut o: Online, move reply: Reply) needs { Ui } {
         .Tables(failed, total) => a.tables_done(failed, total),
         .Checked(found) => {
             o.updating = false
-            if found is .Some(f) { a.show_notice(a.g.fill("actuon {s} is out: see Settings, Online", [f.release.version.clone()]), true) }
-            a.version = if found is .Some(f) { a.g.fill("{s}, {s} available", [BUILD.version, f.release.version.clone()]) } else { a.g.fill("{s} (latest)", [BUILD.version]) }
+            if found is .Some(f) { a.show_notice(a.g.fill("Actuon {s} is available. See Settings > Online.", [f.release.version.clone()]), true) }
+            a.version = if found is .Some(f) { a.g.fill("{s} (update: {s})", [BUILD.version, f.release.version.clone()]) } else { a.g.fill("{s} (latest)", [BUILD.version]) }
             o.found = move found
         },
         .Installed(version) => {
             o.updating = false
             o.installed = true
-            a.show_notice(a.g.tr("Restart to use the new version"), true)
-            a.version = a.g.fill("Updated to {s}. Restart to use it.", [version])
+            a.show_notice(a.g.tr("Restart to apply the update"), true)
+            a.version = a.g.fill("Updated to {s}. Restart to apply the update.", [version])
         },
         .UpdateFailed(err) => {
             o.updating = false

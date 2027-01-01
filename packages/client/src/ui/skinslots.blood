@@ -16,16 +16,16 @@ struct SkinSlotsState {
 
 fn Gfx.slot_name(g: Gfx, slot: actuon_client.config.SkinSlot) -> str {
     match slot {
-        .Select => g.tr("Song select"),
-        .Decide => g.tr("Decide"),
+        .Select => g.tr("Song Select"),
+        .Decide => g.tr("Song Confirmation"),
         .Result => g.tr("Result"),
-        .Beat7 => g.tr("Play 7 keys"),
-        .Beat5 => g.tr("Play 5 keys"),
-        .Beat14 => g.tr("Play 14 keys"),
-        .Beat10 => g.tr("Play 10 keys"),
-        .Popn9 => g.tr("Play 9 buttons"),
-        .Beat4 => g.tr("Play 4 keys"),
-        .Beat6 => g.tr("Play 6 keys"),
+        .Beat7 => g.tr("7-Key Play"),
+        .Beat5 => g.tr("5-Key Play"),
+        .Beat14 => g.tr("14-Key Play"),
+        .Beat10 => g.tr("10-Key Play"),
+        .Popn9 => g.tr("9-Button Play"),
+        .Beat4 => g.tr("4-Key Play"),
+        .Beat6 => g.tr("6-Key Play"),
     }
 }
 
@@ -144,7 +144,7 @@ fn App.draw_skinslots(mut a: App, px: f32, pw: f32, help_y: f32) needs { Ui } {
     a.list_skins()
     let u = a.g.unit()
     let s13 = a.g.scaled(13.0)
-    let open = a.g.tr("Open folder")
+    let open = a.g.tr("Open Folder")
     let open_w = a.g.measure(open, s13) + 20.0 * u
     let open_x = px + pw - 14.0 * u - open_w
     a.g.round(open_x, 26.0 * u, open_w, 28.0 * u, 14.0 * u, SLAB)
@@ -158,9 +158,9 @@ fn App.draw_skinslots(mut a: App, px: f32, pw: f32, help_y: f32) needs { Ui } {
     a.draw_default_skin(rx, rw)
 
     a.g.rect(px + 20.0 * u, 144.0 * u, pw - 40.0 * u, u, RULE)
-    a.g.text(a.g.tr("PER-SCREEN OVERRIDES & OPTIONS"), px + 20.0 * u, 154.0 * u, s13, DIM)
+    a.g.text(a.g.tr("SKINS BY SCREEN & OPTIONS"), px + 20.0 * u, 154.0 * u, s13, DIM)
     if a.has_overrides() {
-        let reset = a.g.tr("Reset all overrides")
+        let reset = a.g.tr("Reset All Overrides")
         let reset_w = a.g.measure(reset, a.g.scaled(12.0)) + 16.0 * u
         if a.g.ghost(px + pw - 14.0 * u - reset_w, 151.0 * u, reset_w, 24.0 * u, reset, a.g.scaled(12.0), AMBER, WHITE) { a.reset_overrides() }
     }
@@ -171,7 +171,7 @@ fn App.draw_skinslots(mut a: App, px: f32, pw: f32, help_y: f32) needs { Ui } {
     let end = if failed { bottom - 22.0 * u } else { bottom }
     let row_h = (end - top) / SLOTS.len().to_f32()
     for i in 0..SLOTS.len() { a.draw_slot(i, rx, top + i.to_f32() * row_h, rw, row_h - 6.0 * u) }
-    if failed { a.g.text(a.g.fill("Could not list the skins: {t}", [a.skinslots.failed.clone()]), px + 18.0 * u, bottom - 18.0 * u, s13, AMBER) }
+    if failed { a.g.text(a.g.fill("Could not load the skin list: {t}", [a.skinslots.failed.clone()]), px + 18.0 * u, bottom - 18.0 * u, s13, AMBER) }
 }
 
 fn App.draw_default_skin(mut a: App, rx: f32, rw: f32) needs { Ui } {
@@ -181,7 +181,7 @@ fn App.draw_default_skin(mut a: App, rx: f32, rw: f32) needs { Ui } {
     let on = a.set.inside && a.skinslots.row == 0
     let hover = a.draw_row(rx, y, rw, rh, on)
     let ty = y + (rh - 22.0 * u) / 2.0
-    a.g.text(a.g.tr("Default skin"), rx + 12.0 * u, ty, s16, if a.set.inside || hover { WHITE } else { DIM })
+    a.g.text(a.g.tr("Default Skin"), rx + 12.0 * u, ty, s16, if a.set.inside || hover { WHITE } else { DIM })
     let right = rx + rw - 14.0 * u
     let value = a.default_skin()
     let w = std.f32.min(a.g.measure(value, s16), std.f32.max(rw - 240.0 * u, 60.0 * u))

@@ -92,5 +92,5 @@ fn App.draw_practice(mut a: App) needs { Ui } {
         a.g.text(rows[i].0, x + 34.0 * u, ry + 13.0 * u, a.g.scaled(17.0), if on { WHITE } else { DIM })
         a.g.text_right(rows[i].1, x + w - 34.0 * u, ry + 11.0 * u, a.g.scaled(20.0), if on { SKY } else { WHITE })
     }
-    a.g.text_centered(a.g.tr("Left and right change a value. Enter starts."), x + w / 2.0, y + h - 40.0 * u, a.g.scaled(15.0), DIM)
+    a.g.text_centered(a.g.tr("Use Left/Right to adjust the value. Press Enter to start."), x + w / 2.0, y + h - 40.0 * u, a.g.scaled(15.0), DIM)
 }

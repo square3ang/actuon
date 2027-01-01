@@ -107,7 +107,7 @@ fn App.draw_actions(mut a: App, click: bool) needs { Ui } {
     let labels: Vec<str> = [
         a.g.tr("Play"),
         a.g.tr("Practice"),
-        if replays > 0 { a.g.fill("Play Replay ({d}/{d})", ["${replay_slot(a.sel.replay_slot, replays) + 1}", "$replays"]) } else { a.g.tr("No replay") },
+        if replays > 0 { a.g.fill("Watch Replay ({d}/{d})", ["${replay_slot(a.sel.replay_slot, replays) + 1}", "$replays"]) } else { a.g.tr("No Replay") },
         "${a.g.tr("Favorite")} (${on_off(song.favorite)})",
         a.g.tr("IR Ranking"),
         a.g.tr("Open IR Page"),
@@ -183,13 +183,13 @@ fn App.draw_quick_options(mut a: App, click: bool) needs { Ui } {
     let rows: Vec<(str, str)> = [
         (a.g.tr("Random"), RANDOM_NAMES[a.cfg.random.to_u64()].clone()),
         (a.g.tr("Gauge"), GAUGE_NAMES[a.cfg.gauge_type.to_u64()].clone()),
-        (a.g.tr("Gauge auto shift"), GAS_NAMES[a.cfg.gauge_auto_shift.to_u64()].clone()),
-        (a.g.tr("Hi-speed fix"), HS_NAMES[a.cfg.hs_fix.to_u64()].clone()),
-        (a.g.tr("LN mode"), LN_NAMES[a.cfg.ln_mode.to_u64()].clone()),
-        (a.g.tr("Green number"), "${a.cfg.green_ms} ms"),
+        (a.g.tr("Gauge Auto Shift"), GAS_NAMES[a.cfg.gauge_auto_shift.to_u64()].clone()),
+        (a.g.tr("Hi-Speed Fix"), HS_NAMES[a.cfg.hs_fix.to_u64()].clone()),
+        (a.g.tr("LN Mode"), LN_NAMES[a.cfg.ln_mode.to_u64()].clone()),
+        (a.g.tr("Green Number"), "${a.cfg.green_ms} ms"),
         (a.g.tr("Autoplay"), on_off(a.sel.autoplay)),
-        (a.g.tr("Assist options..."), ">"),
-        (a.g.tr("All settings..."), ">"),
+        (a.g.tr("Assist Options..."), ">"),
+        (a.g.tr("All Settings..."), ">"),
     ]
     let lw = 34.0 * u
     let left = x + w - 250.0 * u
@@ -219,7 +219,7 @@ fn App.draw_quick_options(mut a: App, click: bool) needs { Ui } {
             return
         }
     }
-    a.g.text_centered(a.g.tr("Left/Right changes values. Enter selects. Esc closes."), x + w / 2.0, y + h - 34.0 * u, a.g.scaled(14.0), DIM)
+    a.g.text_centered(a.g.tr("Left/Right: Adjust   Enter: Select   Esc: Close"), x + w / 2.0, y + h - 34.0 * u, a.g.scaled(14.0), DIM)
 }
 
 fn App.panel_lines(a: App, panel: u8) -> Vec<str> needs { Window, actuon_client.fs.Libc } {
@@ -246,7 +246,7 @@ fn App.panel_lines(a: App, panel: u8) -> Vec<str> needs { Window, actuon_client.
         "${k[1]}  GAS  ${GAS_NAMES[c.gauge_auto_shift.to_u64()]}",
         a.g.fill("{s}, {s}  DURATION  {d} ms", [k[3].clone(), k[5].clone(), "${c.green_ms}"]),
         a.g.fill("{s}, {s}  JUDGE OFFSET  {d} ms", [k[4].clone(), k[6].clone(), "${c.judge_offset_ms}"]),
-        a.g.tr("The rest is under F10 Settings, Play and Assist"),
+        a.g.tr("Press F10 for more options under Play and Assist."),
     ]
 }
 

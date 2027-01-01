@@ -238,7 +238,7 @@ fn App.draw_search(mut a: App, left: f32, right: f32) needs { Ui } {
     a.g.ring(sx + 23.0 * u, cy - 2.0 * u, 6.5 * u, 1.5 * u, 0.0, std.f32.TAU, DIM)
     a.g.stroke(sx + 27.0 * u, cy + 2.0 * u, sx + 32.0 * u, cy + 7.0 * u, 1.5 * u, DIM)
     let active = a.sel.searching || !a.sel.search.is_empty()
-    let text = if active { a.sel.search.clone() } else { a.g.tr("Search songs") }
+    let text = if active { a.sel.search.clone() } else { a.g.tr("Search Songs") }
     let tx = sx + 42.0 * u
     a.g.text_clip(text, tx, centered_y(y, 44.0 * u, size), sw - 93.0 * u, size, if active { WHITE } else { DIM })
     if a.sel.searching { a.g.rect(tx + std.f32.min(a.g.measure(text, size), sw - 93.0 * u), cy - 9.0 * u, 1.5 * u, 18.0 * u, ACCENT) }
@@ -276,7 +276,7 @@ fn App.draw_status_pill(mut a: App) needs { Ui } {
 }
 
 fn App.shelf_title(a: App) -> str {
-    if !a.sel.search.is_empty() { return a.g.tr("Search songs") }
+    if !a.sel.search.is_empty() { return a.g.tr("Search Songs") }
     match a.sel.shelf {
         .Root => a.g.tr("Library"),
         .Library => if a.sel.library_root.is_empty() { a.g.tr("Library") } else { root_name(a.sel.library_root) },
@@ -285,7 +285,7 @@ fn App.shelf_title(a: App) -> str {
         .Level => a.sel.level.clone(),
         .Favorites => a.g.tr("Favorites"),
         .Courses => a.g.tr("Courses"),
-        .All => a.g.tr("All songs"),
+        .All => a.g.tr("All Songs"),
     }
 }
 
@@ -333,7 +333,9 @@ fn App.draw_collection(mut a: App, x: f32, w: f32) needs { Ui } {
     }
 }
 
-fn Gfx.lamp_name(g: Gfx, clear: u8) -> str { if clear == 0 || clear.to_u64() >= CLEAR_NAMES.len() { g.tr("Unplayed") } else { CLEAR_NAMES[clear.to_u64()].clone() } }
+fn Gfx.lamp_name(g: Gfx, clear: u8) -> str {
+    g.tr(CLEAR_NAMES[if clear.to_u64() < CLEAR_NAMES.len() { clear.to_u64() } else { 0 }])
+}
 
 /// By clear, from failed to MAX.
 const LAMP_COLORS: [u32; 10] = [0xffa9a1, 0xc99aff, 0xe5bcff, 0x83dbc1, 0x88bfff, 0xff7179, 0xffc968, 0x96e9ff, 0xffb4db, 0xffed96]
@@ -345,7 +347,7 @@ fn lamp_color(clear: u8, unplayed: actuon_client.skin.Color) -> actuon_client.sk
 fn visible_rows(g: Gfx) -> u64 { ((g.h / g.unit() - 261.0) / 76.0).round().to_u64() }
 
 fn App.empty_text(a: App) -> str {
-    if !a.sel.search.is_empty() { a.g.tr("No charts match.") } else if !a.cfg.roots.is_empty() { a.g.tr("Nothing here.") } else if a.cfg.beatoraja_select { a.g.tr("No library folders yet. Press 6 to add one.") } else { a.g.tr("No library folders yet. Press F10 to add one.") }
+    if !a.sel.search.is_empty() { a.g.tr("No matching charts.") } else if !a.cfg.roots.is_empty() { a.g.tr("Nothing here.") } else if a.cfg.beatoraja_select { a.g.tr("No library folders yet. Press 6 to add one.") } else { a.g.tr("No library folders yet. Press F10 to add one.") }
 }
 
 fn App.draw_wheel(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
@@ -527,7 +529,7 @@ fn App.draw_cover(mut a: App, row: Row, x: f32, y: f32, w: f32, h: f32, favorite
     let title_size = a.g.scaled(std.f32.min(56.0, h / u * 0.18))
     while title_size > a.g.scaled(24.0) && a.g.measure(row.label, title_size) > tw { title_size = title_size.saturating_sub(std.num.max(1, a.g.scaled(8.0))) }
     let title_h = a.g.measure_size(row.label, title_size).1
-    let sub = if row.song is .Some(song) { song.artist.clone() } else if row.kind is .Missing { row.detail.clone() } else { a.g.tr("open") }
+    let sub = if row.song is .Some(song) { song.artist.clone() } else if row.kind is .Missing { row.detail.clone() } else { a.g.tr("Open") }
     let sub_size = a.g.scaled(16.0)
     let sub_h = a.g.measure_size(sub, sub_size).1
     let sub_y = y + h - inset - 12.0 * u - sub_h / 2.0
@@ -566,14 +568,14 @@ fn App.download_label(a: App, row: Row, button: bool) -> str {
     let id = row.download_id()
     if a.sel.downloaded.contains(id) { return a.g.tr("Download finished") }
     if a.sel.queue_position(id) is .Some(i) {
-        if i > 0 { return a.g.fill("Queued {d}", ["$i"]) }
+        if i > 0 { return a.g.fill("Queue: #{d}", ["$i"]) }
         if a.sel.download is .Some(d) {
             if d.extracting { return a.g.tr("Extracting...") }
             if d.total > 0 { return a.g.fill("Downloading {d}%", ["${std.num.min(d.done, d.total) * 100 / d.total}"]) }
         }
         return a.g.tr("Downloading...")
     }
-    if !button { a.g.tr("Download") } else if a.sel.queue.is_empty() { a.g.tr("download this chart") } else { a.g.tr("Add to queue") }
+    if !button { a.g.tr("Download") } else if a.sel.queue.is_empty() { a.g.tr("Download Chart") } else { a.g.tr("Add to Queue") }
 }
 
 fn Gfx.download_bar(mut g: Gfx, d: DownloadView, x: f32, y: f32, w: f32) {
@@ -589,7 +591,7 @@ fn App.draw_queue(mut a: App, x: f32, y: f32, w: f32) needs { Ui } {
     let u = a.g.unit()
     let small = a.g.scaled(15.0)
     let progress = if d.extracting { a.g.tr("Extracting...") } else { actuon_client.download.progress_text(d.done, d.total) }
-    a.g.text("${a.g.tr("Download queue")}  ·  $n", x, y, small, SKY)
+    a.g.text("${a.g.tr("Download Queue")}  ·  $n", x, y, small, SKY)
     a.g.text_right(progress, x + w, y, small, DIM)
     a.g.text_clip(a.sel.queue[0].title, x, y + 28.0 * u, w, a.g.scaled(21.0), WHITE)
     a.g.download_bar(d, x, y + 64.0 * u, w)
@@ -619,7 +621,7 @@ fn App.draw_chart_info(mut a: App, wheel_x: f32, dock_y: f32) needs { Ui } {
     let small = a.g.scaled(14.0)
     let (left, right) = (x + 4.0 * u, x + w - 4.0 * u)
     let ty = centered_y(y + 25.0 * u, 0.0, small)
-    let label = a.g.tr("Personal best")
+    let label = a.g.tr("Personal Best")
     a.g.text(label, left, ty, small, DIM)
     let lamp = a.g.lamp_name(song.clear)
     let lamp_x = right - a.g.measure(lamp, small)
@@ -655,7 +657,7 @@ fn App.draw_best(mut a: App, song: actuon_client.db.Song, left: f32, right: f32,
     a.g.rank(rank, left + rw / 2.0, y + 70.0 * u, rs, ACCENT)
     let tx = left + rw + 16.0 * u
     let rate = song.ex.to_f64() * 50.0 / std.num.max(1, song.notes).to_f64()
-    let pct = if played { "${std.text.fmt_f64_fixed(rate, 2)}%" } else { a.g.tr("No record") }
+    let pct = if played { "${std.text.fmt_f64_fixed(rate, 2)}%" } else { a.g.tr("No Record") }
     a.g.text(pct, tx, centered_y(y + 60.0 * u, 0.0, large), large, WHITE)
     let ex = "EX ${if played { score_text(song.ex) } else { "—" }} / ${score_text(song.notes.saturating_mul(2))}"
     a.g.text(ex, tx, centered_y(y + 86.0 * u, 0.0, small), small, DIM)
@@ -716,7 +718,7 @@ fn App.draw_dock(mut a: App, dock_y: f32) needs { Ui } {
 fn App.draw_play_button(mut a: App, cy: f32, size: u32) -> f32 needs { Ui } {
     let u = a.g.unit()
     let has_row = a.sel.cursor < a.sel.rows.len()
-    let label = if a.sel.on_song() && !a.versus.picking { if a.sel.autoplay { a.g.tr("Autoplay") } else { a.g.tr("Play") } } else if has_row && a.sel.rows[a.sel.cursor].kind is .Missing { a.download_label(a.sel.rows[a.sel.cursor], true) } else { a.g.tr("open") }
+    let label = if a.sel.on_song() && !a.versus.picking { if a.sel.autoplay { a.g.tr("Autoplay") } else { a.g.tr("Play") } } else if has_row && a.sel.rows[a.sel.cursor].kind is .Missing { a.download_label(a.sel.rows[a.sel.cursor], true) } else { a.g.tr("Open") }
     let pw = a.g.measure(label, size)
     let w = std.f32.max(pw + 134.0 * u, 216.0 * u)
     let x = a.g.w * 0.96 - w
@@ -755,8 +757,8 @@ fn App.draw_dock_values(mut a: App, left: f32, right: f32, cy: f32, size: u32) n
     let facts: Vec<(str, str, Option<u64>)> = [
         (a.g.tr("Gauge"), GAUGE_NAMES[a.cfg.gauge_type.to_u64()].clone(), .Some(1)),
         (a.g.tr("Random"), RANDOM_NAMES[a.cfg.random.to_u64()].clone(), .Some(0)),
-        (a.g.tr("LN mode"), LN_NAMES[a.cfg.ln_mode.to_u64()].clone(), .Some(4)),
-        (a.g.tr("Green number"), "${a.cfg.green_ms} ms", .Some(5)),
+        (a.g.tr("LN Mode"), LN_NAMES[a.cfg.ln_mode.to_u64()].clone(), .Some(4)),
+        (a.g.tr("Green Number"), "${a.cfg.green_ms} ms", .Some(5)),
         (a.g.tr("Autoplay"), on_off(a.sel.autoplay), .None),
     ]
     let inset = if right - left < 560.0 * u { 8.0 * u } else { 16.0 * u }
@@ -816,14 +818,14 @@ fn App.draw_beatoraja_dock(mut a: App, dock_y: f32) needs { Ui } {
         (0, a.g.fill("{s} Replay", [p1[6].clone()])),
         (KEY_ESCAPE, a.g.fill("{s} Back", [p1[1].clone()])),
         (0, a.g.fill("{s}, {s} Scroll", [p1[7].clone(), p1[8].clone()])),
-        (0, a.g.fill("Hold {s} Options", [start.clone()])),
-        (0, a.g.fill("Hold {s}+{s} or 5 Detail", [start, key_name(a.cfg.start_select[1])])),
+        (0, a.g.fill("Hold {s} for Options", [start.clone()])),
+        (0, a.g.fill("Hold {s}+{s} or 5 for Details", [start, key_name(a.cfg.start_select[1])])),
         (KEY_0, a.g.tr("0 Search")),
         (KEY_7, a.g.tr("7 IR page")),
         (KEY_V, a.g.tr("V Versus")),
         (KEY_8, a.g.tr("8 Folder")),
         (KEY_9, a.g.tr("9 Target")),
-        (KEY_6, a.g.tr("6 Key config")),
+        (KEY_6, a.g.tr("6 Key Config")),
     ])
 }
 
@@ -923,7 +925,7 @@ fn App.shelf_path(a: App) -> str {
         .Level => a.sel.level.clone(),
         .Courses => a.g.tr("COURSES"),
         .Favorites => a.g.tr("Favorites"),
-        .All => a.g.tr("All songs"),
+        .All => a.g.tr("All Songs"),
     }
 }
 

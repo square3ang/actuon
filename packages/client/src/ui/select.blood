@@ -247,7 +247,7 @@ fn App.tick_scan(mut a: App) needs { Ticks } { if a.sel.scanning.is_none() && Ti
 fn App.start_table_fetch(mut a: App, urls: Vec<str>) {
     if a.sel.tables_busy { return }
     if urls.is_empty() {
-        a.sel.status = a.g.tr("No tables yet. Add one in Settings, Tables.")
+        a.sel.status = a.g.tr("No tables yet. Add one in Settings > Tables.")
         return
     }
     a.sel.tables_busy = true
@@ -394,7 +394,7 @@ fn App.root_rows(a: App) -> Vec<Row> needs { actuon_client.db.Access } fails { a
     // Without folders, scores imported or left from removed folders still have a place.
     if roots.is_empty() { rows.push(Row { label: a.g.tr("Library"), kind: .Group }) }
     for r in roots { rows.push(Row { label: root_name(r), kind: .Group, target: r.clone() }) }
-    rows.push(Row { label: a.g.tr("All songs"), kind: .Group, id: 3 })
+    rows.push(Row { label: a.g.tr("All Songs"), kind: .Group, id: 3 })
     rows.push(Row { label: a.g.tr("Favorites"), kind: .Group, id: 2 })
     let st = a.db.prepare("SELECT url,name FROM bms_table ORDER BY name")?
     defer st.finalize()
@@ -626,7 +626,7 @@ fn App.start_download(mut a: App, row: Row) needs { Ticks } {
     let from_config = !a.cfg.download_url.is_empty() && !row.target.is_empty()
     let url = if from_config { actuon_client.download.expand(a.cfg.download_url, row.target) } else { row.extra.clone() }
     if url.is_empty() || id.is_empty() {
-        a.sel.status = a.g.tr("No download source for this chart")
+        a.sel.status = a.g.tr("No download link for this chart")
         return
     }
     // A table's song link counts as chosen only on the host of the table the player added.
@@ -670,7 +670,7 @@ fn App.tick_download(mut a: App) needs { Ticks } {
         a.sel.download_moved_ms = now
     } else if now - a.sel.download_moved_ms > DOWNLOAD_STALL_MS {
         a.wishes.push(.DropDownload)
-        a.finish_download(false, a.g.tr("Download stalled: the server stopped sending"))
+        a.finish_download(false, a.g.tr("Download stalled. The server stopped sending data."))
     }
 }
 
@@ -810,7 +810,7 @@ fn App.ask(mut a: App, title: str, path: str, body: Option<str> = .None, rivals:
 
 fn App.open_ranking(mut a: App) needs { actuon_client.db.Access, std.Log } {
     if a.cfg.ir_url.is_empty() || a.sel.cursor >= a.sel.rows.len() {
-        a.sel.status = a.g.tr("Set an IR server in settings first")
+        a.sel.status = a.g.tr("Set an IR server in Settings first")
         return
     }
     let row = a.sel.rows[a.sel.cursor].clone()
@@ -818,7 +818,7 @@ fn App.open_ranking(mut a: App) needs { actuon_client.db.Access, std.Log } {
     if row.song is .Some(song) { return a.ask(a.g.tr("Ranking"), "/scores/${song.sha256}?limit=50") }
     if !(row.kind is .Level | .Table) { return }
     match try a.table_charts(row) {
-        .Ok(hashes) => a.ask(a.g.tr("Table standings"), "/table-ranking", .Some("{\"sha256\":${std.json.encode(hashes)}}")),
+        .Ok(hashes) => a.ask(a.g.tr("Table Standings"), "/table-ranking", .Some("{\"sha256\":${std.json.encode(hashes)}}")),
         .Err(err) => std.Log.error("table charts not read: $err"),
     }
 }

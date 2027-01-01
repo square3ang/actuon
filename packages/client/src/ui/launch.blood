@@ -45,7 +45,7 @@ fn network_command(args: [str], data: str) -> u8 needs { Runtime } {
     let url = args[1].clone()
     while url.ends_with("/") { url = url[..url.len() - 1].clone() }
     if actuon_client.web.url_host(url).is_none() || actuon_client.web.sends_in_clear(url) {
-        std.sys.Stdio.eprintln("An IR on the internet needs https://")
+        std.sys.Stdio.eprintln("Use https:// for public IR servers")
         return 2
     }
     if actuon_client.editor.other_instance_running(data, Window.wall_seconds()) {

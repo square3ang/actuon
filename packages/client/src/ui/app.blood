@@ -277,7 +277,7 @@ fn App.cancel_load(mut a: App) {
 fn App.load_failed(mut a: App) {
     if a.exit_after_play || !a.launch.path.is_empty() { a.running = false; a.failed = true }
     a.scene = .Select
-    a.sel.status = a.g.tr("Could not load that chart")
+    a.sel.status = a.g.tr("Could not load this chart")
     // A course without this stage is over, or the next play would count as its next stage.
     a.course = .None
     a.drop_chart_art()

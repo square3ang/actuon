@@ -508,10 +508,10 @@ pub fn account(base: str, name: str, secret: str, action: AccountAction) -> Acco
 pub fn account_refusal(status: u16, action: AccountAction) -> str {
     let rename = action == .Rename
     match status {
-        400 => if rename { "Name must be 1-32 letters, digits or _ - . /" } else { "Name must be 1-32 letters, digits or _ - . /, and password at least 8" },
-        401 => if rename { "Sign in again first" } else { "Wrong name or password" },
-        409 => "That name is taken",
-        429 => "Too many attempts, try again later",
-        _ => "The IR server refused",
+        400 => if rename { "Use 1–32 characters: letters, digits, internal spaces or _ - . /" } else { "Name: 1–32 characters (letters, digits, internal spaces or _ - . /). Password: 8–1024 bytes." },
+        401 => if rename { "Please sign in again" } else { "Wrong name or password" },
+        409 => "That name is already in use",
+        429 => "Too many attempts. Try again later.",
+        _ => "The IR server rejected the request",
     }
 }
